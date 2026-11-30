@@ -1,0 +1,108 @@
+//! Masks secrets and personal data in free text before it is stored or shown.
+
+const MASK: &str = "[REDACTED]";
+const EDGE_PUNCT: &[char] = &[
+    '(', ')', '[', ']', '<', '>', ',', '.', '!', '?', '"', '\'', ':', ';',
+];
+
+/// Replaces tokens, emails and phone numbers with `[REDACTED]`. Whitespace is kept as is.
+pub fn mask_sensitive(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word_start = None;
+    for (i, c) in text.char_indices() {
+        match (c.is_whitespace(), word_start) {
+            (true, Some(s)) => {
+                out.push_str(&mask_word(&text[s..i]));
+                out.push(c);
+                word_start = None;
+            }
+            (true, None) => out.push(c),
+            (false, None) => word_start = Some(i),
+            (false, Some(_)) => {}
+        }
+    }
+    if let Some(s) = word_start {
+        out.push_str(&mask_word(&text[s..]));
+    }
+    out
+}
+
+fn mask_word(word: &str) -> String {
+    let core = word.trim_matches(EDGE_PUNCT);
+    if core.is_empty() || !(is_token(core) || is_email(core) || is_phone(core)) {
+        return word.to_owned();
+    }
+    word.replacen(core, MASK, 1)
+}
+
+// Discord-style token: three url-safe base64 parts joined by dots.
+fn is_token(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 3
+        && s.len() >= 50
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+fn is_email(s: &str) -> bool {
+    match s.split_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        }
+        None => false,
+    }
+}
+
+// shortcut: Korean-style numbers only (leading 0 or +82); add other formats when sources need them.
+fn is_phone(s: &str) -> bool {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == '+')
+    {
+        return false;
+    }
+    let digits = s.chars().filter(char::is_ascii_digit).count();
+    (s.starts_with('0') || s.starts_with("+82")) && (9..=12).contains(&digits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_email_phone_and_token() {
+        let token = format!("{}.{}.{}", "A".repeat(26), "b".repeat(6), "c_-".repeat(13));
+        let input = format!("메일 a.b@x.com, 전화 010-1234-5678\n토큰 {token}!");
+        assert_eq!(
+            mask_sensitive(&input),
+            "메일 [REDACTED], 전화 [REDACTED]\n토큰 [REDACTED]!"
+        );
+    }
+
+    #[test]
+    fn keeps_ordinary_text_and_ids() {
+        for s in [
+            "쿠키 굽기 3.5.1 버전",
+            "user 123456789012345678",
+            "ts 1732924800",
+            "@everyone",
+            "a@b",
+            "",
+        ] {
+            assert_eq!(mask_sensitive(s), s);
+        }
+    }
+
+    #[test]
+    fn masks_plain_and_international_phone() {
+        assert_eq!(mask_sensitive("01012345678"), MASK);
+        assert_eq!(mask_sensitive("+82-10-1234-5678"), MASK);
+    }
+}
