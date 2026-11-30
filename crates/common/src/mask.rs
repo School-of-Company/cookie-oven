@@ -1,38 +1,46 @@
 //! Masks secrets and personal data in free text before it is stored or shown.
 
 const MASK: &str = "[REDACTED]";
-const EDGE_PUNCT: &[char] = &[
-    '(', ')', '[', ']', '<', '>', ',', '.', '!', '?', '"', '\'', ':', ';',
-];
 
-/// Replaces tokens, emails and phone numbers with `[REDACTED]`. Whitespace is kept as is.
+/// Replaces tokens, emails and phone numbers with `[REDACTED]`. Other text is kept as is.
 pub fn mask_sensitive(text: &str) -> String {
+    // Scan runs of candidate chars, so `토큰:xxx`, `` `xxx` `` and `token=xxx` are all caught.
     let mut out = String::with_capacity(text.len());
-    let mut word_start = None;
+    let mut run_start = None;
     for (i, c) in text.char_indices() {
-        match (c.is_whitespace(), word_start) {
-            (true, Some(s)) => {
-                out.push_str(&mask_word(&text[s..i]));
+        match (is_candidate(c), run_start) {
+            (true, None) => run_start = Some(i),
+            (true, Some(_)) => {}
+            (false, start) => {
+                if let Some(s) = start {
+                    push_masked(&mut out, &text[s..i]);
+                }
+                run_start = None;
                 out.push(c);
-                word_start = None;
             }
-            (true, None) => out.push(c),
-            (false, None) => word_start = Some(i),
-            (false, Some(_)) => {}
         }
     }
-    if let Some(s) = word_start {
-        out.push_str(&mask_word(&text[s..]));
+    if let Some(s) = run_start {
+        push_masked(&mut out, &text[s..]);
     }
     out
 }
 
-fn mask_word(word: &str) -> String {
-    let core = word.trim_matches(EDGE_PUNCT);
-    if core.is_empty() || !(is_token(core) || is_email(core) || is_phone(core)) {
-        return word.to_owned();
+fn is_candidate(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | '%')
+}
+
+fn push_masked(out: &mut String, run: &str) {
+    // A sentence-ending dot is not part of the value.
+    let core = run.trim_matches('.');
+    if !core.is_empty() && (is_token(core) || is_email(core) || is_phone(core)) {
+        let lead = run.len() - run.trim_start_matches('.').len();
+        out.push_str(&run[..lead]);
+        out.push_str(MASK);
+        out.push_str(&run[lead + core.len()..]);
+    } else {
+        out.push_str(run);
     }
-    word.replacen(core, MASK, 1)
 }
 
 // Discord-style token: three url-safe base64 parts joined by dots.
@@ -98,6 +106,22 @@ mod tests {
         ] {
             assert_eq!(mask_sensitive(s), s);
         }
+    }
+
+    #[test]
+    fn masks_values_glued_to_korean_or_markup() {
+        let token = format!("{}.{}.{}", "A".repeat(26), "b".repeat(6), "c".repeat(38));
+        assert_eq!(mask_sensitive("연락처:010-1234-5678"), "연락처:[REDACTED]");
+        assert_eq!(
+            mask_sensitive("메일은a@b.co입니다"),
+            "메일은[REDACTED]입니다"
+        );
+        assert_eq!(mask_sensitive(&format!("`{token}`")), "`[REDACTED]`");
+        assert_eq!(
+            mask_sensitive(&format!("?token={token}")),
+            "?token=[REDACTED]"
+        );
+        assert_eq!(mask_sensitive("<a@b.co>"), "<[REDACTED]>");
     }
 
     #[test]
