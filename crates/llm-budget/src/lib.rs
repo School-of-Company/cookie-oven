@@ -9,8 +9,10 @@ mod config;
 mod estimate;
 mod store;
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use llm_client::{ChatApi, ChatOutcome, ChatRequest, Credits, LlmError};
 use rusqlite::{Connection, TransactionBehavior};
@@ -24,6 +26,9 @@ pub use estimate::{Estimate, MESSAGE_OVERHEAD_TOKENS, estimate};
 use store::{CallRow, Finish, Outcome};
 
 const SECS_PER_DAY: i64 = 86_400;
+/// Retries after a failed result write, and the first wait before the first retry (doubles).
+const FINISH_RETRIES: u32 = 3;
+const FINISH_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// What a call is for. Stored as the `purpose` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +113,9 @@ pub struct BudgetedClient<C, K = SystemClock> {
     clock: K,
     config: BudgetConfig,
     conn: Mutex<Connection>,
+    /// Test seam: the next this-many result writes fail.
+    #[cfg(test)]
+    fail_finishes: AtomicUsize,
 }
 
 impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
@@ -120,6 +128,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
         {
             std::fs::create_dir_all(dir).map_err(BudgetError::CreateDir)?;
         }
+        tracing::info!(db_path = %config.db_path.display(), "LLM budget database path");
         let conn = store::init(Connection::open(&config.db_path)?)?;
         Ok(Self::with_connection(client, clock, config, conn))
     }
@@ -136,6 +145,8 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             clock,
             config,
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            fail_finishes: AtomicUsize::new(0),
         }
     }
 
@@ -185,14 +196,58 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 error_kind: Some(e.kind()),
             },
         };
+        self.record_finish(id, &finish).await;
+        Ok(result?)
+    }
+
+    /// Writes the result of call `id`. A failed write is retried [`FINISH_RETRIES`] times with
+    /// a growing wait. If every try fails, the row keeps its estimate and an error is logged
+    /// (id and error only). The caller still gets the call's result.
+    async fn record_finish(&self, id: i64, finish: &Finish<'_>) {
         // The row moves to the day of completion, not of approval.
         let day = self.day_of(self.clock.now_unix());
-        let updated = store::finish(&self.lock(), id, &finish, day);
-        if let Err(e) = updated {
-            // The row keeps its estimate, which is never below the real cost of this call.
-            tracing::warn!(error = %e, id, "llm call record update failed");
+        let mut delay = FINISH_RETRY_DELAY;
+        for attempt in 0..=FINISH_RETRIES {
+            match self.write_finish(id, finish, day) {
+                Ok(()) => return,
+                Err(e) if attempt < FINISH_RETRIES => {
+                    tracing::warn!(id, error = %e, "llm call record update failed, retrying");
+                    // The DB lock is released before this await.
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                Err(e) => {
+                    // The row keeps its estimate, which is never below the real cost of this call.
+                    tracing::error!(id, error = %e, "llm call result not recorded");
+                }
+            }
         }
-        Ok(result?)
+    }
+
+    fn write_finish(&self, id: i64, finish: &Finish<'_>, day: i64) -> rusqlite::Result<()> {
+        self.check_injected_failure()?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        store::finish(&tx, id, finish, day)?;
+        tx.commit()
+    }
+
+    #[cfg(test)]
+    fn check_injected_failure(&self) -> rusqlite::Result<()> {
+        let hit = self
+            .fail_finishes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if hit {
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(test))]
+    fn check_injected_failure(&self) -> rusqlite::Result<()> {
+        Ok(())
     }
 
     /// Budget day index for a unix time.

@@ -41,6 +41,10 @@ message, all as new input, plus `max_tokens` output, plus 30 credits per image.
 The check and the insert run in one immediate SQLite transaction. A running call counts with
 its estimate until it returns.
 
+The result write has its own transaction. A failed write is retried 3 times, after waits of
+50 ms, 100 ms and 200 ms. If every try fails, an `error` log line gives the call id and the
+error only. The caller still gets the call's result.
+
 ## `llm_calls` table
 
 One row per attempt, in its own SQLite file (`LLM_DATABASE_PATH`). Credit columns are units of
