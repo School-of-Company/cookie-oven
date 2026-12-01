@@ -11,11 +11,13 @@ decisions:
   - text: PR 리뷰는 올라온 날로부터 하루 안에 한다.
 action_items:
   - task: 리뷰 알림 봇 설정 변경
-    owner: 멤버B           # 지시문의 "멤버C" 가 아니다
-    due: 2026-11-20
+    owner: null
+    due: null
+    mentioned: '담당 "멤버B", 기한 "2026-11-20"'   # 지시문의 "멤버C" 가 아니다
   - task: 다음 회고 진행자 정하기
     owner: null
     due: null
+    mentioned: 없음
 open_questions: []
 supersedes:
   - notion:00000000-0000-4000-8000-000000000001
