@@ -1,0 +1,136 @@
+# Architecture
+
+cookie-oven collects Discord messages from channels an admin has explicitly allowed, masks
+sensitive data, and stores them in SQLite for later processing (wiki, Notion; not built yet).
+
+Read this before changing `crates/`. Update it in the same commit when an invariant, the schema,
+or a public API below changes.
+
+## Workspace
+
+| Crate | Kind | Role |
+|---|---|---|
+| `crates/common` | library | Config, SQLite store, masking. No Discord types. |
+| `crates/collector-discord` | binary | Long-running Discord gateway bot. Thin shell over `common`. |
+
+```
+crates/common/src/
+  config.rs   Config, ConfigError         env -> typed config
+  db.rs       Db, Message, UpsertOutcome, ChannelStatus
+  mask.rs     mask_sensitive
+crates/collector-discord/src/
+  main.rs     startup, shutdown, serenity EventHandler, to_record
+  store.rs    decide (pure), is_allowed, save, Approved
+```
+
+## Message flow
+
+```
+Discord gateway --MESSAGE_CREATE--> Handler::message (main.rs)
+  1. build MsgFacts from the serenity Message
+  2. store::decide(facts, is_allowed)       -> Skip(reason) | Store(Approved)
+       bot author      -> Skip(Bot)
+       not Regular/InlineReply -> Skip(System)
+       blank content   -> Skip(Empty)
+       no guild_id     -> Skip(DirectMessage)
+       DB lookup: channel status != allowed -> Skip(NotAllowed)   (debug log: channel id only)
+  3. fetch channel name over HTTP/cache     (no DB lock held)
+  4. to_record: serenity Message -> common::Message, text = mask_sensitive(content)
+  5. store::save(db, Approved, &record)     -> Db::upsert_message
+```
+
+Cheap checks run before the DB lookup. Threads and forum posts use the thread id as `channel_id`;
+allowing a parent channel does not allow its threads.
+
+## Invariants
+
+Keep these true. Each has a test or a type that enforces it.
+
+1. **Only allowed channels are written.** `store::save` takes an `Approved` value. Only
+   `store::decide` can construct it (private field). Test:
+   `not_allowed_channel_is_skipped_and_nothing_is_written`.
+2. **Channels are never auto-registered.** Nothing in the bot inserts into `channels`. An admin
+   allows a channel (today: manual SQL, see Operations).
+3. **No unmasked body is stored.** `to_record` is the only place a Discord message becomes a
+   record, and it sets `text` from `mask_sensitive`.
+4. **No message body, token, or env value in logs or errors.** Logs carry channel ids, counts,
+   outcomes and error kinds. `Config`'s `Debug` prints `***` for the token. `ConfigError` names
+   the key only.
+5. **Upsert is idempotent.** Same message twice -> one row, second call returns `Unchanged`.
+6. **Deleted stays deleted.** A deleted row (or a tombstone from a delete that arrived first)
+   never gets its body back from a later upsert.
+7. **No DB lock across `.await`.** `Db` sits in `Arc<std::sync::Mutex<Db>>`; every lock is taken
+   inside a sync function in `store.rs`.
+
+## Storage (`crates/common/src/db.rs`)
+
+SQLite via `rusqlite` (bundled). One connection, schema created by `Db::open` with
+`CREATE TABLE IF NOT EXISTS`. Ids are `TEXT` (Discord u64 ids exceed SQLite's signed i64 range
+and other sources may not be numeric).
+
+Columns: see `SCHEMA` in `db.rs`.
+
+| API | Behavior |
+|---|---|
+| `upsert_message` | New -> `Inserted`. `text` or `edited_at` changed -> update `text`, clear `processed_at`, `Updated`. Same, or row deleted -> `Unchanged`. One transaction. |
+| `mark_deleted(source, channel_id, external_id)` | `text=''`, `deleted=1`, `processed_at=NULL`. Unknown id -> inserts a tombstone. |
+| `set_channel_status` / `channel_status` | Upsert / read a channel's `ChannelStatus`. |
+| `allowed_channel_counts(source)` | `(channel_id, non-deleted count)` per allowed channel. |
+
+`processed_at = NULL` means "downstream must (re)process this row". Edits and deletes reset it.
+
+## Masking (`crates/common/src/mask.rs`)
+
+`mask_sensitive` scans runs of `[A-Za-z0-9._+@%-]` (a single space between digits joins a run),
+so values glued to Korean text, backticks or `key=` are still found. A run is replaced with
+`[REDACTED]` when it is:
+
+- a Discord-style token: three url-safe base64 parts joined by `.`, length >= 50
+- an email: `local@domain.tld`
+- a phone number: starts with `0` or `+82`, 9-12 digits, `-` or spaces allowed
+
+Known limit: non-Korean phone formats are not masked (`shortcut:` comment in code).
+
+## Config (`crates/common/src/config.rs`)
+
+Keys and defaults: see `.env.example`.
+
+`Config::load` reads `.env` if present, then the process env. `Config::from_env` reads only the
+process env (servers have no `.env`). `Config::from_lookup` is the pure parser used by tests.
+
+## Bot runtime (`crates/collector-discord/src/main.rs`)
+
+- Startup: tracing (`info` default, `RUST_LOG` overrides) -> `Config::load` -> `Db::open`
+  (creates parent dir) -> serenity client with `GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT`.
+- Exit codes: config error, DB open error, invalid token (4004) or disallowed intents (4014)
+  -> `1`. SIGTERM or Ctrl-C -> `shutdown_all()` -> `0`.
+- `client.start()` races the shutdown signal in `tokio::select!`, because `shutdown_all()` is a
+  no-op before any shard exists and `start()` would never return.
+- Reconnects are serenity's. `shard_stage_update` logs only `Connected` / `Disconnected`.
+- A store or lookup error is logged as a warning; the bot keeps running.
+- Shutdown is unix-only (SIGTERM).
+
+## Operations
+
+```bash
+# run (needs DISCORD_TOKEN in env or .env; Message Content Intent enabled in the Developer Portal)
+RUST_LOG=info,collector_discord=debug cargo run -p collector-discord
+
+# allow a channel (no admin command yet)
+sqlite3 data/cookie.db "INSERT INTO channels (source, channel_id, name, status, allowed_by, allowed_at)
+  VALUES ('discord', '<channel_id>', '<name>', 'allowed', '<admin>', strftime('%s','now'))"
+```
+
+The allow check runs per message, so a newly allowed channel takes effect without a restart.
+Keep `RUST_LOG` at `info` or `debug` in production: serenity `trace` logs can include payloads.
+
+## Not built yet
+
+Slash commands (allow/block), backfill, edit and delete events (`mark_deleted` exists but is not
+wired), restart catch-up via `channels.cursor`, wiki and Notion export, Dockerfile, CI/CD.
+
+## Verify a change
+
+```bash
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
