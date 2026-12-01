@@ -17,6 +17,21 @@ supersedes: []
 superseded_by: null
 owner: null
 due: null
+meeting_date: 2026-11-03
+attendees:
+  - 멤버A
+  - 멤버B
+absent:
+  - 멤버C
+action_items:
+  - task: 샘플 노트 세 개 작성
+    owner: null
+    due: null
+    mentioned: '담당 "LLM 쪽", 기한 "다음 회의 전까지"'
+  - task: 출처 검증기에서 형식 검사 추가 검토
+    owner: null
+    due: null
+    mentioned: 없음
 created: 2026-11-03
 updated: 2026-11-03
 ---
