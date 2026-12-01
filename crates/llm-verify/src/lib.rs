@@ -423,6 +423,133 @@ mod tests {
         }
     }
 
+    /// Creates a symbolic link. Returns the error when the environment does not allow it.
+    fn make_symlink(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            if is_dir {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link, is_dir);
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+    }
+
+    fn note_paths_relative(dir: &TempWiki) -> Vec<String> {
+        note_paths(dir.path())
+            .unwrap()
+            .notes
+            .iter()
+            .map(|p| {
+                p.strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn note_paths_skips_hidden_entries_and_non_md_files() {
+        let dir = TempWiki::new("paths");
+        dir.write("a.md", "");
+        dir.write("sub/B.MD", "");
+        dir.write("notes.txt", "");
+        dir.write(".git/config.md", "");
+        dir.write(".obsidian/x.md", "");
+        dir.write("sub/.hidden.md", "");
+        assert_eq!(note_paths_relative(&dir), vec!["a.md", "sub/B.MD"]);
+        assert!(note_paths(dir.path()).unwrap().links.is_empty());
+    }
+
+    #[test]
+    fn empty_wiki_has_no_notes_and_does_not_pass() {
+        let dir = TempWiki::new("empty");
+        dir.write("readme.txt", "");
+        let report = verify_wiki(dir.path(), &IdSet::default()).unwrap();
+        assert_eq!(report.total, 0);
+        assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn all_notes_passing_is_a_pass() {
+        let dir = TempWiki::new("pass");
+        dir.write("a.md", "---\nsource: [discord:1]\n---\nbody\n");
+        let index = IdSet::parse("discord:1\n").unwrap();
+        let report = verify_wiki(dir.path(), &index).unwrap();
+        assert_eq!(report.total, 1);
+        assert!(report.all_passed());
+    }
+
+    #[test]
+    fn invalid_utf8_note_is_reported_as_unreadable() {
+        let dir = TempWiki::new("utf8");
+        dir.write("bad.md", [0xff, 0xfe, 0x00]);
+        let report = verify_wiki(dir.path(), &IdSet::default()).unwrap();
+        assert_eq!(report.notes[0].failures, vec![Failure::Unreadable]);
+        assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn symlinks_are_reported_and_not_followed() {
+        let dir = TempWiki::new("links");
+        dir.write("real.md", "no frontmatter\n");
+        let outside = TempWiki::new("links-target");
+        outside.write("note.md", "---\nsource: [discord:1]\n---\n");
+        let links = [
+            (
+                outside.path().join("note.md"),
+                dir.path().join("linked.md"),
+                false,
+            ),
+            (
+                outside.path().to_path_buf(),
+                dir.path().join("folder"),
+                true,
+            ),
+            (dir.path().to_path_buf(), dir.path().join("loop"), true),
+        ];
+        for (target, link, is_dir) in &links {
+            if let Err(e) = make_symlink(target, link, *is_dir) {
+                eprintln!("skipped symlink test: cannot create a link here: {e}");
+                return;
+            }
+        }
+        let report = verify_wiki(dir.path(), &IdSet::default()).unwrap();
+        // real.md, folder, linked.md, loop. The note inside the linked folder is not reached.
+        assert_eq!(report.total, 4);
+        let links_failed: Vec<&str> = report
+            .notes
+            .iter()
+            .filter(|n| n.failures == vec![Failure::SymbolicLink])
+            .map(|n| n.path.as_str())
+            .collect();
+        assert_eq!(links_failed, vec!["folder", "linked.md", "loop"]);
+        assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn symbolic_link_failure_text_and_json() {
+        assert_eq!(
+            Failure::SymbolicLink.to_string(),
+            "symbolic link not verified"
+        );
+        assert_eq!(
+            serde_json::to_string(&Failure::SymbolicLink).unwrap(),
+            r#"{"kind":"symbolic_link"}"#
+        );
+    }
+
     #[test]
     fn only_invalid_utf8_is_unreadable_other_io_errors_abort() {
         let dir = TempWiki::new("read");
