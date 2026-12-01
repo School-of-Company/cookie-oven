@@ -935,6 +935,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-wiki"
+version = "0.1.0"
+dependencies = [
+ "llm-verify",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
