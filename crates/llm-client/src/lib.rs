@@ -81,10 +81,7 @@ impl<T: Transport> LlmClient<T> {
             .await?;
         Ok(ChatOutcome {
             response: decode(&resp.body)?,
-            remaining_credits: resp
-                .remaining_credits
-                .as_deref()
-                .and_then(Credits::parse_decimal),
+            remaining_credits: resp.remaining_credits.as_deref().and_then(parse_remaining),
             attempts,
         })
     }
@@ -146,6 +143,20 @@ impl<T: Transport> ChatApi for LlmClient<T> {
     ) -> impl Future<Output = Result<ChatOutcome, LlmError>> + Send {
         LlmClient::chat(self, req)
     }
+}
+
+/// Parses the remaining-credit header. A header that is present but not a number is logged
+/// and treated as absent. The value is logged because the header is numeric when it is sent.
+fn parse_remaining(raw: &str) -> Option<Credits> {
+    let parsed = Credits::parse_decimal(raw);
+    if parsed.is_none() {
+        tracing::warn!(
+            header = REMAINING_CREDITS_HEADER,
+            value = raw,
+            "remaining credit header is not a number; balance check skipped"
+        );
+    }
+    parsed
 }
 
 fn decode<R: DeserializeOwned>(body: &[u8]) -> Result<R, LlmError> {

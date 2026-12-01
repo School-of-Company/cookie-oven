@@ -2,11 +2,16 @@
 
 use serde::Deserialize;
 
-/// Why the transport failed before an HTTP status arrived.
+/// Why the transport failed before an HTTP status arrived. Only the class is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportErrorKind {
+    /// Connection, TLS or DNS failure. The request was not sent.
     Connect,
     Timeout,
+    /// Failure while sending or reading the body. The request may have been sent.
+    Body,
+    /// The request could not be built. Nothing was sent.
+    Request,
     Other,
 }
 
@@ -70,7 +75,12 @@ impl LlmError {
     pub fn may_have_charged(&self) -> bool {
         matches!(
             self,
-            Self::Decode | Self::Transport(TransportErrorKind::Timeout | TransportErrorKind::Other)
+            Self::Decode
+                | Self::Transport(
+                    TransportErrorKind::Timeout
+                        | TransportErrorKind::Body
+                        | TransportErrorKind::Other
+                )
         )
     }
 

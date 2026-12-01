@@ -367,6 +367,58 @@ async fn other_errors_are_classified_and_not_retried() {
 }
 
 #[tokio::test]
+async fn an_unparseable_or_missing_balance_header_gives_none() {
+    for header in [Some("n/a"), Some(""), None] {
+        let mut r = chat_reply().unwrap();
+        r.remaining_credits = header.map(str::to_owned);
+        let c = client(FakeTransport::with(vec![Ok(r)]));
+
+        let out = c.chat(&request()).await.unwrap();
+
+        assert_eq!(out.remaining_credits, None, "{header:?}");
+    }
+}
+
+#[tokio::test]
+async fn transport_errors_are_not_retried() {
+    for kind in [
+        TransportErrorKind::Connect,
+        TransportErrorKind::Timeout,
+        TransportErrorKind::Body,
+        TransportErrorKind::Request,
+        TransportErrorKind::Other,
+    ] {
+        let c = client(FakeTransport::with(vec![Err(kind)]));
+
+        let err = c.chat(&request()).await.unwrap_err();
+
+        assert_eq!(err, LlmError::Transport(kind));
+        assert_eq!(c.transport.requests.lock().unwrap().len(), 1, "{kind:?}");
+        assert!(c.transport.sleeps.lock().unwrap().is_empty(), "{kind:?}");
+    }
+}
+
+#[test]
+fn only_sent_or_read_transport_errors_may_have_charged() {
+    assert!(!LlmError::Transport(TransportErrorKind::Connect).may_have_charged());
+    assert!(!LlmError::Transport(TransportErrorKind::Request).may_have_charged());
+    assert!(LlmError::Transport(TransportErrorKind::Body).may_have_charged());
+    assert!(LlmError::Transport(TransportErrorKind::Timeout).may_have_charged());
+}
+
+#[tokio::test]
+async fn service_unavailable_reports_unavailable_when_retries_run_out() {
+    let c = client(FakeTransport::with(vec![
+        error_reply(503, "service_unavailable"),
+        error_reply(503, "service_unavailable"),
+        error_reply(503, "service_unavailable"),
+    ]));
+
+    assert_eq!(c.chat(&request()).await.unwrap_err(), LlmError::Unavailable);
+    assert_eq!(c.transport.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn quota_is_recognized_from_type_alone() {
     let body = json!({"error": {"message": "SECRET-ERROR-BODY", "type": "insufficient_quota", "code": "other"}});
     let c = client(FakeTransport::with(vec![reply(429, body, None)]));
