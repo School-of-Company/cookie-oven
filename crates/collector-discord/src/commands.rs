@@ -15,11 +15,10 @@ use poise::serenity_prelude::{
 };
 use tracing::{info, warn};
 
-use crate::store::{self, SOURCE, lock};
+use crate::store::{SOURCE, lock};
 
 pub struct Data {
     pub db: Arc<Mutex<Db>>,
-    pub admins: Vec<u64>,
     pub attachments_dir: std::path::PathBuf,
 }
 
@@ -27,7 +26,6 @@ pub type Error = anyhow::Error;
 type Ctx<'a> = poise::Context<'a, Data, Error>;
 
 const NOTICE: &str = "이 채널은 쿠키 위키 정리를 위해 수집됩니다.";
-const NO_PERMISSION: &str = "권한이 없어요";
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn all() -> Vec<poise::Command<Data, Error>> {
@@ -55,9 +53,6 @@ async fn start(
     #[channel_types("Text", "PublicThread", "PrivateThread")]
     channel: Option<GuildChannel>,
 ) -> Result<(), Error> {
-    if !admin(ctx).await? {
-        return Ok(());
-    }
     let Some(target) = target_channel(ctx, channel).await? else {
         return Ok(());
     };
@@ -99,9 +94,6 @@ async fn stop(
     #[channel_types("Text", "PublicThread", "PrivateThread")]
     channel: Option<GuildChannel>,
 ) -> Result<(), Error> {
-    if !admin(ctx).await? {
-        return Ok(());
-    }
     let Some(target) = target_channel(ctx, channel).await? else {
         return Ok(());
     };
@@ -121,9 +113,6 @@ async fn stop(
 /// 수집 중인 채널과 저장 건수를 보여줘요
 #[poise::command(slash_command, rename = "상태", guild_only, ephemeral)]
 async fn status(ctx: Ctx<'_>) -> Result<(), Error> {
-    if !admin(ctx).await? {
-        return Ok(());
-    }
     let rows = lock(&ctx.data().db).channel_overview(SOURCE)?;
     reply(ctx, status_text(&rows)).await
 }
@@ -137,9 +126,6 @@ async fn delete(
     #[channel_types("Text", "PublicThread", "PrivateThread")]
     channel: Option<GuildChannel>,
 ) -> Result<(), Error> {
-    if !admin(ctx).await? {
-        return Ok(());
-    }
     let Some(target) = target_channel(ctx, channel).await? else {
         return Ok(());
     };
@@ -235,16 +221,6 @@ async fn delete(
         )
         .await?;
     Ok(())
-}
-
-/// The only permission gate: the invoker must be in `ADMIN_USER_IDS`. The command itself is
-/// visible to everyone in the server.
-async fn admin(ctx: Ctx<'_>) -> Result<bool, Error> {
-    let ok = store::is_admin(ctx.author().id.get(), &ctx.data().admins);
-    if !ok {
-        ctx.say(NO_PERMISSION).await?;
-    }
-    Ok(ok)
 }
 
 /// The channel a command acts on: the option, else the current channel. A thread resolves

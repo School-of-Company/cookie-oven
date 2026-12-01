@@ -308,7 +308,6 @@ async fn main() -> ExitCode {
     };
     let data = commands::Data {
         db,
-        admins: config.admin_user_ids.clone(),
         attachments_dir,
     };
     let dev_guild = config.dev_guild_id;

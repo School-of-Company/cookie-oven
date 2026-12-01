@@ -94,11 +94,6 @@ pub fn decide(
     Decision::Skip(reason)
 }
 
-/// Gate for every `/읽기` command. An empty admin list allows no one.
-pub fn is_admin(user_id: u64, admins: &[u64]) -> bool {
-    admins.contains(&user_id)
-}
-
 /// True for a `collect` channel that is allowed. A lookup error counts as not allowed.
 pub fn is_allowed(db: &Mutex<Db>, channel_id: &str) -> bool {
     match lock(db).is_collecting(SOURCE, channel_id) {
@@ -360,13 +355,6 @@ mod tests {
         ] {
             assert_eq!(check(target), Decision::Skip(want), "{target:?}");
         }
-    }
-
-    #[test]
-    fn admin_check() {
-        assert!(is_admin(7, &[1, 7]));
-        assert!(!is_admin(8, &[1, 7]));
-        assert!(!is_admin(7, &[]));
     }
 
     #[test]
