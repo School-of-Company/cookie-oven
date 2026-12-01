@@ -7,8 +7,14 @@ pub fn mask_sensitive(text: &str) -> String {
     // Scan runs of candidate chars, so `토큰:xxx`, `` `xxx` `` and `token=xxx` are all caught.
     let mut out = String::with_capacity(text.len());
     let mut run_start = None;
+    let mut prev = None;
     for (i, c) in text.char_indices() {
-        match (is_candidate(c), run_start) {
+        // A single space between digits joins the run, so `010 1234 5678` is one candidate.
+        let digit_gap = c == ' '
+            && prev.is_some_and(|p: char| p.is_ascii_digit())
+            && text[i + 1..].starts_with(|n: char| n.is_ascii_digit());
+        prev = Some(c);
+        match (is_candidate(c) || digit_gap, run_start) {
             (true, None) => run_start = Some(i),
             (true, Some(_)) => {}
             (false, start) => {
@@ -31,6 +37,16 @@ fn is_candidate(c: char) -> bool {
 }
 
 fn push_masked(out: &mut String, run: &str) {
+    if run.contains(' ') && !is_phone(run.trim_matches('.')) {
+        // Not a spaced phone number: check each word on its own.
+        for (n, part) in run.split(' ').enumerate() {
+            if n > 0 {
+                out.push(' ');
+            }
+            push_masked(out, part);
+        }
+        return;
+    }
     // A sentence-ending dot is not part of the value.
     let core = run.trim_matches('.');
     if !core.is_empty() && (is_token(core) || is_email(core) || is_phone(core)) {
@@ -72,7 +88,7 @@ fn is_email(s: &str) -> bool {
 fn is_phone(s: &str) -> bool {
     if !s
         .chars()
-        .all(|c| c.is_ascii_digit() || c == '-' || c == '+')
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | ' '))
     {
         return false;
     }
@@ -128,5 +144,14 @@ mod tests {
     fn masks_plain_and_international_phone() {
         assert_eq!(mask_sensitive("01012345678"), MASK);
         assert_eq!(mask_sensitive("+82-10-1234-5678"), MASK);
+        assert_eq!(mask_sensitive("번호 010 1234 5678."), "번호 [REDACTED].");
+        assert_eq!(mask_sensitive("+82 10 1234 5678"), MASK);
+    }
+
+    #[test]
+    fn spaced_digits_do_not_hide_other_values() {
+        let token = format!("{}.{}.{}", "A".repeat(26), "b".repeat(6), "c1".repeat(19));
+        assert_eq!(mask_sensitive(&format!("{token} 1")), "[REDACTED] 1");
+        assert_eq!(mask_sensitive("버전 1 2 3"), "버전 1 2 3");
     }
 }
