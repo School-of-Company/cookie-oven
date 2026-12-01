@@ -10,7 +10,6 @@ pub const ENV_LOCK_DIR: &str = "LLM_LOCK_DIR";
 pub const ENV_MAX_RETRIES: &str = "LLM_MAX_RETRIES";
 
 pub const DEFAULT_BASE_URL: &str = "https://jeb.https.gsmsv.site";
-const DEFAULT_LOCK_DIR: &str = "data/llm-locks";
 const DEFAULT_MAX_RETRIES: u32 = 3;
 
 // Errors name the key and the bad entry only. They never carry the API key.
@@ -26,9 +25,9 @@ pub enum ConfigError {
 pub struct ClientConfig {
     /// Without the `/v1/...` path and without a trailing slash.
     pub base_url: String,
-    /// Directory for the per-key lock files that serialize requests across processes.
-    /// `None` serializes within this process only.
-    pub lock_dir: Option<PathBuf>,
+    /// Absolute directory for the per-key lock files. Every process that uses the same key
+    /// must use the same directory, so the lock files are shared.
+    pub lock_dir: PathBuf,
     /// Extra attempts after a 502 or 503.
     pub max_retries: u32,
     /// First retry delay; doubles on each retry.
@@ -37,19 +36,6 @@ pub struct ClientConfig {
     pub lock_timeout: Duration,
     /// Delay between lock attempts.
     pub lock_poll: Duration,
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            base_url: DEFAULT_BASE_URL.to_owned(),
-            lock_dir: Some(PathBuf::from(DEFAULT_LOCK_DIR)),
-            max_retries: DEFAULT_MAX_RETRIES,
-            backoff_base: Duration::from_secs(1),
-            lock_timeout: Duration::from_secs(600),
-            lock_poll: Duration::from_millis(200),
-        }
-    }
 }
 
 impl ClientConfig {
@@ -64,21 +50,56 @@ impl ClientConfig {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
-        let mut c = Self::default();
-        if let Some(url) = non_empty(ENV_BASE_URL) {
-            c.base_url = url.trim_end_matches('/').to_owned();
+        let base_url = match non_empty(ENV_BASE_URL) {
+            None => DEFAULT_BASE_URL.to_owned(),
+            Some(raw) => checked_base_url(&raw)?,
+        };
+        let raw_dir = non_empty(ENV_LOCK_DIR).ok_or(ConfigError::Missing(ENV_LOCK_DIR))?;
+        let lock_dir = PathBuf::from(&raw_dir);
+        if !lock_dir.is_absolute() {
+            return Err(ConfigError::Invalid {
+                key: ENV_LOCK_DIR,
+                entry: raw_dir,
+            });
         }
-        if let Some(dir) = non_empty(ENV_LOCK_DIR) {
-            c.lock_dir = Some(dir.into());
-        }
-        if let Some(raw) = non_empty(ENV_MAX_RETRIES) {
-            c.max_retries = raw.parse().map_err(|_| ConfigError::Invalid {
+        let max_retries = match non_empty(ENV_MAX_RETRIES) {
+            None => DEFAULT_MAX_RETRIES,
+            Some(raw) => raw.parse().map_err(|_| ConfigError::Invalid {
                 key: ENV_MAX_RETRIES,
                 entry: raw,
-            })?;
-        }
-        Ok(c)
+            })?,
+        };
+        Ok(Self {
+            base_url,
+            lock_dir,
+            max_retries,
+            backoff_base: Duration::from_secs(1),
+            lock_timeout: Duration::from_secs(600),
+            lock_poll: Duration::from_millis(200),
+        })
     }
+}
+
+/// `https://` only. `http://` is allowed for a loopback host, so local test servers work
+/// without sending the key in clear text to any other host.
+fn checked_base_url(raw: &str) -> Result<String, ConfigError> {
+    let invalid = |why: &str| ConfigError::Invalid {
+        key: ENV_BASE_URL,
+        entry: why.to_owned(),
+    };
+    let url = url::Url::parse(raw).map_err(|_| invalid("unparseable URL"))?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err(invalid(
+                "http:// is allowed only for localhost, 127.0.0.1 and [::1]",
+            ));
+        }
+        _ => return Err(invalid("scheme must be https://")),
+    }
+    Ok(raw.trim_end_matches('/').to_owned())
 }
 
 /// The AI Hub key. Read from the process environment only. `Debug` prints `***` and there is

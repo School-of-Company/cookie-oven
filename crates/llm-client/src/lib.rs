@@ -56,21 +56,15 @@ pub struct LlmClient<T> {
 }
 
 impl<T: Transport> LlmClient<T> {
-    /// Creates the lock directory if one is configured.
+    /// Creates the lock directory and logs its path.
     pub fn new(transport: T, key: ApiKey, config: ClientConfig) -> Result<Self, LlmError> {
         let lock_files = |prefix: &str, n: usize| -> Vec<PathBuf> {
-            config
-                .lock_dir
-                .as_deref()
-                .map_or_else(Vec::new, |dir: &Path| {
-                    (0..n)
-                        .map(|i| dir.join(format!("{prefix}-{i}.lock")))
-                        .collect()
-                })
+            (0..n)
+                .map(|i| config.lock_dir.join(format!("{prefix}-{i}.lock")))
+                .collect()
         };
-        if let Some(dir) = &config.lock_dir {
-            std::fs::create_dir_all(dir).map_err(|e| LlmError::Lock(e.kind()))?;
-        }
+        std::fs::create_dir_all(&config.lock_dir).map_err(|e| LlmError::Lock(e.kind()))?;
+        tracing::info!(lock_dir = %config.lock_dir.display(), "LLM request lock directory");
         Ok(Self {
             chat_gate: Gate::new(lock_files("chat", CHAT_CONCURRENCY)),
             embed_gate: Gate::new(lock_files("embed", EMBED_CONCURRENCY)),
