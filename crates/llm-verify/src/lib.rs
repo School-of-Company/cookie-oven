@@ -13,7 +13,8 @@
 //!
 //! `<FILE>` lists the known ids, one `<source>:<external_id>` per line (blank lines and `#`
 //! comments are skipped). `.md` files under `<WIKI_DIR>` are found recursively; hidden entries
-//! (`.obsidian`, `.git`) are skipped. Output: one `PASS`/`FAIL` line per note with failure
+//! (`.obsidian`, `.git`) are skipped. Symbolic links (files, folders, junctions) are not followed;
+//! each one is reported as a failed note. Output: one `PASS`/`FAIL` line per note with failure
 //! reasons, then `notes= passed= failed= pass_rate=`. `--json` prints the [`Report`] as JSON.
 //! Results are not stored.
 //!
@@ -115,6 +116,8 @@ pub enum Failure {
     UnknownSource { id: String },
     /// The note file could not be read as UTF-8 text.
     Unreadable,
+    /// The path is a symbolic link (or junction). Links are not followed, so it is not verified.
+    SymbolicLink,
 }
 
 impl fmt::Display for Failure {
@@ -134,6 +137,7 @@ impl fmt::Display for Failure {
             }
             Self::UnknownSource { id } => write!(f, "source id {id} not in source index"),
             Self::Unreadable => f.write_str("file is not readable UTF-8 text"),
+            Self::SymbolicLink => f.write_str("symbolic link not verified"),
         }
     }
 }
@@ -248,10 +252,20 @@ impl Report {
     }
 }
 
-/// Lists `.md` files under `dir`, recursively, sorted. Hidden entries (`.obsidian`, `.git`) are
-/// skipped.
-pub fn note_paths(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
+/// What [`note_paths`] found under a wiki folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// `.md` files, sorted.
+    pub notes: Vec<PathBuf>,
+    /// Symbolic links and junctions, to files or folders, sorted. They are never followed.
+    pub links: Vec<PathBuf>,
+}
+
+/// Lists `.md` files under `dir`, recursively, and the symbolic links met on the way. Hidden
+/// entries (`.obsidian`, `.git`) are skipped. Links are recorded, not followed, so a link cannot
+/// loop back into the tree.
+pub fn note_paths(dir: &Path) -> Result<Listing> {
+    let mut out = Listing::default();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).with_context(|| format!("read dir {}", d.display()))? {
@@ -261,37 +275,49 @@ pub fn note_paths(dir: &Path) -> Result<Vec<PathBuf>> {
             }
             let path = entry.path();
             let kind = entry.file_type()?;
-            if kind.is_dir() {
+            if kind.is_symlink() {
+                out.links.push(path);
+            } else if kind.is_dir() {
                 stack.push(path);
             } else if kind.is_file()
                 && path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
             {
-                out.push(path);
+                out.notes.push(path);
             }
         }
     }
-    out.sort();
+    out.notes.sort();
+    out.links.sort();
     Ok(out)
 }
 
-/// Verifies every note under `dir`.
+/// Verifies every note under `dir`. Each symbolic link under `dir` is one failed entry.
 pub fn verify_wiki(dir: &Path, index: &impl MessageIndex) -> Result<Report> {
+    let listing = note_paths(dir)?;
     let mut notes = Vec::new();
-    for path in note_paths(dir)? {
-        let failures = match std::fs::read_to_string(&path) {
+    for path in &listing.notes {
+        let failures = match std::fs::read_to_string(path) {
             Ok(text) => verify_note(&text, index)?,
             Err(_) => vec![Failure::Unreadable],
         };
-        let rel = path.strip_prefix(dir).unwrap_or(&path);
-        notes.push(NoteReport {
-            path: rel.to_string_lossy().replace('\\', "/"),
-            passed: failures.is_empty(),
-            failures,
-        });
+        notes.push(note_report(dir, path, failures));
     }
+    for path in &listing.links {
+        notes.push(note_report(dir, path, vec![Failure::SymbolicLink]));
+    }
+    notes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Report::from_notes(notes))
+}
+
+fn note_report(dir: &Path, path: &Path, failures: Vec<Failure>) -> NoteReport {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    NoteReport {
+        path: rel.to_string_lossy().replace('\\', "/"),
+        passed: failures.is_empty(),
+        failures,
+    }
 }
 
 #[cfg(test)]
