@@ -307,14 +307,25 @@ pub fn note_paths(dir: &Path) -> Result<Listing> {
     Ok(out)
 }
 
+/// Reads a note as UTF-8 text. `Ok(None)` means the bytes are not UTF-8 text. Any other I/O error
+/// (permission, lock, missing file) is an `Err`, not a note failure.
+fn read_note(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read note {}", path.display())),
+    }
+}
+
 /// Verifies every note under `dir`. Each symbolic link under `dir` is one failed entry.
+/// An I/O error while reading a note aborts with `Err`.
 pub fn verify_wiki(dir: &Path, index: &impl MessageIndex) -> Result<Report> {
     let listing = note_paths(dir)?;
     let mut notes = Vec::new();
     for path in &listing.notes {
-        let failures = match std::fs::read_to_string(path) {
-            Ok(text) => verify_note(&text, index)?,
-            Err(_) => vec![Failure::Unreadable],
+        let failures = match read_note(path)? {
+            Some(text) => verify_note(&text, index)?,
+            None => vec![Failure::Unreadable],
         };
         notes.push(note_report(dir, path, failures));
     }
@@ -337,6 +348,7 @@ fn note_report(dir: &Path, path: &Path, failures: Vec<Failure>) -> NoteReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct BrokenIndex;
 
@@ -374,6 +386,49 @@ mod tests {
     fn id_set_rejects_malformed_line_with_its_number() {
         let err = IdSet::parse("discord:1\nbroken\n").unwrap_err();
         assert!(err.to_string().starts_with("line 2:"), "{err}");
+    }
+
+    /// A fresh folder under the system temp dir, removed on drop. The name includes the process
+    /// id and a per-process counter, so each test gets its own folder.
+    struct TempWiki(PathBuf);
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    impl TempWiki {
+        fn new(label: &str) -> Self {
+            let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("llm-verify-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write(&self, rel: &str, bytes: impl AsRef<[u8]>) {
+            let file = self.0.join(rel);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(file, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TempWiki {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_invalid_utf8_is_unreadable_other_io_errors_abort() {
+        let dir = TempWiki::new("read");
+        dir.write("bad.md", [0xff, 0xfe, 0x00]);
+        assert_eq!(read_note(&dir.path().join("bad.md")).unwrap(), None);
+        assert!(read_note(&dir.path().join("missing.md")).is_err());
     }
 
     #[test]
