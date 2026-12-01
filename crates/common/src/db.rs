@@ -146,11 +146,16 @@ impl Db {
         Ok(outcome)
     }
 
-    /// Clears the body and flags the message as deleted. Unknown ids are a no-op.
-    pub fn mark_deleted(&self, source: &str, external_id: &str) -> Result<()> {
+    /// Clears the body, flags the message as deleted and resets `processed_at` so later
+    /// stages see the deletion. An unknown id leaves a tombstone, so a late delivery stays empty.
+    pub fn mark_deleted(&self, source: &str, channel_id: &str, external_id: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET text = '', deleted = 1 WHERE source = ?1 AND external_id = ?2",
-            params![source, external_id],
+            "INSERT INTO messages (source, channel_id, channel_name, author_id, author_name,
+                                   ts, text, url, external_id, deleted)
+             VALUES (?1, ?2, '', '', '', 0, '', '', ?3, 1)
+             ON CONFLICT (source, external_id) DO UPDATE SET
+                 text = '', deleted = 1, processed_at = NULL",
+            params![source, channel_id, external_id],
         )?;
         Ok(())
     }
@@ -286,7 +291,7 @@ mod tests {
         let mut db = db_with_allowed_channel();
         db.upsert_message(&msg("1", "secret")).unwrap();
         db.upsert_message(&msg("2", "keep")).unwrap();
-        db.mark_deleted("discord", "1").unwrap();
+        db.mark_deleted("discord", "100", "1").unwrap();
 
         assert_eq!(stored(&db, "1"), (String::new(), None, true, None));
         assert_eq!(count(&db), 1);
@@ -296,6 +301,29 @@ mod tests {
             UpsertOutcome::Unchanged
         );
         assert_eq!(stored(&db, "1").0, "");
+    }
+
+    #[test]
+    fn delete_resets_processed_at() {
+        let mut db = db_with_allowed_channel();
+        db.upsert_message(&msg("1", "hi")).unwrap();
+        db.conn
+            .execute("UPDATE messages SET processed_at = 5", [])
+            .unwrap();
+        db.mark_deleted("discord", "100", "1").unwrap();
+        assert_eq!(stored(&db, "1").3, None);
+    }
+
+    #[test]
+    fn delete_before_message_leaves_tombstone() {
+        let mut db = db_with_allowed_channel();
+        db.mark_deleted("discord", "100", "9").unwrap();
+        assert_eq!(
+            db.upsert_message(&msg("9", "late")).unwrap(),
+            UpsertOutcome::Unchanged
+        );
+        assert_eq!(stored(&db, "9").0, "");
+        assert_eq!(count(&db), 0);
     }
 
     #[test]
