@@ -46,11 +46,17 @@ impl ReqwestTransport {
     }
 }
 
+/// Keeps only the class of the error. The URL, headers and body never leave this function.
+/// TLS and DNS failures are reported as `Connect`.
 fn kind(e: &reqwest::Error) -> TransportErrorKind {
     if e.is_timeout() {
         TransportErrorKind::Timeout
     } else if e.is_connect() {
         TransportErrorKind::Connect
+    } else if e.is_body() || e.is_decode() {
+        TransportErrorKind::Body
+    } else if e.is_request() {
+        TransportErrorKind::Request
     } else {
         TransportErrorKind::Other
     }
@@ -73,11 +79,11 @@ impl Transport for ReqwestTransport {
             .await
             .map_err(|e| kind(&e))?;
         let status = resp.status().as_u16();
+        // A header that is present but not ASCII becomes "", which the caller logs as unparseable.
         let remaining_credits = resp
             .headers()
             .get(REMAINING_CREDITS_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+            .map(|v| v.to_str().unwrap_or_default().to_owned());
         let body = resp.bytes().await.map_err(|e| kind(&e))?.to_vec();
         Ok(HttpResponse {
             status,

@@ -22,7 +22,7 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Message {
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,17 +79,6 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             ..Self::text(Role::Tool, text)
         }
-    }
-}
-
-impl fmt::Debug for Message {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Message")
-            .field("role", &self.role)
-            .field("content", &self.content)
-            .field("tool_calls", &self.tool_calls)
-            .field("tool_call_id", &self.tool_call_id)
-            .finish()
     }
 }
 

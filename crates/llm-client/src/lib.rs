@@ -56,21 +56,15 @@ pub struct LlmClient<T> {
 }
 
 impl<T: Transport> LlmClient<T> {
-    /// Creates the lock directory if one is configured.
+    /// Creates the lock directory and logs its path.
     pub fn new(transport: T, key: ApiKey, config: ClientConfig) -> Result<Self, LlmError> {
         let lock_files = |prefix: &str, n: usize| -> Vec<PathBuf> {
-            config
-                .lock_dir
-                .as_deref()
-                .map_or_else(Vec::new, |dir: &Path| {
-                    (0..n)
-                        .map(|i| dir.join(format!("{prefix}-{i}.lock")))
-                        .collect()
-                })
+            (0..n)
+                .map(|i| config.lock_dir.join(format!("{prefix}-{i}.lock")))
+                .collect()
         };
-        if let Some(dir) = &config.lock_dir {
-            std::fs::create_dir_all(dir).map_err(|e| LlmError::Lock(e.kind()))?;
-        }
+        std::fs::create_dir_all(&config.lock_dir).map_err(|e| LlmError::Lock(e.kind()))?;
+        tracing::info!(lock_dir = %config.lock_dir.display(), "LLM request lock directory");
         Ok(Self {
             chat_gate: Gate::new(lock_files("chat", CHAT_CONCURRENCY)),
             embed_gate: Gate::new(lock_files("embed", EMBED_CONCURRENCY)),
@@ -87,10 +81,7 @@ impl<T: Transport> LlmClient<T> {
             .await?;
         Ok(ChatOutcome {
             response: decode(&resp.body)?,
-            remaining_credits: resp
-                .remaining_credits
-                .as_deref()
-                .and_then(Credits::parse_decimal),
+            remaining_credits: resp.remaining_credits.as_deref().and_then(parse_remaining),
             attempts,
         })
     }
@@ -152,6 +143,20 @@ impl<T: Transport> ChatApi for LlmClient<T> {
     ) -> impl Future<Output = Result<ChatOutcome, LlmError>> + Send {
         LlmClient::chat(self, req)
     }
+}
+
+/// Parses the remaining-credit header. A header that is present but not a number is logged
+/// and treated as absent. The value is logged because the header is numeric when it is sent.
+fn parse_remaining(raw: &str) -> Option<Credits> {
+    let parsed = Credits::parse_decimal(raw);
+    if parsed.is_none() {
+        tracing::warn!(
+            header = REMAINING_CREDITS_HEADER,
+            value = raw,
+            "remaining credit header is not a number; balance check skipped"
+        );
+    }
+    parsed
 }
 
 fn decode<R: DeserializeOwned>(body: &[u8]) -> Result<R, LlmError> {

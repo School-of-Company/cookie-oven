@@ -122,7 +122,7 @@ fn request(prompt: &str, max_tokens: u64) -> ChatRequest {
 
 /// Estimate of `request("p", max)`: 17 input tokens * 10 + max * 300 units.
 fn est(max: u64) -> u64 {
-    credits_for(MESSAGE_OVERHEAD_TOKENS + 1, 0, max, 0).units()
+    credits_for(MESSAGE_OVERHEAD_TOKENS + 1, 0, max, 0).0
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -446,4 +446,292 @@ async fn request_without_max_tokens_is_refused_before_recording() {
     assert!(matches!(err, BudgetError::MaxTokensRequired));
     assert!(rows(&b).is_empty());
     assert_eq!(b.client.calls.load(Ordering::SeqCst), 0);
+}
+
+/// Replies with `remaining` as the header, and moves the clock to `to` while the call runs.
+struct ClockJumpChat<'a> {
+    inner: FakeChat,
+    clock: &'a FakeClock,
+    to: i64,
+}
+
+impl ChatApi for ClockJumpChat<'_> {
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatOutcome, LlmError> {
+        self.clock.0.store(self.to, Ordering::SeqCst);
+        self.inner.chat(req).await
+    }
+}
+
+fn reply_with_header(remaining: Option<Credits>) -> FakeChat {
+    FakeChat::new(vec![Reply::Ok {
+        prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+        cached: 0,
+        output: 10,
+        remaining,
+    }])
+}
+
+fn finished(credits: u64, remaining: Option<u64>) -> Finish<'static> {
+    Finish {
+        outcome: Outcome::Allowed,
+        input_tokens: MESSAGE_OVERHEAD_TOKENS + 1,
+        cached_tokens: 0,
+        output_tokens: 10,
+        credit_units: credits,
+        remaining_credit_units: remaining,
+        error_kind: None,
+    }
+}
+
+#[tokio::test]
+async fn quota_block_is_released_on_the_next_day() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![
+        Reply::Err(LlmError::QuotaExhausted),
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: None,
+        },
+    ]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    let req = request("p", 10);
+
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+    assert!(matches!(err, BudgetError::ProviderQuotaExhausted));
+
+    clock.0.store(MIDNIGHT_KST + SECS_PER_DAY, Ordering::SeqCst);
+    b.call(Purpose::Ask, None, &req).await.unwrap();
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn low_header_balance_is_released_on_the_next_day() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let b = BudgetedClient::open_in_memory(
+        reply_with_header(Some(Credits(est(10) - 1))),
+        &clock,
+        config(100_000_000, 10),
+    )
+    .unwrap();
+    let req = request("p", 10);
+
+    b.call(Purpose::Draft, None, &req).await.unwrap();
+    let err = b.call(Purpose::Draft, None, &req).await.unwrap_err();
+    assert!(matches!(err, BudgetError::DailyCreditsExceeded { .. }));
+
+    // The next day has no header yet, so only our own cap applies.
+    clock.0.store(MIDNIGHT_KST + SECS_PER_DAY, Ordering::SeqCst);
+    b.call(Purpose::Draft, None, &req).await.unwrap();
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn blocked_calls_do_not_count_as_spent_or_as_user_calls() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let b = BudgetedClient::open_in_memory(FakeChat::exact(10), &clock, config(est(10) * 2, 2))
+        .unwrap();
+
+    b.call(Purpose::Ask, Some("u1"), &request("p", 10))
+        .await
+        .unwrap();
+    // Needs 3 calls' worth; 1 call's worth is left. Refused.
+    let err = b
+        .call(Purpose::Ask, Some("u1"), &request("p", 30))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BudgetError::DailyCreditsExceeded { .. }));
+    // Only one counted call exists for u1, and one call's worth is left, so this passes.
+    b.call(Purpose::Ask, Some("u1"), &request("p", 10))
+        .await
+        .unwrap();
+
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+    let outcomes: Vec<_> = rows(&b).into_iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, ["allowed", "blocked", "allowed"]);
+}
+
+#[tokio::test]
+async fn estimate_equal_to_our_cap_left_is_allowed_and_one_unit_more_is_blocked() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let at_limit =
+        BudgetedClient::open_in_memory(FakeChat::exact(10), &clock, config(est(10), 5)).unwrap();
+    at_limit
+        .call(Purpose::Ask, None, &request("p", 10))
+        .await
+        .unwrap();
+
+    let below_limit =
+        BudgetedClient::open_in_memory(FakeChat::exact(10), &clock, config(est(10) - 1, 5))
+            .unwrap();
+    let err = below_limit
+        .call(Purpose::Ask, None, &request("p", 10))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(est(10) - 1)
+    ));
+    assert_eq!(below_limit.client.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn estimate_equal_to_provider_balance_is_allowed_and_one_unit_more_is_blocked() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let at_balance = BudgetedClient::open_in_memory(
+        reply_with_header(Some(Credits(est(10)))),
+        &clock,
+        config(100_000_000, 5),
+    )
+    .unwrap();
+    at_balance
+        .call(Purpose::Draft, None, &request("p", 10))
+        .await
+        .unwrap();
+    // The header is the balance after its own call, so the next check sees est(10) left.
+    at_balance
+        .call(Purpose::Draft, None, &request("p", 10))
+        .await
+        .unwrap();
+
+    let below_balance = BudgetedClient::open_in_memory(
+        reply_with_header(Some(Credits(est(10) - 1))),
+        &clock,
+        config(100_000_000, 5),
+    )
+    .unwrap();
+    below_balance
+        .call(Purpose::Draft, None, &request("p", 10))
+        .await
+        .unwrap();
+    let err = below_balance
+        .call(Purpose::Draft, None, &request("p", 10))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(est(10) - 1)
+    ));
+}
+
+#[tokio::test]
+async fn header_of_the_call_that_finished_last_is_the_reference() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let b = BudgetedClient::open_in_memory(FakeChat::exact(10), &clock, config(100_000_000, 10))
+        .unwrap();
+    let req = request("p", 10);
+    let e = estimate(&req, 10);
+
+    // Approval order: first, then second. Completion order: second, then first.
+    let first = b.admit(Purpose::Ask, None, &req, &e).unwrap();
+    let second = b.admit(Purpose::Ask, None, &req, &e).unwrap();
+    b.record_finish(second, &finished(est(10), Some(100_000_000)))
+        .await;
+    b.record_finish(first, &finished(est(10), Some(est(10) - 1)))
+        .await;
+
+    // The first call finished last and reports less than one call's worth, so it is the
+    // reference. Taking the highest approval id would wrongly allow this call.
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+    assert!(matches!(
+        err,
+        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(est(10) - 1)
+    ));
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn call_that_finishes_after_midnight_is_recorded_on_the_next_day() {
+    let clock = clock_at(MIDNIGHT_KST - 10); // 23:59:50 KST
+    let chat = ClockJumpChat {
+        inner: FakeChat::exact(10),
+        clock: &clock,
+        to: MIDNIGHT_KST + 5,
+    };
+    let b = BudgetedClient::open_in_memory(chat, &clock, config(100_000_000, 5)).unwrap();
+
+    b.call(Purpose::Ask, None, &request("p", 10)).await.unwrap();
+
+    let (ts, day): (i64, i64) = b
+        .lock()
+        .query_row("SELECT ts, day FROM llm_calls", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(ts, MIDNIGHT_KST - 10, "ts stays the approval time");
+    assert_eq!(day, b.day_of(MIDNIGHT_KST + 5));
+    assert_eq!(day, b.day_of(MIDNIGHT_KST - 10) + 1);
+}
+
+#[tokio::test]
+async fn failed_result_write_is_retried_then_logged_and_the_result_is_returned() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let b = BudgetedClient::open_in_memory(FakeChat::exact(10), &clock, config(100_000_000, 5))
+        .unwrap();
+    b.fail_finishes.store(10, Ordering::SeqCst);
+
+    let out = b.call(Purpose::Ask, None, &request("p", 10)).await.unwrap();
+
+    assert_eq!(
+        out.response.choices[0].message.content.as_deref(),
+        Some("RESPONSE-BODY-9c1e")
+    );
+    // One try and three retries: four failed writes.
+    assert_eq!(b.fail_finishes.load(Ordering::SeqCst), 6);
+    let rows = rows(&b);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "allowed");
+    assert_eq!(rows[0].credits, i64::try_from(est(10)).unwrap());
+}
+
+#[tokio::test]
+async fn result_write_that_succeeds_on_a_retry_is_recorded() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let b = BudgetedClient::open_in_memory(
+        reply_with_header(Some(Credits(12_345))),
+        &clock,
+        config(100_000_000, 5),
+    )
+    .unwrap();
+    b.fail_finishes.store(2, Ordering::SeqCst);
+
+    b.call(Purpose::Ask, None, &request("p", 10)).await.unwrap();
+
+    assert_eq!(b.fail_finishes.load(Ordering::SeqCst), 0);
+    assert_eq!(rows(&b)[0].remaining, Some(12_345));
+}
+
+#[test]
+fn database_made_before_finished_seq_gets_the_column_and_old_rows_are_finished() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_calls (
+            id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, day INTEGER NOT NULL,
+            model TEXT NOT NULL, purpose TEXT NOT NULL, user_id TEXT,
+            input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL, images INTEGER NOT NULL,
+            credit_units INTEGER NOT NULL, remaining_credit_units INTEGER,
+            outcome TEXT NOT NULL, block_reason TEXT, error_kind TEXT);
+         INSERT INTO llm_calls (ts, day, model, purpose, input_tokens, cached_tokens,
+            output_tokens, images, credit_units, outcome)
+            VALUES (0, 1, 'm', 'ask', 0, 0, 0, 0, 5, 'allowed'),
+                   (0, 1, 'm', 'ask', 0, 0, 0, 0, 5, 'blocked');",
+    )
+    .unwrap();
+
+    let conn = store::init(conn).unwrap();
+
+    let seqs: Vec<Option<i64>> = conn
+        .prepare("SELECT finished_seq FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(seqs, [Some(1), None]);
+    // A second open changes nothing.
+    let conn = store::init(conn).unwrap();
+    assert_eq!(store::spent_on(&conn, 1).unwrap(), 5);
 }

@@ -110,7 +110,7 @@ fn chat_reply() -> Result<HttpResponse, TransportErrorKind> {
     )
 }
 
-fn config(lock_dir: Option<PathBuf>) -> ClientConfig {
+fn config(lock_dir: PathBuf) -> ClientConfig {
     ClientConfig {
         base_url: "https://hub.test".to_owned(),
         lock_dir,
@@ -121,9 +121,13 @@ fn config(lock_dir: Option<PathBuf>) -> ClientConfig {
     }
 }
 
+static NEXT_CLIENT: AtomicUsize = AtomicUsize::new(0);
+
+/// A client with its own lock directory, so tests never share lock files.
 fn client(t: FakeTransport) -> LlmClient<FakeTransport> {
+    let n = NEXT_CLIENT.fetch_add(1, Ordering::SeqCst);
     let key = ApiKey::from_lookup(|_| Some(KEY.to_owned())).unwrap();
-    LlmClient::new(t, key, config(None)).unwrap()
+    LlmClient::new(t, key, config(temp_lock_dir(&format!("client-{n}")))).unwrap()
 }
 
 fn request() -> ChatRequest {
@@ -147,6 +151,67 @@ fn temp_lock_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("llm-client-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+/// Builds a config from `(key, value)` pairs. Unknown keys are absent.
+fn env_config(pairs: &[(&str, &str)]) -> Result<ClientConfig, ConfigError> {
+    ClientConfig::from_lookup(|k| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == k)
+            .map(|(_, v)| (*v).to_owned())
+    })
+}
+
+fn absolute_dir() -> String {
+    std::env::temp_dir().join("llm-locks").display().to_string()
+}
+
+#[test]
+fn lock_dir_is_required_and_must_be_absolute() {
+    assert_eq!(env_config(&[]), Err(ConfigError::Missing(ENV_LOCK_DIR)));
+    let abs = absolute_dir();
+    assert_eq!(
+        env_config(&[(ENV_LOCK_DIR, abs.as_str())])
+            .unwrap()
+            .lock_dir,
+        PathBuf::from(&abs)
+    );
+    let err = env_config(&[(ENV_LOCK_DIR, "data/llm-locks")]).unwrap_err();
+    assert_eq!(
+        err,
+        ConfigError::Invalid {
+            key: ENV_LOCK_DIR,
+            entry: "data/llm-locks".to_owned()
+        }
+    );
+}
+
+#[test]
+fn base_url_must_be_https_unless_loopback() {
+    let lock = (ENV_LOCK_DIR, absolute_dir());
+    let with_url = |url: &str| env_config(&[(ENV_BASE_URL, url), (lock.0, lock.1.as_str())]);
+
+    assert!(with_url("https://hub.example").is_ok());
+    assert!(with_url("http://localhost:8080").is_ok());
+    assert!(with_url("http://127.0.0.1:8080").is_ok());
+    assert!(with_url("http://[::1]:8080").is_ok());
+    for bad in [
+        "http://hub.example",
+        "http://localhost.example.com",
+        "ftp://hub.example",
+    ] {
+        assert!(
+            matches!(
+                with_url(bad),
+                Err(ConfigError::Invalid {
+                    key: ENV_BASE_URL,
+                    ..
+                })
+            ),
+            "{bad} must be rejected"
+        );
+    }
 }
 
 #[tokio::test]
@@ -302,6 +367,83 @@ async fn other_errors_are_classified_and_not_retried() {
 }
 
 #[tokio::test]
+async fn an_unparseable_or_missing_balance_header_gives_none() {
+    for header in [Some("n/a"), Some(""), None] {
+        let mut r = chat_reply().unwrap();
+        r.remaining_credits = header.map(str::to_owned);
+        let c = client(FakeTransport::with(vec![Ok(r)]));
+
+        let out = c.chat(&request()).await.unwrap();
+
+        assert_eq!(out.remaining_credits, None, "{header:?}");
+    }
+}
+
+#[tokio::test]
+async fn transport_errors_are_not_retried() {
+    for kind in [
+        TransportErrorKind::Connect,
+        TransportErrorKind::Timeout,
+        TransportErrorKind::Body,
+        TransportErrorKind::Request,
+        TransportErrorKind::Other,
+    ] {
+        let c = client(FakeTransport::with(vec![Err(kind)]));
+
+        let err = c.chat(&request()).await.unwrap_err();
+
+        assert_eq!(err, LlmError::Transport(kind));
+        assert_eq!(c.transport.requests.lock().unwrap().len(), 1, "{kind:?}");
+        assert!(c.transport.sleeps.lock().unwrap().is_empty(), "{kind:?}");
+    }
+}
+
+#[test]
+fn only_sent_or_read_transport_errors_may_have_charged() {
+    assert!(!LlmError::Transport(TransportErrorKind::Connect).may_have_charged());
+    assert!(!LlmError::Transport(TransportErrorKind::Request).may_have_charged());
+    assert!(LlmError::Transport(TransportErrorKind::Body).may_have_charged());
+    assert!(LlmError::Transport(TransportErrorKind::Timeout).may_have_charged());
+}
+
+#[tokio::test]
+async fn service_unavailable_reports_unavailable_when_retries_run_out() {
+    let c = client(FakeTransport::with(vec![
+        error_reply(503, "service_unavailable"),
+        error_reply(503, "service_unavailable"),
+        error_reply(503, "service_unavailable"),
+    ]));
+
+    assert_eq!(c.chat(&request()).await.unwrap_err(), LlmError::Unavailable);
+    assert_eq!(c.transport.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn quota_is_recognized_from_type_alone() {
+    let body = json!({"error": {"message": "SECRET-ERROR-BODY", "type": "insufficient_quota", "code": "other"}});
+    let c = client(FakeTransport::with(vec![reply(429, body, None)]));
+
+    assert_eq!(
+        c.chat(&request()).await.unwrap_err(),
+        LlmError::QuotaExhausted
+    );
+    assert_eq!(c.transport.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_429_without_a_readable_body_is_rate_limited() {
+    let empty = Ok(HttpResponse {
+        status: 429,
+        remaining_credits: None,
+        body: Vec::new(),
+    });
+    let c = client(FakeTransport::with(vec![empty]));
+
+    assert_eq!(c.chat(&request()).await.unwrap_err(), LlmError::RateLimited);
+    assert!(c.transport.sleeps.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn undecodable_body_is_a_decode_error_that_may_have_charged() {
     let c = client(FakeTransport::with(vec![reply(
         200,
@@ -333,6 +475,16 @@ fn bad_tool_arguments_report_position_not_text() {
     assert_eq!(err.category, "data");
     assert!(!err.to_string().contains("SECRET-ARG"));
     assert!(!format!("{call:?}").contains("SECRET-ARG"));
+}
+
+#[test]
+fn message_debug_shows_sizes_not_text() {
+    let msg = Message::user("SECRET-PROMPT");
+    let dump = format!("{msg:?}");
+
+    assert!(!dump.contains("SECRET-PROMPT"));
+    assert!(dump.contains("Text(13 bytes)"), "{dump}");
+    assert!(dump.starts_with("Message { role: User"), "{dump}");
 }
 
 #[tokio::test]
@@ -373,7 +525,7 @@ async fn a_lock_held_by_another_process_blocks_until_timeout() {
     let c = LlmClient::new(
         FakeTransport::with(vec![chat_reply()]),
         key,
-        config(Some(dir.clone())),
+        config(dir.clone()),
     )
     .unwrap();
     // Another handle on the same file stands in for another process.

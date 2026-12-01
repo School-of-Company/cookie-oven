@@ -1,7 +1,7 @@
 //! `llm_calls` table: one row per call attempt. Prompts and responses are never stored.
 //! Credit columns are integer units of 1/10,000 credit.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS llm_calls (
@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     remaining_credit_units INTEGER,
     outcome                TEXT NOT NULL CHECK (outcome IN ('allowed', 'failed', 'blocked')),
     block_reason           TEXT,
-    error_kind             TEXT
+    error_kind             TEXT,
+    finished_seq           INTEGER
 );
 CREATE INDEX IF NOT EXISTS llm_calls_day_user ON llm_calls (day, user_id);
 ";
@@ -27,9 +28,9 @@ CREATE INDEX IF NOT EXISTS llm_calls_day_user ON llm_calls (day, user_id);
 /// Facts about one call, without its prompt or response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallRow {
-    /// Unix seconds, UTC.
+    /// Unix seconds, UTC, when the call was approved.
     pub ts: i64,
-    /// Budget day index.
+    /// Budget day index of the approval. [`finish`] replaces it with the completion day.
     pub day: i64,
     pub model: String,
     pub purpose: &'static str,
@@ -74,35 +75,69 @@ pub(crate) struct Finish<'a> {
     pub error_kind: Option<&'a str>,
 }
 
-pub(crate) fn init(conn: Connection) -> rusqlite::Result<Connection> {
-    conn.execute_batch(SCHEMA)?;
+/// Creates the table and, for a database made before `finished_seq`, adds that column.
+///
+/// Rows that existed before the column are marked finished with their own id as the order.
+/// That is an approximation. Only the one-time migration does this. A later open never
+/// touches a running row, because it has no `finished_seq` yet.
+pub(crate) fn init(mut conn: Connection) -> rusqlite::Result<Connection> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    let has_seq: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('llm_calls') WHERE name = 'finished_seq'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_seq {
+        tx.execute_batch(
+            "ALTER TABLE llm_calls ADD COLUMN finished_seq INTEGER;
+             UPDATE llm_calls SET finished_seq = id
+              WHERE finished_seq IS NULL AND outcome != 'blocked';",
+        )?;
+    }
+    tx.commit()?;
     Ok(conn)
 }
 
-/// Credits of non-blocked calls on `day` with `id >= from_id` (running calls count with their
-/// estimate).
-pub(crate) fn spent_on(conn: &Connection, day: i64, from_id: i64) -> rusqlite::Result<u64> {
+/// Credits of non-blocked calls on `day` (running calls count with their estimate).
+pub(crate) fn spent_on(conn: &Connection, day: i64) -> rusqlite::Result<u64> {
     let v: i64 = conn.query_row(
         "SELECT COALESCE(SUM(credit_units), 0) FROM llm_calls
-         WHERE day = ?1 AND id >= ?2 AND outcome != 'blocked'",
-        params![day, from_id],
+         WHERE day = ?1 AND outcome != 'blocked'",
+        [day],
         |r| r.get(0),
     )?;
     Ok(to_u64(v))
 }
 
-/// The latest remaining-credits header seen on `day`, with its row id.
-pub(crate) fn last_remaining_on(
-    conn: &Connection,
-    day: i64,
-) -> rusqlite::Result<Option<(i64, u64)>> {
+/// The remaining-credits header with the latest finish on `day`, as (`finished_seq`, units).
+/// Order is completion order, not approval order.
+pub(crate) fn last_header_on(conn: &Connection, day: i64) -> rusqlite::Result<Option<(i64, u64)>> {
     conn.query_row(
-        "SELECT id, remaining_credit_units FROM llm_calls
-         WHERE day = ?1 AND remaining_credit_units IS NOT NULL ORDER BY id DESC LIMIT 1",
+        "SELECT finished_seq, remaining_credit_units FROM llm_calls
+         WHERE day = ?1 AND remaining_credit_units IS NOT NULL AND finished_seq IS NOT NULL
+         ORDER BY finished_seq DESC LIMIT 1",
         [day],
         |r| Ok((r.get(0)?, to_u64(r.get(1)?))),
     )
     .optional()
+}
+
+/// Credits of non-blocked calls on `day` that are still running or finished after the header
+/// row `header_seq`. The header row itself is not counted.
+pub(crate) fn spent_after_header(
+    conn: &Connection,
+    day: i64,
+    header_seq: i64,
+) -> rusqlite::Result<u64> {
+    let v: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(credit_units), 0) FROM llm_calls
+         WHERE day = ?1 AND outcome != 'blocked'
+           AND (finished_seq IS NULL OR finished_seq > ?2)",
+        params![day, header_seq],
+        |r| r.get(0),
+    )?;
+    Ok(to_u64(v))
 }
 
 /// True if the provider answered `insufficient_quota` on `day`.
@@ -147,12 +182,15 @@ pub(crate) fn insert(conn: &Connection, row: &CallRow) -> rusqlite::Result<i64> 
     Ok(conn.last_insert_rowid())
 }
 
-/// Replaces the estimate of a running call with its result.
-pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>) -> rusqlite::Result<()> {
+/// Stores the result of call `id`, moves it to the completion `day`, and gives it the next
+/// `finished_seq`. The caller runs it inside one transaction.
+pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>, day: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE llm_calls SET outcome = ?2, input_tokens = ?3, cached_tokens = ?4,
                               output_tokens = ?5, credit_units = ?6,
-                              remaining_credit_units = ?7, error_kind = ?8
+                              remaining_credit_units = ?7, error_kind = ?8, day = ?9,
+                              finished_seq = (SELECT COALESCE(MAX(finished_seq), 0) + 1
+                                              FROM llm_calls WHERE id != ?1)
          WHERE id = ?1",
         params![
             id,
@@ -163,6 +201,7 @@ pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>) -> rusqlite::Re
             to_i64(f.credit_units),
             f.remaining_credit_units.map(to_i64),
             f.error_kind,
+            day,
         ],
     )?;
     Ok(())
