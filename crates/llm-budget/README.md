@@ -17,15 +17,20 @@ check charges the full output.
 
 ## Checks, per budget day
 
-A budget day starts at 00:00 in `LLM_DAY_UTC_OFFSET_HOURS` (default KST). Checks run in this
-order:
+A budget day starts at 00:00 in `LLM_DAY_UTC_OFFSET_HOURS` (default KST). AI Hub resets its
+usage every day at 00:00 KST, so the default offset of 9 hours matches it (confirmed on the AI
+Hub screen). Checks run in this order:
 
 1. The provider answered `insufficient_quota` today -> blocked (`provider_quota`).
 2. `user_id` set and that user already made `LLM_USER_DAILY_CALL_LIMIT` calls -> blocked
    (`user_call_limit`). Calls without a user skip this check.
 3. The estimate is larger than the credits left -> blocked (`daily_credits`). Credits left =
    min(`LLM_DAILY_CREDIT_LIMIT` - our records, last `X-RateLimit-Remaining-Credits` today -
-   calls since that header).
+   calls after that header's call).
+
+The header is the balance after its own call's charge (non-streamed responses; `llm-client`
+does not stream). So the header's call is not subtracted again. If streaming is added, a
+streamed header shows the balance before its own charge, and this rule must be checked again.
 
 The estimate (see `src/estimate.rs` for the reasons) is 1 token per character plus 16 per
 message, all as new input, plus `max_tokens` output, plus 30 credits per image.

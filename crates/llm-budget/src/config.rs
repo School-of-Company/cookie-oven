@@ -12,7 +12,8 @@ pub const ENV_DAY_OFFSET: &str = "LLM_DAY_UTC_OFFSET_HOURS";
 
 /// Separate from the collector's `data/cookie.db` (final placement is decided in #21).
 const DEFAULT_DB_PATH: &str = "data/llm.db";
-/// Budget days start at 00:00 KST unless configured.
+/// Budget days start at 00:00 KST unless configured. AI Hub resets its usage daily at
+/// 00:00 KST (confirmed on the AI Hub screen), so this 9-hour offset matches it.
 const DEFAULT_DAY_OFFSET_HOURS: i64 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
