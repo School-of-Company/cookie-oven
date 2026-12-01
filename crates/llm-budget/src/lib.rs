@@ -1,0 +1,303 @@
+//! Credit limits and call records on top of `llm-client`.
+//!
+//! [`BudgetedClient`] wraps any [`ChatApi`] (in production, `llm_client::LlmClient`). Before
+//! each call it checks, per budget day: the provider quota, the per-user call limit, and the
+//! remaining credits. It writes one `llm_calls` row per attempt (allowed, failed or blocked).
+//! Prompt and response text never reach the row or the logs.
+
+mod config;
+mod estimate;
+mod store;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use llm_client::{ChatApi, ChatOutcome, ChatRequest, Credits, LlmError};
+use rusqlite::{Connection, TransactionBehavior};
+
+pub use config::{
+    BudgetConfig, ConfigError, ENV_DAILY_CREDIT_LIMIT, ENV_DAY_OFFSET, ENV_DB_PATH,
+    ENV_USER_DAILY_CALLS,
+};
+pub use estimate::{Estimate, MESSAGE_OVERHEAD_TOKENS, estimate};
+
+use store::{CallRow, Finish, Outcome};
+
+const SECS_PER_DAY: i64 = 86_400;
+
+/// What a call is for. Stored as the `purpose` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    WikiGen,
+    Ask,
+    Todo,
+    Review,
+    Draft,
+}
+
+impl Purpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WikiGen => "wiki_gen",
+            Self::Ask => "ask",
+            Self::Todo => "todo",
+            Self::Review => "review",
+            Self::Draft => "draft",
+        }
+    }
+}
+
+/// Source of "now". Inject a fake one to test day boundaries.
+pub trait Clock {
+    /// Unix seconds, UTC.
+    fn now_unix(&self) -> i64;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BudgetError {
+    #[error("daily credit limit: {left} left, call may cost {estimate}")]
+    DailyCreditsExceeded { left: Credits, estimate: Credits },
+    #[error("user daily LLM call limit reached: {calls} of {limit}")]
+    UserCallLimitExceeded { calls: u64, limit: u64 },
+    #[error("provider quota already exhausted today")]
+    ProviderQuotaExhausted,
+    #[error("max_tokens must be set so the cost can be bounded")]
+    MaxTokensRequired,
+    #[error(transparent)]
+    Llm(#[from] LlmError),
+    #[error("create LLM database directory")]
+    CreateDir(#[source] std::io::Error),
+    #[error("LLM call store error")]
+    Store(#[from] rusqlite::Error),
+}
+
+impl BudgetError {
+    /// True when a limit refused the call (and a `blocked` row was written).
+    pub fn is_blocked(&self) -> bool {
+        matches!(
+            self,
+            Self::DailyCreditsExceeded { .. }
+                | Self::UserCallLimitExceeded { .. }
+                | Self::ProviderQuotaExhausted
+        )
+    }
+
+    fn block_reason(&self) -> &'static str {
+        match self {
+            Self::DailyCreditsExceeded { .. } => "daily_credits",
+            Self::UserCallLimitExceeded { .. } => "user_call_limit",
+            _ => "provider_quota",
+        }
+    }
+}
+
+/// Wraps a [`ChatApi`] with credit checks and call records.
+pub struct BudgetedClient<C, K = SystemClock> {
+    client: C,
+    clock: K,
+    config: BudgetConfig,
+    conn: Mutex<Connection>,
+}
+
+impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
+    /// Opens (creating the parent directory and table if needed) `config.db_path`.
+    pub fn open(client: C, clock: K, config: BudgetConfig) -> Result<Self, BudgetError> {
+        if let Some(dir) = config
+            .db_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir).map_err(BudgetError::CreateDir)?;
+        }
+        let conn = store::init(Connection::open(&config.db_path)?)?;
+        Ok(Self::with_connection(client, clock, config, conn))
+    }
+
+    /// Uses an in-memory database; `config.db_path` is ignored.
+    pub fn open_in_memory(client: C, clock: K, config: BudgetConfig) -> Result<Self, BudgetError> {
+        let conn = store::init(Connection::open_in_memory()?)?;
+        Ok(Self::with_connection(client, clock, config, conn))
+    }
+
+    fn with_connection(client: C, clock: K, config: BudgetConfig, conn: Connection) -> Self {
+        Self {
+            client,
+            clock,
+            config,
+            conn: Mutex::new(conn),
+        }
+    }
+
+    /// Checks the limits, records the attempt, calls the client, then records the result.
+    ///
+    /// A refused call returns an error for which [`BudgetError::is_blocked`] is true and leaves
+    /// a `blocked` row; the client is not called. `user_id` is `None` for calls no user asked
+    /// for (e.g. wiki generation); those skip the per-user limit.
+    pub async fn call(
+        &self,
+        purpose: Purpose,
+        user_id: Option<&str>,
+        req: &ChatRequest,
+    ) -> Result<ChatOutcome, BudgetError> {
+        let max_tokens = req.max_tokens.ok_or(BudgetError::MaxTokensRequired)?;
+        let est = estimate(req, max_tokens);
+        let id = self.admit(purpose, user_id, req, &est)?;
+
+        // The DB lock is not held across the await.
+        let result = self.client.chat(req).await;
+
+        let finish = match &result {
+            Ok(out) => {
+                let u = &out.response.usage;
+                Finish {
+                    outcome: Outcome::Allowed,
+                    input_tokens: u.new_input_tokens(),
+                    cached_tokens: u.cached_tokens(),
+                    output_tokens: u.completion_tokens,
+                    credit_units: u.credits(est.images).units(),
+                    remaining_credit_units: out.remaining_credits.map(Credits::units),
+                    error_kind: None,
+                }
+            }
+            Err(e) => Finish {
+                outcome: Outcome::Failed,
+                input_tokens: 0,
+                cached_tokens: 0,
+                output_tokens: 0,
+                // Unknown real cost: keep the worst case when the provider may have billed.
+                credit_units: if e.may_have_charged() {
+                    est.credits.units()
+                } else {
+                    0
+                },
+                remaining_credit_units: None,
+                error_kind: Some(e.kind()),
+            },
+        };
+        let updated = store::finish(&self.lock(), id, &finish);
+        if let Err(e) = updated {
+            // The row keeps its estimate, which is never below the real cost of this call.
+            tracing::warn!(error = %e, id, "llm call record update failed");
+        }
+        Ok(result?)
+    }
+
+    /// Budget day index for a unix time.
+    pub fn day_of(&self, ts: i64) -> i64 {
+        (ts + self.config.day_offset_secs).div_euclid(SECS_PER_DAY)
+    }
+
+    /// Credits still available today: the smaller of our own cap minus our records, and the
+    /// provider's last `X-RateLimit-Remaining-Credits` today minus every non-blocked call after
+    /// that header's row.
+    ///
+    /// A non-streamed response reports the balance after its own charge, so the header row is
+    /// not subtracted again. `llm-client` does not stream. If streaming is added, a streamed
+    /// header shows the balance before its own charge, and this rule must be checked again.
+    fn credits_left(&self, conn: &Connection, day: i64) -> rusqlite::Result<Credits> {
+        let ours = self
+            .config
+            .daily_limit
+            .saturating_sub(Credits(store::spent_on(conn, day, 0)?));
+        let provider = match store::last_remaining_on(conn, day)? {
+            Some((id, remaining)) => {
+                Credits(remaining).saturating_sub(Credits(store::spent_on(conn, day, id + 1)?))
+            }
+            None => ours,
+        };
+        Ok(ours.min(provider))
+    }
+
+    /// Decides and records in one immediate transaction, so concurrent calls (in this or
+    /// another process) cannot both take the last credits.
+    fn admit(
+        &self,
+        purpose: Purpose,
+        user_id: Option<&str>,
+        req: &ChatRequest,
+        est: &Estimate,
+    ) -> Result<i64, BudgetError> {
+        let ts = self.clock.now_unix();
+        let day = self.day_of(ts);
+
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let user_calls = match user_id {
+            Some(user) => store::user_calls_on(&tx, day, user)?,
+            None => 0,
+        };
+        let left = self.credits_left(&tx, day)?;
+        let refusal = if store::quota_exhausted_on(&tx, day)? {
+            Some(BudgetError::ProviderQuotaExhausted)
+        } else if user_id.is_some() && user_calls >= self.config.user_daily_calls {
+            Some(BudgetError::UserCallLimitExceeded {
+                calls: user_calls,
+                limit: self.config.user_daily_calls,
+            })
+        } else if est.credits > left {
+            Some(BudgetError::DailyCreditsExceeded {
+                left,
+                estimate: est.credits,
+            })
+        } else {
+            None
+        };
+
+        let block_reason = refusal.as_ref().map(BudgetError::block_reason);
+        let id = store::insert(
+            &tx,
+            &CallRow {
+                ts,
+                day,
+                model: req.model.clone(),
+                purpose: purpose.as_str(),
+                user_id: user_id.map(str::to_owned),
+                input_tokens: est.input_tokens,
+                cached_tokens: 0,
+                output_tokens: est.output_tokens,
+                images: est.images,
+                credit_units: est.credits.units(),
+                outcome: if refusal.is_some() {
+                    Outcome::Blocked
+                } else {
+                    Outcome::Allowed
+                },
+                block_reason,
+            },
+        )?;
+        tx.commit()?;
+
+        match refusal {
+            Some(e) => {
+                tracing::warn!(
+                    model = %req.model,
+                    purpose = purpose.as_str(),
+                    reason = e.block_reason(),
+                    "llm call blocked"
+                );
+                Err(e)
+            }
+            None => Ok(id),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic while holding the lock leaves the connection usable.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests;
