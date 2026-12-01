@@ -35,6 +35,11 @@ impl Config {
     /// Loads `.env` if present (missing file is fine), then reads the process environment.
     pub fn load() -> Result<Self, ConfigError> {
         let _ = dotenvy::dotenv();
+        Self::from_env()
+    }
+
+    /// Reads only the process environment. Servers set real env vars and have no `.env`.
+    pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
@@ -160,6 +165,14 @@ mod tests {
         assert_eq!(c.dev_guild_id, Some(42));
         assert_eq!(c.database_path, PathBuf::from("x.db"));
         assert!(parse(&[("DISCORD_TOKEN", FAKE_TOKEN), ("DEV_GUILD_ID", "nope")]).is_err());
+    }
+
+    #[test]
+    fn real_env_vars_alone_are_enough() {
+        // SAFETY: the only test in this crate that touches the process environment.
+        unsafe { std::env::set_var("DISCORD_TOKEN", FAKE_TOKEN) };
+        let c = Config::from_env().unwrap();
+        assert_eq!(c.discord_token, FAKE_TOKEN);
     }
 
     #[test]

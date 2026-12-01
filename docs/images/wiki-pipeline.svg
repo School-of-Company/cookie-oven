@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#1F2937">
+  <title>Cookie Project - Wiki Pipeline</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4B5563"/>
+    </marker>
+  </defs>
+  <rect width="1920" height="1080" fill="#FFFFFF"/>
+
+  <text x="960" y="80" text-anchor="middle" font-size="36" font-weight="600">Cookie Project - Wiki Pipeline</text>
+
+  <!-- Column 1: Sources -->
+  <text x="200" y="180" text-anchor="middle" font-size="24" font-weight="600">Sources</text>
+  <g stroke="#93C5FD" stroke-width="2" fill="#DBEAFE">
+    <rect x="60" y="215" width="280" height="90" rx="16"/>
+    <rect x="60" y="345" width="280" height="90" rx="16"/>
+    <rect x="60" y="475" width="280" height="90" rx="16"/>
+    <rect x="60" y="605" width="280" height="90" rx="16" stroke-dasharray="8 6"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="200" y="253">Discord</text><text x="200" y="281">(allowed channels only)</text>
+    <text x="200" y="383">Notion</text><text x="200" y="411">(meeting notes)</text>
+    <text x="200" y="513">GitHub</text><text x="200" y="541">(issues, PRs)</text>
+    <text x="200" y="643">KakaoTalk txt upload</text><text x="200" y="671">(optional)</text>
+  </g>
+
+  <!-- Column 2: Collectors -->
+  <rect x="420" y="385" width="240" height="140" rx="16" fill="#FFEDD5" stroke="#FDBA74" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text x="540" y="432" font-weight="600">Collectors (no LLM)</text>
+    <text x="540" y="464">channel allowlist,</text>
+    <text x="540" y="492">masking</text>
+  </g>
+
+  <!-- Column 3: Raw DB -->
+  <g fill="#DCFCE7" stroke="#86EFAC" stroke-width="2">
+    <path d="M740,395 L740,515 A90,22 0 0,0 920,515 L920,395"/>
+    <ellipse cx="830" cy="395" rx="90" ry="22"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="830" y="465" font-weight="600">Raw DB</text>
+    <text x="830" y="493">(SQLite)</text>
+  </g>
+
+  <!-- Column 4: Wiki Generator -->
+  <rect x="1000" y="385" width="240" height="140" rx="16" fill="#EDE9FE" stroke="#C4B5FD" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text x="1120" y="432" font-weight="600">Wiki Generator</text>
+    <text x="1120" y="464">(cron, LLM)</text>
+    <text x="1120" y="492">+ source verifier</text>
+  </g>
+
+  <!-- Column 5: LLM Wiki (document shape) -->
+  <path d="M1320,300 L1520,300 L1520,590 Q1470,560 1420,590 Q1370,620 1320,590 Z" fill="#EDE9FE" stroke="#C4B5FD" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text x="1420" y="430" font-weight="600">LLM Wiki</text>
+    <text x="1420" y="462">(Obsidian</text>
+    <text x="1420" y="490">markdown)</text>
+  </g>
+
+  <!-- Column 6: Consumers -->
+  <g fill="#FEF9C3" stroke="#FDE047" stroke-width="2">
+    <rect x="1640" y="250" width="240" height="100" rx="16"/>
+    <rect x="1640" y="405" width="240" height="100" rx="16"/>
+    <rect x="1640" y="560" width="240" height="100" rx="16"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="1760" y="292" font-weight="600">Dobi Bot</text><text x="1760" y="320">(Discord Q&amp;A, RAG)</text>
+    <text x="1760" y="447" font-weight="600">Review Bot</text><text x="1760" y="475">(PR review)</text>
+    <text x="1760" y="594" font-weight="600">Startup Web</text><text x="1760" y="620">(todo / roles /</text><text x="1760" y="645">planning buttons)</text>
+  </g>
+
+  <!-- Human approval and Hub -->
+  <path d="M1760,730 L1830,775 L1760,820 L1690,775 Z" fill="#FFFFFF" stroke="#4B5563" stroke-width="2"/>
+  <text x="1760" y="770" text-anchor="middle" font-size="16">Human</text>
+  <text x="1760" y="790" text-anchor="middle" font-size="16">approval</text>
+  <rect x="1640" y="880" width="240" height="90" rx="16" fill="#F3F4F6" stroke="#D1D5DB" stroke-width="2"/>
+  <text x="1760" y="918" text-anchor="middle" font-weight="600">Hub</text>
+  <text x="1760" y="946" text-anchor="middle">(create_task via MCP)</text>
+
+  <!-- Arrows -->
+  <g stroke="#4B5563" stroke-width="1.6" fill="none" marker-end="url(#arrow)">
+    <path d="M340,260 L418,420"/>
+    <path d="M340,390 L418,443"/>
+    <path d="M340,520 L418,467"/>
+    <path d="M340,650 L418,490"/>
+    <path d="M660,455 L736,455"/>
+    <path d="M920,455 L996,455"/>
+    <path d="M1240,455 L1316,455"/>
+    <path d="M1520,380 L1636,300"/>
+    <path d="M1520,455 L1636,455"/>
+    <path d="M1520,530 L1636,610"/>
+    <path d="M1760,660 L1760,726"/>
+    <path d="M1760,820 L1760,876"/>
+  </g>
+  <g font-size="15" fill="#4B5563" text-anchor="middle">
+    <text x="1560" y="312">read-only</text>
+    <text x="1578" y="445">read-only</text>
+    <text x="1560" y="618">read-only</text>
+  </g>
+</svg>
