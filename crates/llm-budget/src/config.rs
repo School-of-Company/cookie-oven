@@ -11,8 +11,6 @@ pub const ENV_DAILY_CREDIT_LIMIT: &str = "LLM_DAILY_CREDIT_LIMIT";
 pub const ENV_USER_DAILY_CALLS: &str = "LLM_USER_DAILY_CALL_LIMIT";
 pub const ENV_DAY_OFFSET: &str = "LLM_DAY_UTC_OFFSET_HOURS";
 
-/// Separate from the collector's `data/cookie.db` (final placement is decided in #21).
-const DEFAULT_DB_PATH: &str = "data/llm.db";
 /// Budget days start at 00:00 KST unless configured. AI Hub resets its usage daily at
 /// 00:00 KST (confirmed on the AI Hub screen), so this 9-hour offset matches it.
 const DEFAULT_DAY_OFFSET_HOURS: i64 = 9;
@@ -42,9 +40,11 @@ impl BudgetConfig {
         };
         let invalid = |key: &'static str, entry: String| ConfigError::Invalid { key, entry };
 
-        let db_path = non_empty(ENV_DB_PATH)
-            .unwrap_or_else(|| DEFAULT_DB_PATH.to_owned())
-            .into();
+        let raw_db = non_empty(ENV_DB_PATH).ok_or(ConfigError::Missing(ENV_DB_PATH))?;
+        let db_path = PathBuf::from(&raw_db);
+        if !db_path.is_absolute() {
+            return Err(invalid(ENV_DB_PATH, raw_db));
+        }
 
         let daily_limit = match non_empty(ENV_DAILY_CREDIT_LIMIT) {
             None => PROVIDER_DAILY_LIMIT,
@@ -89,19 +89,47 @@ mod tests {
         })
     }
 
+    fn abs_db() -> String {
+        std::env::temp_dir().join("llm.db").display().to_string()
+    }
+
     #[test]
-    fn defaults_apply_and_user_limit_is_required() {
-        let c = parse(&[(ENV_USER_DAILY_CALLS, "20")]).unwrap();
+    fn defaults_apply_and_required_keys_are_checked() {
+        let db = abs_db();
+        let c = parse(&[(ENV_DB_PATH, db.as_str()), (ENV_USER_DAILY_CALLS, "20")]).unwrap();
         assert_eq!(c.daily_limit, PROVIDER_DAILY_LIMIT);
         assert_eq!(c.user_daily_calls, 20);
-        assert_eq!(c.db_path, PathBuf::from("data/llm.db"));
+        assert_eq!(c.db_path, PathBuf::from(&db));
         assert_eq!(c.day_offset_secs, 9 * 3600);
-        assert_eq!(parse(&[]), Err(ConfigError::Missing(ENV_USER_DAILY_CALLS)));
+        assert_eq!(
+            parse(&[(ENV_USER_DAILY_CALLS, "20")]),
+            Err(ConfigError::Missing(ENV_DB_PATH))
+        );
+        assert_eq!(
+            parse(&[(ENV_DB_PATH, db.as_str())]),
+            Err(ConfigError::Missing(ENV_USER_DAILY_CALLS))
+        );
+    }
+
+    #[test]
+    fn db_path_must_be_absolute() {
+        let db = abs_db();
+        let err = parse(&[(ENV_DB_PATH, "data/llm.db"), (ENV_USER_DAILY_CALLS, "20")]).unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::Invalid {
+                key: ENV_DB_PATH,
+                entry: "data/llm.db".to_owned()
+            }
+        );
+        assert!(parse(&[(ENV_DB_PATH, db.as_str()), (ENV_USER_DAILY_CALLS, "20")]).is_ok());
     }
 
     #[test]
     fn values_are_parsed_and_bad_ones_rejected() {
+        let db = abs_db();
         let c = parse(&[
+            (ENV_DB_PATH, db.as_str()),
             (ENV_USER_DAILY_CALLS, "5"),
             (ENV_DAILY_CREDIT_LIMIT, "2500.5"),
             (ENV_DAY_OFFSET, "0"),
@@ -114,7 +142,7 @@ mod tests {
             (ENV_USER_DAILY_CALLS, "many"),
             (ENV_DAY_OFFSET, "99"),
         ] {
-            let mut pairs = vec![(ENV_USER_DAILY_CALLS, "5")];
+            let mut pairs = vec![(ENV_DB_PATH, db.as_str()), (ENV_USER_DAILY_CALLS, "5")];
             pairs.retain(|(k, _)| *k != key);
             pairs.push((key, value));
             assert!(

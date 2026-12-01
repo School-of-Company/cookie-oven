@@ -61,7 +61,7 @@ Read with `std::env` only. There is no `.env` loading.
 
 | Variable | Required | Default |
 |---|---|---|
-| `LLM_DATABASE_PATH` | no | `data/llm.db` |
+| `LLM_DATABASE_PATH` | yes | No default. Must be an absolute path. Every process must use the same file. |
 | `LLM_DAILY_CREDIT_LIMIT` | no | `10000` (provider limit) |
 | `LLM_USER_DAILY_CALL_LIMIT` | yes | - |
 | `LLM_DAY_UTC_OFFSET_HOURS` | no | `9` |
