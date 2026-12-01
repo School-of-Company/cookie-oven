@@ -294,3 +294,207 @@ pub fn verify_wiki(dir: &Path, index: &impl MessageIndex) -> Result<Report> {
     }
     Ok(Report::from_notes(notes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BrokenIndex;
+
+    impl MessageIndex for BrokenIndex {
+        fn contains(&self, _: &SourceId) -> Result<bool> {
+            anyhow::bail!("index unavailable")
+        }
+    }
+
+    fn note(frontmatter: &str) -> String {
+        format!("---\n{frontmatter}---\n# 제목\n본문\n")
+    }
+
+    fn check(text: &str) -> Vec<Failure> {
+        let index = IdSet::parse("discord:1234567890\nkakao:555:3\n").unwrap();
+        verify_note(text, &index).unwrap()
+    }
+
+    #[test]
+    fn id_set_skips_blank_and_comment_lines() {
+        let index = IdSet::parse("# known ids\n\n  discord:1  \r\n").unwrap();
+        assert!(
+            index
+                .contains(&SourceId::parse("discord:1").unwrap())
+                .unwrap()
+        );
+        assert!(
+            !index
+                .contains(&SourceId::parse("discord:2").unwrap())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn id_set_rejects_malformed_line_with_its_number() {
+        let err = IdSet::parse("discord:1\nbroken\n").unwrap_err();
+        assert!(err.to_string().starts_with("line 2:"), "{err}");
+    }
+
+    #[test]
+    fn index_error_aborts_instead_of_failing_the_note() {
+        let text = note("source: [discord:1]\n");
+        assert!(verify_note(&text, &BrokenIndex).is_err());
+    }
+
+    #[test]
+    fn note_with_known_sources_passes() {
+        let text = note("title: x\nsource:\n  - discord:1234567890\n  - kakao:555:3\n");
+        assert_eq!(check(&text), vec![]);
+    }
+
+    #[test]
+    fn crlf_and_bom_note_passes() {
+        let text = "\u{feff}---\r\nsource: [discord:1234567890]\r\n---\r\nbody\r\n";
+        assert_eq!(check(text), vec![]);
+    }
+
+    #[test]
+    fn fake_source_is_rejected() {
+        let text = note("source:\n  - discord:1234567890\n  - discord:999\n");
+        assert_eq!(
+            check(&text),
+            vec![Failure::UnknownSource {
+                id: "discord:999".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn existing_external_id_under_other_source_is_rejected() {
+        let text = note("source: [notion:1234567890]\n");
+        assert_eq!(
+            check(&text),
+            vec![Failure::UnknownSource {
+                id: "notion:1234567890".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_source_fails() {
+        assert_eq!(check(&note("title: x\n")), vec![Failure::MissingSource]);
+        assert_eq!(check(&note("")), vec![Failure::MissingSource]);
+    }
+
+    #[test]
+    fn empty_source_fails() {
+        assert_eq!(check(&note("source: []\n")), vec![Failure::EmptySource]);
+        assert_eq!(check(&note("source:\n")), vec![Failure::EmptySource]);
+    }
+
+    #[test]
+    fn scalar_source_fails() {
+        assert_eq!(
+            check(&note("source: discord:1234567890\n")),
+            vec![Failure::SourceNotList]
+        );
+    }
+
+    #[test]
+    fn malformed_ids_fail_each() {
+        let text =
+            note("source:\n  - discord1234\n  - ':1'\n  - 'discord:'\n  - 'a b:1'\n  - 42\n");
+        assert_eq!(
+            check(&text),
+            vec![
+                Failure::InvalidSourceId {
+                    value: "discord1234".into()
+                },
+                Failure::InvalidSourceId { value: ":1".into() },
+                Failure::InvalidSourceId {
+                    value: "discord:".into()
+                },
+                Failure::InvalidSourceId {
+                    value: "a b:1".into()
+                },
+                Failure::InvalidSourceId { value: "42".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_id_fails_even_with_valid_ones() {
+        let text = note("source: [discord:1234567890, bad]\n");
+        assert_eq!(
+            check(&text),
+            vec![Failure::InvalidSourceId {
+                value: "bad".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn note_without_frontmatter_fails() {
+        assert_eq!(
+            check("# 제목\nsource: [discord:1234567890]\n"),
+            vec![Failure::NoFrontmatter]
+        );
+        assert_eq!(check(""), vec![Failure::NoFrontmatter]);
+    }
+
+    #[test]
+    fn unterminated_or_invalid_frontmatter_fails() {
+        assert_eq!(
+            check("---\nsource: [discord:1234567890]\n"),
+            vec![Failure::UnterminatedFrontmatter]
+        );
+        assert_eq!(
+            check(&note("source: [a\n")),
+            vec![Failure::InvalidFrontmatter]
+        );
+        assert_eq!(
+            check(&note("- a\n- b\n")),
+            vec![Failure::InvalidFrontmatter]
+        );
+    }
+
+    #[test]
+    fn source_id_splits_at_first_colon() {
+        assert_eq!(
+            SourceId::parse("kakao:555:3"),
+            Some(SourceId {
+                source: "kakao".into(),
+                external_id: "555:3".into()
+            })
+        );
+        assert_eq!(SourceId::parse("discord"), None);
+    }
+
+    #[test]
+    fn report_counts_and_rate() {
+        let ok = NoteReport {
+            path: "a.md".into(),
+            passed: true,
+            failures: vec![],
+        };
+        let bad = NoteReport {
+            path: "b.md".into(),
+            passed: false,
+            failures: vec![Failure::MissingSource],
+        };
+        let r = Report::from_notes(vec![ok.clone(), ok, bad]);
+        assert_eq!((r.total, r.passed, r.failed), (3, 2, 1));
+        assert!((r.pass_rate.unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        assert!(!r.all_passed());
+
+        let empty = Report::from_notes(vec![]);
+        assert_eq!(empty.pass_rate, None);
+        assert!(empty.all_passed());
+    }
+
+    #[test]
+    fn failure_json_has_no_extra_fields() {
+        let json = serde_json::to_string(&Failure::UnknownSource {
+            id: "discord:9".into(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"kind":"unknown_source","id":"discord:9"}"#);
+    }
+}
