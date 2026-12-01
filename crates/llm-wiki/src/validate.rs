@@ -1,0 +1,789 @@
+//! Checks one note against the wiki note rules (`CLAUDE.md`, section 11 checklist).
+//!
+//! Implemented checks: 1, 2, 3, 4, 6, 7, 9, 10, 11, 12.
+//! Not implemented yet: checks 5 and 8.
+//!
+//! Messages name keys, item numbers, line numbers and value kinds only. They never carry note
+//! text, so they are safe to log.
+
+use std::collections::HashSet;
+
+use llm_verify::{MessageIndex, SourceId};
+use serde_yaml_ng::{Mapping, Value};
+
+use crate::index::StemMap;
+use crate::note::{ParsedNote, parse_note};
+
+/// Frontmatter keys every note has (`CLAUDE.md` section 2).
+const COMMON_KEYS: [&str; 14] = [
+    "title",
+    "type",
+    "status",
+    "source",
+    "code_paths",
+    "tags",
+    "visibility",
+    "hub_task_key",
+    "supersedes",
+    "superseded_by",
+    "owner",
+    "due",
+    "created",
+    "updated",
+];
+
+/// Frontmatter keys that only `type: meeting` notes have (`CLAUDE.md` section 2).
+const MEETING_KEYS: [&str; 4] = ["meeting_date", "attendees", "absent", "action_items"];
+
+const NOTE_TYPES: [&str; 3] = ["decision", "meeting", "topic"];
+const STATUSES: [&str; 3] = ["draft", "active", "superseded"];
+const VISIBILITIES: [&str; 2] = ["team", "restricted"];
+
+const TYPE_MEETING: &str = "meeting";
+const STATUS_SUPERSEDED: &str = "superseded";
+const TITLE_MAX_CHARS: usize = 120;
+const SLUG_MAX_CHARS: usize = 60;
+const MENTION_MAX_CHARS: usize = 30;
+
+/// Required `##` headings in order (`CLAUDE.md` section 10).
+const DECISION_HEADINGS: &[&str] = &["결정", "배경", "근거", "영향", "관련 노트"];
+const MEETING_HEADINGS: &[&str] = &["요약", "결정", "액션 아이템", "미해결 질문", "관련 노트"];
+const TOPIC_HEADINGS: &[&str] = &["요약", "내용", "관련 노트"];
+
+const MENTION_BAD_FORMAT: &str = "does not match the owner/due format";
+const MENTION_TOO_LONG: &str = "has an expression over 30 characters";
+
+/// One failed rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// Checklist number in `CLAUDE.md` section 11.
+    pub check: u8,
+    /// What failed. Names keys, item numbers, line numbers or value kinds. Never note text.
+    pub message: String,
+}
+
+/// What a note is checked against.
+pub struct ValidationContext<'a> {
+    /// Source ids the note may cite: the batch's ids plus ids the wiki already cites.
+    pub allowed_sources: &'a dyn MessageIndex,
+    /// File stems already in the wiki, with their paths.
+    pub existing_stems: &'a StemMap,
+    /// File stems written in the same batch, with their paths.
+    pub batch_stems: &'a StemMap,
+}
+
+fn violation(check: u8, message: impl Into<String>) -> Violation {
+    Violation {
+        check,
+        message: message.into(),
+    }
+}
+
+/// Checks a note at `rel_path` (relative to the wiki folder, `/`-separated).
+///
+/// Returns every violation found. An empty list means the note passes the implemented checks.
+pub fn validate_note(rel_path: &str, text: &str, ctx: &ValidationContext<'_>) -> Vec<Violation> {
+    // TODO(check 5, 8): check 5 (body source ids match `source`) and check 8 (imperative
+    // sentences, person names outside the allowed fields) are not implemented in this step.
+    let mut out = Vec::new();
+    let folder = check_path(rel_path, ctx, &mut out);
+    let parsed = match parse_note(text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            out.push(violation(2, format!("frontmatter: {err}")));
+            return out;
+        }
+    };
+    let fm = &parsed.frontmatter;
+    let note_type = fm.get("type").and_then(Value::as_str);
+    check_keys(fm, note_type, &mut out);
+    if let (Some(folder), Some(note_type)) = (folder.as_deref(), note_type)
+        && folder != note_type
+    {
+        out.push(violation(1, "folder name differs from frontmatter `type`"));
+    }
+    check_values(fm, &mut out);
+    check_sources(fm, ctx, &mut out);
+    check_supersession(fm, ctx, &mut out);
+    check_owner_and_due(fm, &mut out);
+    check_body(&parsed, note_type, ctx, &mut out);
+    out
+}
+
+/// Check 1 for the path and file name. Returns the folder name when the path has the right shape.
+fn check_path(
+    rel_path: &str,
+    ctx: &ValidationContext<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<String> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let [root, folder, file] = parts.as_slice() else {
+        out.push(violation(1, "path is not notes/<type>/<file>.md"));
+        return None;
+    };
+    if *root != "notes" || folder.is_empty() || rel_path.contains('\\') {
+        out.push(violation(1, "path is not notes/<type>/<file>.md"));
+        return None;
+    }
+    let Some(stem) = file.strip_suffix(".md") else {
+        out.push(violation(1, "file name does not end with .md"));
+        return None;
+    };
+    check_stem_format(stem, out);
+    for (label, map) in [
+        ("the wiki", ctx.existing_stems),
+        ("this batch", ctx.batch_stems),
+    ] {
+        if map.get(stem).is_some_and(|other| other != rel_path) {
+            out.push(violation(
+                1,
+                format!("file name is already used in {label}"),
+            ));
+        }
+    }
+    Some((*folder).to_owned())
+}
+
+/// Check 1 for the file name shape: `YYYY-MM-DD-<slug>`, slug of lowercase ASCII, digits and `-`.
+fn check_stem_format(stem: &str, out: &mut Vec<Violation>) {
+    let date_ok =
+        stem.get(..10).is_some_and(|d| parse_date(d).is_some()) && stem.get(10..11) == Some("-");
+    if !date_ok {
+        out.push(violation(1, "file name does not start with YYYY-MM-DD-"));
+    }
+    let slug = stem.get(11..).unwrap_or("");
+    let slug_ok = !slug.is_empty()
+        && slug.chars().count() <= SLUG_MAX_CHARS
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !slug_ok {
+        out.push(violation(
+            1,
+            "slug must be lowercase ASCII letters, digits or '-', 60 characters or less",
+        ));
+    }
+}
+
+/// Check 2 and check 12: the set of keys.
+fn check_keys(fm: &Mapping, note_type: Option<&str>, out: &mut Vec<Violation>) {
+    let is_meeting = note_type == Some(TYPE_MEETING);
+    for (key, _) in fm {
+        let Some(key) = key.as_str() else {
+            out.push(violation(2, "frontmatter key is not a string"));
+            continue;
+        };
+        if MEETING_KEYS.contains(&key) {
+            if !is_meeting {
+                out.push(violation(
+                    12,
+                    format!("meeting-only key `{key}` in a note that is not a meeting"),
+                ));
+            }
+        } else if !COMMON_KEYS.contains(&key) {
+            out.push(violation(2, format!("unknown key `{key}`")));
+        }
+    }
+    for key in COMMON_KEYS {
+        if !fm.contains_key(key) {
+            out.push(violation(2, format!("missing key `{key}`")));
+        }
+    }
+    if is_meeting {
+        for key in MEETING_KEYS {
+            if !fm.contains_key(key) {
+                out.push(violation(2, format!("missing meeting key `{key}`")));
+            }
+        }
+    }
+}
+
+/// Check 3: allowed values, date formats and shapes of the other fields.
+fn check_values(fm: &Mapping, out: &mut Vec<Violation>) {
+    if let Some(value) = fm.get("title") {
+        let ok = value.as_str().is_some_and(|t| {
+            !t.is_empty() && !t.contains('\n') && t.chars().count() <= TITLE_MAX_CHARS
+        });
+        if !ok {
+            out.push(violation(
+                3,
+                "`title` must be one line of 1 to 120 characters",
+            ));
+        }
+    }
+    enum_field(fm, "type", &NOTE_TYPES, out);
+    enum_field(fm, "status", &STATUSES, out);
+    enum_field(fm, "visibility", &VISIBILITIES, out);
+
+    let created = date_field(fm, "created", out);
+    let updated = date_field(fm, "updated", out);
+    if let (Some(created), Some(updated)) = (created, updated)
+        && updated < created
+    {
+        out.push(violation(3, "`updated` is earlier than `created`"));
+    }
+    if fm.get("meeting_date").is_some_and(|v| !v.is_null()) {
+        date_field(fm, "meeting_date", out);
+    }
+
+    if let Some(value) = fm.get("tags") {
+        match list_items(value) {
+            None => out.push(violation(3, "`tags` is not a list")),
+            Some(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if !item.as_str().is_some_and(is_tag) {
+                        out.push(violation(3, format!("`tags` item {} is not a tag", i + 1)));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(value) = fm.get("code_paths") {
+        match list_items(value) {
+            None => out.push(violation(3, "`code_paths` is not a list")),
+            Some(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if !item.as_str().is_some_and(|p| !bad_code_path(p)) {
+                        out.push(violation(
+                            3,
+                            format!("`code_paths` item {} is not a relative path", i + 1),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for key in ["attendees", "absent"] {
+        if let Some(value) = fm.get(key) {
+            match list_items(value) {
+                None => out.push(violation(3, format!("`{key}` is not a list"))),
+                Some(items) => {
+                    if items.iter().any(|item| item.as_str().is_none()) {
+                        out.push(violation(
+                            3,
+                            format!("`{key}` has an item that is not a string"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enum_field(fm: &Mapping, key: &str, allowed: &[&str], out: &mut Vec<Violation>) {
+    if let Some(value) = fm.get(key)
+        && !value.as_str().is_some_and(|s| allowed.contains(&s))
+    {
+        out.push(violation(3, format!("`{key}` is not an allowed value")));
+    }
+}
+
+/// Parses a date field. Pushes a check 3 violation when it is present but not `YYYY-MM-DD`.
+fn date_field(fm: &Mapping, key: &str, out: &mut Vec<Violation>) -> Option<(u32, u32, u32)> {
+    let value = fm.get(key)?;
+    let parsed = value.as_str().and_then(parse_date);
+    if parsed.is_none() {
+        out.push(violation(
+            3,
+            format!("`{key}` is not a valid YYYY-MM-DD date"),
+        ));
+    }
+    parsed
+}
+
+/// Check 4: `source` is a non-empty list of `<source>:<external_id>` ids, with no duplicates,
+/// and every id is allowed.
+fn check_sources(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<Violation>) {
+    let Some(value) = fm.get("source") else {
+        return;
+    };
+    let Some(items) = list_items(value) else {
+        out.push(violation(4, "`source` is not a list"));
+        return;
+    };
+    if items.is_empty() {
+        out.push(violation(4, "`source` is empty"));
+        return;
+    }
+    let mut seen = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        let n = i + 1;
+        let Some(id) = item.as_str().and_then(SourceId::parse) else {
+            out.push(violation(
+                4,
+                format!("`source` item {n} is not <source>:<external_id>"),
+            ));
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            out.push(violation(4, format!("`source` item {n} is a duplicate")));
+            continue;
+        }
+        match ctx.allowed_sources.contains(&id) {
+            Ok(true) => {}
+            Ok(false) => out.push(violation(
+                4,
+                format!("`source` item {n} is not an allowed source id"),
+            )),
+            Err(_) => out.push(violation(
+                4,
+                format!("`source` item {n} could not be looked up"),
+            )),
+        }
+    }
+}
+
+/// Check 6 for `supersedes` and `superseded_by` format, and check 9 for their targets.
+fn check_supersession(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<Violation>) {
+    let superseded = fm.get("status").and_then(Value::as_str) == Some(STATUS_SUPERSEDED);
+    if let Some(value) = fm.get("supersedes") {
+        match list_items(value) {
+            None => out.push(violation(6, "`supersedes` is not a list")),
+            Some(items) => {
+                if superseded && !items.is_empty() {
+                    out.push(violation(
+                        6,
+                        "a superseded note cannot supersede another note",
+                    ));
+                }
+                for (i, item) in items.iter().enumerate() {
+                    check_link(item, &format!("`supersedes` item {}", i + 1), ctx, out);
+                }
+            }
+        }
+    }
+    if let Some(value) = fm.get("superseded_by") {
+        if superseded {
+            if value.is_null() {
+                out.push(violation(
+                    6,
+                    "`superseded_by` is required when status is superseded",
+                ));
+            } else {
+                check_link(value, "`superseded_by`", ctx, out);
+            }
+        } else if !value.is_null() {
+            out.push(violation(
+                6,
+                "`superseded_by` must be null unless status is superseded",
+            ));
+        }
+    }
+}
+
+fn check_link(value: &Value, label: &str, ctx: &ValidationContext<'_>, out: &mut Vec<Violation>) {
+    let Some(target) = value.as_str().and_then(wikilink_target) else {
+        out.push(violation(
+            6,
+            format!("{label} is not a \"[[file name]]\" link"),
+        ));
+        return;
+    };
+    if !known_stem(target, ctx) {
+        out.push(violation(
+            9,
+            format!("{label} points to a note not in the wiki"),
+        ));
+    }
+}
+
+/// Check 7 for `owner`, `due`, `hub_task_key` and the `action_items` owner/due, and check 2 for
+/// the shape of `action_items` items. Check 11 for the `mentioned` format of each item.
+fn check_owner_and_due(fm: &Mapping, out: &mut Vec<Violation>) {
+    for key in ["owner", "due", "hub_task_key"] {
+        if fm.get(key).is_some_and(|v| !v.is_null()) {
+            out.push(violation(7, format!("`{key}` must be null")));
+        }
+    }
+    let Some(value) = fm.get("action_items") else {
+        return;
+    };
+    let Some(items) = list_items(value) else {
+        out.push(violation(2, "`action_items` is not a list"));
+        return;
+    };
+    for (i, item) in items.iter().enumerate() {
+        let n = i + 1;
+        let Some(map) = item.as_mapping() else {
+            out.push(violation(
+                2,
+                format!("`action_items` item {n} is not a mapping"),
+            ));
+            continue;
+        };
+        for key in ["owner", "due"] {
+            if map.get(key).is_some_and(|v| !v.is_null()) {
+                out.push(violation(
+                    7,
+                    format!("`action_items` item {n}: `{key}` must be null"),
+                ));
+            }
+        }
+        match map.get("mentioned").and_then(Value::as_str) {
+            None => out.push(violation(
+                2,
+                format!("`action_items` item {n}: `mentioned` is not a string"),
+            )),
+            Some(mentioned) => {
+                if let Err(reason) = mention_format(mentioned) {
+                    out.push(violation(
+                        11,
+                        format!("`action_items` item {n}: `mentioned` {reason}"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Checks the body: check 10 (required `##` headings in order), check 9 (wiki links), and the
+/// `## 액션 아이템` table for checks 7 and 11.
+fn check_body(
+    note: &ParsedNote,
+    note_type: Option<&str>,
+    ctx: &ValidationContext<'_>,
+    out: &mut Vec<Violation>,
+) {
+    // Lines outside code fences, with 1-based line numbers in the body.
+    let mut in_fence = false;
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    for (i, line) in note.body.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            lines.push((i + 1, line));
+        }
+    }
+
+    let headings: Vec<&str> = lines
+        .iter()
+        .filter_map(|(_, line)| line.strip_prefix("## ").map(str::trim))
+        .collect();
+    if let Some(required) = note_type.and_then(required_headings) {
+        let mut idx = 0;
+        for heading in &headings {
+            if idx < required.len() && *heading == required[idx] {
+                idx += 1;
+            }
+        }
+        if idx < required.len() {
+            out.push(violation(
+                10,
+                format!(
+                    "required heading `{}` is missing or out of order",
+                    required[idx]
+                ),
+            ));
+        }
+    }
+
+    for (n, line) in lines.iter().copied() {
+        let mut rest = line;
+        while let Some(start) = rest.find("[[") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("]]") else {
+                break;
+            };
+            let inner = &after[..end];
+            let target = inner
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() || !known_stem(target, ctx) {
+                out.push(violation(
+                    9,
+                    format!("line {n}: wiki link target is not in the wiki"),
+                ));
+            }
+            rest = &after[end + 2..];
+        }
+    }
+
+    check_action_table(&lines, out);
+}
+
+/// Checks the `## 액션 아이템` table: `담당자` and `기한` cells are `null` (check 7), and the
+/// `원문 언급` cell has the right format (check 11).
+fn check_action_table(lines: &[(usize, &str)], out: &mut Vec<Violation>) {
+    let mut in_section = false;
+    let mut header: Option<Vec<&str>> = None;
+    let mut rows: Vec<(usize, Vec<&str>)> = Vec::new();
+    for (n, line) in lines.iter().copied() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            in_section = heading.trim() == "액션 아이템";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if header.is_none() {
+            header = Some(cells);
+        } else if !is_separator(&cells) {
+            rows.push((n, cells));
+        }
+    }
+    let Some(header) = header else {
+        return;
+    };
+    let column = |name: &str| header.iter().position(|c| *c == name);
+    let (Some(owner), Some(due), Some(mention)) =
+        (column("담당자"), column("기한"), column("원문 언급"))
+    else {
+        out.push(violation(
+            7,
+            "action item table has no 담당자, 기한 or 원문 언급 column",
+        ));
+        return;
+    };
+    for (n, cells) in rows {
+        if cells.len() != header.len() {
+            out.push(violation(
+                7,
+                format!("line {n}: row cell count differs from the header"),
+            ));
+            continue;
+        }
+        if cells[owner] != "null" {
+            out.push(violation(7, format!("line {n}: 담당자 cell is not null")));
+        }
+        if cells[due] != "null" {
+            out.push(violation(7, format!("line {n}: 기한 cell is not null")));
+        }
+        if let Err(reason) = mention_format(cells[mention]) {
+            out.push(violation(11, format!("line {n}: 원문 언급 cell {reason}")));
+        }
+    }
+}
+
+/// Checks the `원문 언급` format: `없음`, or `담당 "<표현>"`, `기한 "<표현>"`, or both joined by
+/// `, ` (owner first). Each quoted expression is 1 to 30 characters.
+fn mention_format(cell: &str) -> Result<(), &'static str> {
+    if cell == "없음" {
+        return Ok(());
+    }
+    let mut rest = cell;
+    let mut parts = 0;
+    if let Some(after_label) = rest.strip_prefix("담당 ") {
+        let (_, after) = quoted(after_label)?;
+        rest = after;
+        parts += 1;
+        if !rest.is_empty() {
+            rest = rest
+                .strip_prefix(", ")
+                .filter(|r| r.starts_with("기한 "))
+                .ok_or(MENTION_BAD_FORMAT)?;
+        }
+    }
+    if let Some(after_label) = rest.strip_prefix("기한 ") {
+        let (_, after) = quoted(after_label)?;
+        rest = after;
+        parts += 1;
+    }
+    if parts == 0 || !rest.is_empty() {
+        return Err(MENTION_BAD_FORMAT);
+    }
+    Ok(())
+}
+
+/// Reads one `"..."` expression. Returns the inside and the text after the closing quote.
+fn quoted(s: &str) -> Result<(&str, &str), &'static str> {
+    let body = s.strip_prefix('"').ok_or(MENTION_BAD_FORMAT)?;
+    let end = body.find('"').ok_or(MENTION_BAD_FORMAT)?;
+    let expr = &body[..end];
+    if expr.is_empty() {
+        return Err(MENTION_BAD_FORMAT);
+    }
+    if expr.chars().count() > MENTION_MAX_CHARS {
+        return Err(MENTION_TOO_LONG);
+    }
+    Ok((expr, &body[end + 1..]))
+}
+
+fn required_headings(note_type: &str) -> Option<&'static [&'static str]> {
+    match note_type {
+        "decision" => Some(DECISION_HEADINGS),
+        "meeting" => Some(MEETING_HEADINGS),
+        "topic" => Some(TOPIC_HEADINGS),
+        _ => None,
+    }
+}
+
+/// A row of only `-`, `:` and spaces, like `|---|---|`.
+fn is_separator(cells: &[&str]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
+}
+
+/// Target of a `[[file name]]` link. The target may not hold `[ ] | / \ #`.
+pub(crate) fn wikilink_target(raw: &str) -> Option<&str> {
+    let inner = raw.strip_prefix("[[")?.strip_suffix("]]")?;
+    let ok = !inner.is_empty() && !inner.contains(['[', ']', '|', '/', '\\', '#']);
+    ok.then_some(inner)
+}
+
+fn known_stem(stem: &str, ctx: &ValidationContext<'_>) -> bool {
+    ctx.existing_stems.contains_key(stem) || ctx.batch_stems.contains_key(stem)
+}
+
+/// Checks for a list field. `null` is an empty list. `None` means the value is not a list.
+fn list_items(value: &Value) -> Option<Vec<&Value>> {
+    match value {
+        Value::Null => Some(Vec::new()),
+        Value::Sequence(seq) => Some(seq.iter().collect()),
+        _ => None,
+    }
+}
+
+/// `YYYY-MM-DD` with a real calendar day. Returns `(year, month, day)`.
+fn parse_date(s: &str) -> Option<(u32, u32, u32)> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let text = s.get(range)?;
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let year = digits(0..4)?;
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=max_day).contains(&day).then_some((year, month, day))
+}
+
+/// A tag: lowercase ASCII letters, digits and `-`.
+fn is_tag(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A `code_paths` item must be a relative `/`-separated path with no `..` segment.
+fn bad_code_path(path: &str) -> bool {
+    let drive =
+        path.len() >= 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':';
+    path.is_empty()
+        || path.contains('\\')
+        || path.starts_with('/')
+        || drive
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::SourceSet;
+
+    const SAMPLE_DECISION: &str = include_str!("../testdata/2026-11-02-source-id-format.md");
+    const SAMPLE_MEETING: &str = include_str!("../testdata/2026-11-03-wiki-rules-sync.md");
+    const SAMPLE_TOPIC: &str = include_str!("../testdata/2026-11-04-attachment-handling.md");
+
+    const DECISION_PATH: &str = "notes/decision/2026-11-02-source-id-format.md";
+    const MEETING_PATH: &str = "notes/meeting/2026-11-03-wiki-rules-sync.md";
+    const TOPIC_PATH: &str = "notes/topic/2026-11-04-attachment-handling.md";
+
+    /// A note that passes every implemented check. Tests change one part of it.
+    fn valid_meeting() -> String {
+        SAMPLE_MEETING.to_owned()
+    }
+
+    fn all_sources() -> SourceSet {
+        [
+            "discord:900000000000000101",
+            "discord:900000000000000102",
+            "discord:900000000000000103",
+            "discord:900000000000000201",
+            "discord:900000000000000202",
+            "discord:900000000000000203",
+            "discord:900000000000000204",
+            "kakao:900000000000000301:1",
+            "kakao:900000000000000301:2",
+            "kakao:900000000000000301:4",
+        ]
+        .iter()
+        .map(|raw| SourceId::parse(raw).expect("test id"))
+        .collect()
+    }
+
+    /// The three sample notes, as the batch.
+    fn batch_stems() -> StemMap {
+        let mut stems = StemMap::new();
+        for path in [DECISION_PATH, MEETING_PATH, TOPIC_PATH] {
+            let stem = path
+                .rsplit('/')
+                .next()
+                .unwrap_or(path)
+                .trim_end_matches(".md");
+            stems.insert(stem.to_owned(), path.to_owned());
+        }
+        stems
+    }
+
+    fn check_with(rel_path: &str, text: &str) -> Vec<Violation> {
+        let sources = all_sources();
+        let existing = StemMap::new();
+        let batch = batch_stems();
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &existing,
+            batch_stems: &batch,
+        };
+        validate_note(rel_path, text, &ctx)
+    }
+
+    fn checks(violations: &[Violation]) -> Vec<u8> {
+        violations.iter().map(|v| v.check).collect()
+    }
+
+    #[test]
+    fn sample_notes_have_no_violations() {
+        assert_eq!(check_with(DECISION_PATH, SAMPLE_DECISION), vec![]);
+        assert_eq!(check_with(MEETING_PATH, SAMPLE_MEETING), vec![]);
+        assert_eq!(check_with(TOPIC_PATH, SAMPLE_TOPIC), vec![]);
+    }
+
+    #[test]
+    fn folder_must_match_type() {
+        let text = valid_meeting();
+        let violations = check_with("notes/topic/2026-11-03-wiki-rules-sync-copy.md", &text);
+        assert_eq!(checks(&violations), vec![1]);
+    }
+
+    #[test]
+    fn missing_common_key_is_reported() {
+        let text = valid_meeting().replace("visibility: team\n", "");
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![2]);
+    }
+}
