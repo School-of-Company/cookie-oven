@@ -1,8 +1,21 @@
 # 기대 추출 결과: meeting-01-sprint-planning.rev2.md
 # 같은 page_id 의 수정본이다. 새 노트를 만들지 않고 meeting-01 노트를 갱신한다(규칙 5.1절).
 # messages.edited_at = 2026-11-03 09:10 UTC 로 가정한다.
+title: 2026-11-02 스프린트 계획 회의
+type: meeting
+status: active
 source:
   - notion:00000000-0000-4000-8000-000000000001
+code_paths: []
+tags: []
+visibility: restricted   # 출처에 [REDACTED] 가 있으므로 6절에 따라 restricted
+hub_task_key: null
+supersedes: []           # 같은 페이지 수정에는 쓰지 않는다(5.1절)
+superseded_by: null
+owner: null
+due: null
+created: 2026-11-02      # 최초 처리일. 가정: 회의 날짜
+updated: 2026-11-03      # edited_at 의 날짜
 meeting_date: 2026-11-02
 attendees: [멤버A, 멤버B, 멤버D]
 absent: [멤버C]
@@ -21,7 +34,6 @@ action_items:
     mentioned: '담당 "멤버D", 기한 "2026-11-09"'
 open_questions:
   - 소셜 로그인 도입 여부 (다음 스프린트에서 다시 봄)
-supersedes: []             # 같은 페이지 수정에는 쓰지 않는다
 change_history:            # 순서는 상관없다. 기존 이력 줄은 그대로 남는다.
   - "2026-11-03 09:10 추가 결정: 배포는 매주 목요일에 한다"
   - "2026-11-03 09:10 변경 액션 아이템: 원문 언급 '담당 \"멤버B\", 기한 \"11/6\"' -> '담당 \"멤버B\", 기한 \"11/5\"' (로그인 API 명세 초안 작성)"
