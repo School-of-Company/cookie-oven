@@ -33,6 +33,18 @@ CREATE TABLE IF NOT EXISTS channels (
     cursor     TEXT,
     PRIMARY KEY (source, channel_id)
 );
+CREATE TABLE IF NOT EXISTS attachments (
+    id                  INTEGER PRIMARY KEY,
+    source              TEXT NOT NULL,
+    attachment_id       TEXT NOT NULL,
+    message_external_id TEXT NOT NULL,
+    filename            TEXT NOT NULL,
+    content_type        TEXT,
+    size                INTEGER NOT NULL,
+    local_path          TEXT,
+    text                TEXT,
+    UNIQUE(source, attachment_id)
+);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +60,21 @@ pub struct Message {
     pub url: String,
     pub external_id: String,
     pub edited_at: Option<i64>,
+    /// Groups rows that came from one upload (e.g. a KakaoTalk export file).
+    pub batch_id: Option<String>,
+}
+
+/// A file attached to a message. Images keep a `local_path`; non-chat text keeps masked `text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub source: String,
+    pub attachment_id: String,
+    pub message_external_id: String,
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub size: i64,
+    pub local_path: Option<String>,
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +139,8 @@ impl Db {
             None => {
                 tx.execute(
                     "INSERT INTO messages (source, channel_id, channel_name, author_id, author_name,
-                                           ts, text, url, external_id, edited_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                           ts, text, url, external_id, edited_at, batch_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         m.source,
                         m.channel_id,
@@ -124,7 +151,8 @@ impl Db {
                         m.text,
                         m.url,
                         m.external_id,
-                        m.edited_at
+                        m.edited_at,
+                        m.batch_id
                     ],
                 )?;
                 UpsertOutcome::Inserted
@@ -144,6 +172,27 @@ impl Db {
         };
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// Records an attachment once. Returns false when it was already recorded.
+    pub fn insert_attachment(&self, a: &Attachment) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT INTO attachments (source, attachment_id, message_external_id, filename,
+                                      content_type, size, local_path, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (source, attachment_id) DO NOTHING",
+            params![
+                a.source,
+                a.attachment_id,
+                a.message_external_id,
+                a.filename,
+                a.content_type,
+                a.size,
+                a.local_path,
+                a.text
+            ],
+        )?;
+        Ok(n == 1)
     }
 
     /// Clears the body, flags the message as deleted and resets `processed_at` so later
@@ -230,6 +279,7 @@ mod tests {
             url: format!("https://discord.com/channels/1/100/{id}"),
             external_id: id.into(),
             edited_at: None,
+            batch_id: None,
         }
     }
 
@@ -301,6 +351,23 @@ mod tests {
             UpsertOutcome::Unchanged
         );
         assert_eq!(stored(&db, "1").0, "");
+    }
+
+    #[test]
+    fn attachment_is_recorded_once() {
+        let db = Db::open_in_memory().unwrap();
+        let a = Attachment {
+            source: "discord".into(),
+            attachment_id: "9".into(),
+            message_external_id: "1".into(),
+            filename: "a.png".into(),
+            content_type: Some("image/png".into()),
+            size: 3,
+            local_path: Some("data/attachments/1/9_a.png".into()),
+            text: None,
+        };
+        assert!(db.insert_attachment(&a).unwrap());
+        assert!(!db.insert_attachment(&a).unwrap());
     }
 
     #[test]

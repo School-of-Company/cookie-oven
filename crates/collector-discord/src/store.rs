@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use common::{ChannelStatus, Db, UpsertOutcome};
+use common::{Attachment, ChannelStatus, Db, UpsertOutcome};
 
 pub const SOURCE: &str = "discord";
 
@@ -13,6 +13,7 @@ pub struct MsgFacts<'a> {
     /// Plain message or reply. Joins, pins, boosts and other system messages are not.
     pub is_user_content: bool,
     pub has_text: bool,
+    pub has_attachments: bool,
     pub in_guild: bool,
     /// Thread and forum posts use the thread id here.
     pub channel_id: &'a str,
@@ -20,7 +21,7 @@ pub struct MsgFacts<'a> {
 
 /// Proof that a message passed every check. Only `decide` can make one, and `save` needs one,
 /// so no write can happen for a message that was skipped.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Approved(());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,7 +45,7 @@ pub fn decide(f: &MsgFacts, is_allowed: impl FnOnce(&str) -> bool) -> Decision {
         SkipReason::Bot
     } else if !f.is_user_content {
         SkipReason::System
-    } else if !f.has_text {
+    } else if !f.has_text && !f.has_attachments {
         SkipReason::Empty
     } else if !f.in_guild {
         SkipReason::DirectMessage
@@ -75,6 +76,76 @@ pub fn save(
     lock(db).upsert_message(record)
 }
 
+/// Stores many records under one lock; returns how many were new.
+pub fn save_many(
+    db: &Mutex<Db>,
+    _approved: Approved,
+    records: &[common::Message],
+) -> anyhow::Result<usize> {
+    let mut db = lock(db);
+    let mut inserted = 0;
+    for r in records {
+        if db.upsert_message(r)? == UpsertOutcome::Inserted {
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
+}
+
+pub fn save_attachment(
+    db: &Mutex<Db>,
+    _approved: Approved,
+    attachment: &Attachment,
+) -> anyhow::Result<bool> {
+    lock(db).insert_attachment(attachment)
+}
+
+pub const MAX_IMAGE_BYTES: u32 = 25 * 1024 * 1024;
+pub const MAX_TEXT_BYTES: u32 = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    /// `.txt` or `.csv`: parsed as a KakaoTalk export, else kept as masked text.
+    Text,
+    TooLarge,
+    Unsupported,
+}
+
+pub fn classify(filename: &str, content_type: Option<&str>, size: u32) -> AttachmentKind {
+    let lower = filename.to_ascii_lowercase();
+    let (kind, limit) = if content_type.is_some_and(|t| t.starts_with("image/")) {
+        (AttachmentKind::Image, MAX_IMAGE_BYTES)
+    } else if lower.ends_with(".txt") || lower.ends_with(".csv") {
+        (AttachmentKind::Text, MAX_TEXT_BYTES)
+    } else {
+        return AttachmentKind::Unsupported;
+    };
+    if size > limit {
+        AttachmentKind::TooLarge
+    } else {
+        kind
+    }
+}
+
+/// File name safe to join under the attachments dir: no separators, no `..`, ASCII only.
+pub fn safe_file_name(attachment_id: &str, filename: &str) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or("");
+    let ext: String = base
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    if ext.is_empty() {
+        attachment_id.to_owned()
+    } else {
+        format!("{attachment_id}.{}", ext.to_ascii_lowercase())
+    }
+}
+
 pub fn allowed_channel_count(db: &Mutex<Db>) -> anyhow::Result<usize> {
     Ok(lock(db).allowed_channel_counts(SOURCE)?.len())
 }
@@ -94,6 +165,7 @@ mod tests {
             author_is_bot: false,
             is_user_content: true,
             has_text: true,
+            has_attachments: false,
             in_guild: true,
             channel_id,
         }
@@ -111,6 +183,7 @@ mod tests {
             url: "https://discord.com/channels/1/100/1".into(),
             external_id: "1".into(),
             edited_at: None,
+            batch_id: None,
         }
     }
 
@@ -164,6 +237,49 @@ mod tests {
             let d = decide(&facts, |_| panic!("lookup must not run for {want:?}"));
             assert_eq!(d, Decision::Skip(want));
         }
+    }
+
+    #[test]
+    fn attachment_only_post_is_not_empty() {
+        let facts = MsgFacts {
+            has_text: false,
+            has_attachments: true,
+            ..user_post("100")
+        };
+        assert!(matches!(decide(&facts, |_| true), Decision::Store(_)));
+        assert_eq!(
+            decide(&facts, |_| false),
+            Decision::Skip(SkipReason::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn classify_by_type_extension_and_size() {
+        assert_eq!(
+            classify("a.PNG", Some("image/png"), 10),
+            AttachmentKind::Image
+        );
+        assert_eq!(
+            classify("chat.txt", Some("text/plain; charset=utf-8"), 10),
+            AttachmentKind::Text
+        );
+        assert_eq!(classify("chat.CSV", None, 10), AttachmentKind::Text);
+        assert_eq!(
+            classify("a.pdf", Some("application/pdf"), 10),
+            AttachmentKind::Unsupported
+        );
+        assert_eq!(
+            classify("a.png", Some("image/png"), MAX_IMAGE_BYTES + 1),
+            AttachmentKind::TooLarge
+        );
+    }
+
+    #[test]
+    fn safe_file_name_blocks_traversal() {
+        assert_eq!(safe_file_name("9", "../../etc/passwd"), "9");
+        assert_eq!(safe_file_name("9", "사진.JPG"), "9.jpg");
+        assert_eq!(safe_file_name("9", "x.png/evil"), "9");
+        assert_eq!(safe_file_name("9", "dir\\a.b.PnG"), "9.png");
     }
 
     #[test]

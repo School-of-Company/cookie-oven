@@ -26,6 +26,7 @@ write to Hub needs human approval.
 crates/common/src/
   config.rs   Config, ConfigError         env -> typed config
   db.rs       Db, Message, UpsertOutcome, ChannelStatus
+  kakao.rs    parse_kakao, KakaoMessage   KakaoTalk export -> messages
   mask.rs     mask_sensitive
 crates/collector-discord/src/
   main.rs     startup, shutdown, serenity EventHandler, to_record
@@ -40,12 +41,17 @@ Discord gateway --MESSAGE_CREATE--> Handler::message (main.rs)
   2. store::decide(facts, is_allowed)       -> Skip(reason) | Store(Approved)
        bot author      -> Skip(Bot)
        not Regular/InlineReply -> Skip(System)
-       blank content   -> Skip(Empty)
+       no text and no attachments -> Skip(Empty)
        no guild_id     -> Skip(DirectMessage)
        DB lookup: channel status != allowed -> Skip(NotAllowed)   (debug log: channel id only)
   3. fetch channel name over HTTP/cache     (no DB lock held)
   4. to_record: serenity Message -> common::Message, text = mask_sensitive(content)
-  5. store::save(db, Approved, &record)     -> Db::upsert_message
+  5. store::save(db, Approved, &record)     -> Db::upsert_message (stored even with empty text)
+  6. for each attachment: store::classify -> Image | Text | TooLarge | Unsupported
+       Image -> download, write data/attachments/<message_id>/<attachment_id>.<ext>, attachments row
+       Text  -> download, parse_kakao
+                  chat lines found -> one `source='kakao'` message per line, then attachments row
+                  no chat lines    -> attachments row with masked text
 ```
 
 Cheap checks run before the DB lookup. Threads and forum posts use the thread id as `channel_id`;
@@ -71,6 +77,12 @@ Keep these true. Each has a test or a type that enforces it.
 7. **No DB lock across `.await`.** `Db` sits in `Arc<std::sync::Mutex<Db>>`; every lock is taken
    inside a sync function in `store.rs`.
 
+8. **Raw text uploads are never kept.** A `.txt`/`.csv` is parsed in memory; only masked
+   text reaches the DB and nothing is written to disk. Images are written as-is: they are
+   **not masked** (no OCR).
+9. **Attachment paths are safe.** File names on disk are `<attachment_id>.<ext>` from
+   `store::safe_file_name`; the uploader's file name is only stored in the DB.
+
 ## Storage (`crates/common/src/db.rs`)
 
 SQLite via `rusqlite` (bundled). One connection, schema created by `Db::open` with
@@ -87,6 +99,26 @@ Columns: see `SCHEMA` in `db.rs`.
 | `allowed_channel_counts(source)` | `(channel_id, non-deleted count)` per allowed channel. |
 
 `processed_at = NULL` means "downstream must (re)process this row". Edits and deletes reset it.
+
+`attachments` rows are keyed by `(source, attachment_id)` and inserted once
+(`insert_attachment` returns `false` on a repeat).
+
+## KakaoTalk exports (`crates/common/src/kakao.rs`)
+
+Requirements discussions happen in KakaoTalk, so members upload chat exports to an allowed
+Discord channel. Supported: Android, iOS and Windows PC `.txt`, Mac `.csv`. Export times are
+KST and are stored as UTC. System lines (joins, date headers) are dropped; continuation lines
+join the previous message.
+
+Each line becomes a `messages` row with `source='kakao'`, `external_id='<upload message id>:<n>'`,
+`batch_id='<upload message id>'`, `author_id = author_name =` the display name (exports have
+no user ids), `url` = the upload's Discord link.
+
+Exports overlap: a new export of the same room repeats older lines. The collector does **not**
+deduplicate across uploads; each upload is its own batch. Reconciling batches is the Wiki
+Generator's (LLM) job.
+
+Not verified against real export files; English-locale exports (`AM/PM`) are not parsed.
 
 ## Masking (`crates/common/src/mask.rs`)
 
@@ -135,7 +167,7 @@ Keep `RUST_LOG` at `info` or `debug` in production: serenity `trace` logs can in
 
 ## Not built yet
 
-Slash commands (allow/block), backfill, edit and delete events (`mark_deleted` exists but is not
+Image OCR or masking, files other than images and `.txt`/`.csv`, slash commands (allow/block), backfill, edit and delete events (`mark_deleted` exists but is not
 wired), restart catch-up via `channels.cursor`, wiki and Notion export, Dockerfile, CI/CD.
 
 ## Verify a change

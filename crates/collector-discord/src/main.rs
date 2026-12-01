@@ -1,21 +1,24 @@
 mod store;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use common::{Config, Db, mask_sensitive};
+use common::{Config, Db, mask_sensitive, parse_kakao};
 use serenity::all::{
-    Client, ConnectionStage, Context, EventHandler, GatewayIntents, Message, MessageType, Ready,
-    ShardStageUpdateEvent,
+    Attachment as DiscordAttachment, Client, ConnectionStage, Context, EventHandler,
+    GatewayIntents, Message, MessageType, Ready, ShardStageUpdateEvent,
 };
 use serenity::async_trait;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use store::{Decision, MsgFacts};
+use store::{Approved, AttachmentKind, Decision, MsgFacts};
 
 struct Handler {
     db: Arc<Mutex<Db>>,
+    /// Images are kept here as `<message_id>/<attachment_id>.<ext>`.
+    attachments_dir: PathBuf,
 }
 
 #[async_trait]
@@ -50,6 +53,7 @@ impl EventHandler for Handler {
             author_is_bot: msg.author.bot,
             is_user_content: matches!(msg.kind, MessageType::Regular | MessageType::InlineReply),
             has_text: !msg.content.trim().is_empty(),
+            has_attachments: !msg.attachments.is_empty(),
             in_guild: msg.guild_id.is_some(),
             channel_id: &channel_id,
         };
@@ -68,11 +72,125 @@ impl EventHandler for Handler {
             .name(&ctx)
             .await
             .unwrap_or_else(|_| channel_id.clone());
-        let record = to_record(&msg, channel_id, channel_name);
+        // Stored even when the body is empty, so an attachment keeps its author and time.
+        let record = to_record(&msg, channel_id.clone(), channel_name.clone());
         match store::save(&self.db, approved, &record) {
-            Ok(outcome) => debug!(channel_id = %record.channel_id, ?outcome, "stored"),
-            Err(e) => warn!(channel_id = %record.channel_id, error = %e, "store failed"),
+            Ok(outcome) => debug!(channel_id, ?outcome, "stored"),
+            Err(e) => warn!(channel_id, error = %e, "store failed"),
         }
+        for a in &msg.attachments {
+            self.store_attachment(&msg, a, approved, &channel_name)
+                .await;
+        }
+    }
+}
+
+impl Handler {
+    /// Errors are logged with ids only; one bad attachment never stops the others.
+    async fn store_attachment(
+        &self,
+        msg: &Message,
+        a: &DiscordAttachment,
+        approved: Approved,
+        channel_name: &str,
+    ) {
+        let channel_id = msg.channel_id.to_string();
+        let attachment_id = a.id.to_string();
+        let kind = store::classify(&a.filename, a.content_type.as_deref(), a.size);
+        if !matches!(kind, AttachmentKind::Image | AttachmentKind::Text) {
+            debug!(channel_id, attachment_id, ?kind, "skip attachment");
+            return;
+        }
+        let bytes = match a.download().await {
+            // serenity does not check the HTTP status; a size mismatch means an error page.
+            Ok(b) if b.len() == a.size as usize => b,
+            Ok(_) => {
+                warn!(
+                    channel_id,
+                    attachment_id, "attachment download size mismatch"
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(channel_id, attachment_id, error = %e, "attachment download failed");
+                return;
+            }
+        };
+
+        let mut row = common::Attachment {
+            source: store::SOURCE.into(),
+            attachment_id: attachment_id.clone(),
+            message_external_id: msg.id.to_string(),
+            filename: a.filename.clone(),
+            content_type: a.content_type.clone(),
+            size: i64::from(a.size),
+            local_path: None,
+            text: None,
+        };
+        if kind == AttachmentKind::Image {
+            let dir = self.attachments_dir.join(msg.id.to_string());
+            let path = dir.join(store::safe_file_name(&attachment_id, &a.filename));
+            if let Err(e) =
+                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
+            {
+                warn!(channel_id, attachment_id, error = %e, "image write failed");
+                return;
+            }
+            row.local_path = Some(path.display().to_string());
+        } else {
+            let raw = String::from_utf8_lossy(&bytes);
+            let chat = parse_kakao(&raw);
+            if chat.is_empty() {
+                row.text = Some(mask_sensitive(&raw));
+            } else {
+                let records: Vec<_> = chat
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, m)| kakao_record(msg, channel_name, n, m))
+                    .collect();
+                match store::save_many(&self.db, approved, &records) {
+                    Ok(new) => info!(
+                        channel_id,
+                        attachment_id,
+                        lines = records.len(),
+                        new,
+                        "kakao export stored"
+                    ),
+                    Err(e) => {
+                        warn!(channel_id, attachment_id, error = %e, "kakao export store failed");
+                        return;
+                    }
+                }
+            }
+        }
+        match store::save_attachment(&self.db, approved, &row) {
+            Ok(_) => debug!(channel_id, attachment_id, ?kind, "attachment stored"),
+            Err(e) => warn!(channel_id, attachment_id, error = %e, "attachment store failed"),
+        }
+    }
+}
+
+/// One KakaoTalk line as a record. `batch_id` is the upload's Discord message id, so overlapping
+/// exports stay separate and a later stage can reconcile them.
+fn kakao_record(
+    upload: &Message,
+    channel_name: &str,
+    n: usize,
+    m: common::KakaoMessage,
+) -> common::Message {
+    common::Message {
+        source: "kakao".into(),
+        channel_id: upload.channel_id.to_string(),
+        channel_name: channel_name.to_owned(),
+        // Exports carry no user id; the display name is all there is.
+        author_id: m.author.clone(),
+        author_name: m.author,
+        ts: m.ts,
+        text: mask_sensitive(&m.text),
+        url: upload.link(),
+        external_id: format!("{}:{n}", upload.id),
+        edited_at: None,
+        batch_id: Some(upload.id.to_string()),
     }
 }
 
@@ -93,6 +211,7 @@ fn to_record(msg: &Message, channel_id: String, channel_name: String) -> common:
         url: msg.link(),
         external_id: msg.id.to_string(),
         edited_at: msg.edited_timestamp.map(|t| t.unix_timestamp()),
+        batch_id: None,
     }
 }
 
@@ -120,8 +239,14 @@ async fn main() -> ExitCode {
 
     let intents =
         GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
+    let attachments_dir = config
+        .database_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("attachments");
     let handler = Handler {
         db: Arc::new(Mutex::new(db)),
+        attachments_dir,
     };
     let mut client = match Client::builder(&config.discord_token, intents)
         .event_handler(handler)
