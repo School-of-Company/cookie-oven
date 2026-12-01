@@ -248,16 +248,58 @@ async fn provider_remaining_header_wins_when_lower_than_our_records() {
     b.call(Purpose::Draft, None, &request("p", 10))
         .await
         .unwrap();
+    // 20 tokens need about 2 calls' worth, more than the 1.5 calls reported.
     let err = b
-        .call(Purpose::Draft, None, &request("p", 10))
+        .call(Purpose::Draft, None, &request("p", 20))
         .await
         .unwrap_err();
 
-    // 1.5 calls reported, minus the reporting call itself (counted on the safe side).
+    // The header is the balance after the reporting call, so it is the full 1.5 calls left.
     assert!(matches!(
         err,
-        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(est(10) / 2)
+        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(est(10) + est(10) / 2)
     ));
+}
+
+#[tokio::test]
+async fn header_balance_is_not_reduced_by_the_call_that_reported_it() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let reported = est(10) + est(10) / 2;
+    // Call 1 reports the balance after its own charge. Call 2 reports nothing.
+    let fake = FakeChat::new(vec![
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: Some(Credits(reported)),
+        },
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: None,
+        },
+    ]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 10)).unwrap();
+
+    b.call(Purpose::Draft, None, &request("p", 10))
+        .await
+        .unwrap();
+    // Right after call 1 the next check sees the full reported balance, which fits est(10).
+    b.call(Purpose::Draft, None, &request("p", 10))
+        .await
+        .unwrap();
+    // Call 2 is after the header, so its cost is subtracted: reported - est(10).
+    let err = b
+        .call(Purpose::Draft, None, &request("p", 20))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(reported - est(10))
+    ));
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

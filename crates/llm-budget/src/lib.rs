@@ -199,10 +199,12 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
     }
 
     /// Credits still available today: the smaller of our own cap minus our records, and the
-    /// provider's last `X-RateLimit-Remaining-Credits` today minus every non-blocked call from
-    /// that row on. The header row itself is subtracted too, because a streamed response
-    /// reports the balance before its own charge; for a non-streamed one this double-counts
-    /// one call, on the safe side.
+    /// provider's last `X-RateLimit-Remaining-Credits` today minus every non-blocked call after
+    /// that header's row.
+    ///
+    /// A non-streamed response reports the balance after its own charge, so the header row is
+    /// not subtracted again. `llm-client` does not stream. If streaming is added, a streamed
+    /// header shows the balance before its own charge, and this rule must be checked again.
     fn credits_left(&self, conn: &Connection, day: i64) -> rusqlite::Result<Credits> {
         let ours = self
             .config
@@ -210,7 +212,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             .saturating_sub(Credits(store::spent_on(conn, day, 0)?));
         let provider = match store::last_remaining_on(conn, day)? {
             Some((id, remaining)) => {
-                Credits(remaining).saturating_sub(Credits(store::spent_on(conn, day, id)?))
+                Credits(remaining).saturating_sub(Credits(store::spent_on(conn, day, id + 1)?))
             }
             None => ours,
         };
