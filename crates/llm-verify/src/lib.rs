@@ -13,14 +13,15 @@
 //!
 //! `<FILE>` lists the known ids, one `<source>:<external_id>` per line (blank lines and `#`
 //! comments are skipped). `.md` files under `<WIKI_DIR>` are found recursively; hidden entries
-//! (`.obsidian`, `.git`) are skipped. Output: one `PASS`/`FAIL` line per note with failure
+//! (`.obsidian`, `.git`) are skipped. Symbolic links (files, folders, junctions) are not followed;
+//! each one is reported as a failed note. Output: one `PASS`/`FAIL` line per note with failure
 //! reasons, then `notes= passed= failed= pass_rate=`. `--json` prints the [`Report`] as JSON.
 //! Results are not stored.
 //!
 //! Exit codes:
 //! - `0`: every note passed.
 //! - `1`: at least one note failed. The caller must not commit the wiki.
-//! - `2`: usage, I/O or id-list error.
+//! - `2`: usage, I/O or id-list error, or no `.md` notes were found.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -31,7 +32,7 @@ use serde::Serialize;
 use serde_yaml_ng::Value;
 
 /// A parsed `<source>:<external_id>` id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceId {
     pub source: String,
     pub external_id: String,
@@ -67,7 +68,7 @@ pub trait MessageIndex {
 
 /// A fixed set of known ids, e.g. loaded from an id list file.
 #[derive(Debug, Default, Clone)]
-pub struct IdSet(HashSet<(String, String)>);
+pub struct IdSet(HashSet<SourceId>);
 
 impl IdSet {
     /// Parses one `<source>:<external_id>` per line. Blank lines and lines starting with `#`
@@ -81,7 +82,7 @@ impl IdSet {
             }
             let id = SourceId::parse(line)
                 .with_context(|| format!("line {}: not a <source>:<external_id> id", n + 1))?;
-            set.insert((id.source, id.external_id));
+            set.insert(id);
         }
         Ok(Self(set))
     }
@@ -89,9 +90,7 @@ impl IdSet {
 
 impl MessageIndex for IdSet {
     fn contains(&self, id: &SourceId) -> Result<bool> {
-        Ok(self
-            .0
-            .contains(&(id.source.clone(), id.external_id.clone())))
+        Ok(self.0.contains(id))
     }
 }
 
@@ -117,6 +116,8 @@ pub enum Failure {
     UnknownSource { id: String },
     /// The note file could not be read as UTF-8 text.
     Unreadable,
+    /// The path is a symbolic link (or junction). Links are not followed, so it is not verified.
+    SymbolicLink,
 }
 
 impl fmt::Display for Failure {
@@ -136,6 +137,7 @@ impl fmt::Display for Failure {
             }
             Self::UnknownSource { id } => write!(f, "source id {id} not in source index"),
             Self::Unreadable => f.write_str("file is not readable UTF-8 text"),
+            Self::SymbolicLink => f.write_str("symbolic link not verified"),
         }
     }
 }
@@ -157,6 +159,20 @@ fn frontmatter(text: &str) -> Result<&str, Failure> {
         pos += line.len();
     }
     Err(Failure::UnterminatedFrontmatter)
+}
+
+/// Longest bad `source` value copied into a failure, in characters.
+const PREVIEW_CHARS: usize = 40;
+
+/// Keeps the first [`PREVIEW_CHARS`] characters of a bad value and adds its full length. The value
+/// is cut on a character boundary, so a multi-byte character is never split.
+fn preview(value: &str) -> String {
+    let n = value.chars().count();
+    if n <= PREVIEW_CHARS {
+        return value.to_owned();
+    }
+    let head: String = value.chars().take(PREVIEW_CHARS).collect();
+    format!("{head}…({n} chars)")
 }
 
 /// Extracts the `source` ids of a note. Only the `source` field is looked at.
@@ -185,11 +201,11 @@ pub fn extract_sources(text: &str) -> Result<Vec<SourceId>, Vec<Failure>> {
         match item {
             Value::String(s) => match SourceId::parse(s) {
                 Some(id) => ids.push(id),
-                None => bad.push(Failure::InvalidSourceId { value: s.clone() }),
+                None => bad.push(Failure::InvalidSourceId { value: preview(s) }),
             },
             other => bad.push(Failure::InvalidSourceId {
                 value: serde_yaml_ng::to_string(other)
-                    .map(|s| s.trim_end().to_owned())
+                    .map(|s| preview(s.trim_end()))
                     .unwrap_or_else(|_| "<non-string>".to_owned()),
             }),
         }
@@ -244,15 +260,26 @@ impl Report {
         }
     }
 
+    /// `true` only when at least one note was checked and none failed.
     pub fn all_passed(&self) -> bool {
-        self.failed == 0
+        self.total > 0 && self.failed == 0
     }
 }
 
-/// Lists `.md` files under `dir`, recursively, sorted. Hidden entries (`.obsidian`, `.git`) are
-/// skipped.
-pub fn note_paths(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
+/// What [`note_paths`] found under a wiki folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// `.md` files, sorted.
+    pub notes: Vec<PathBuf>,
+    /// Symbolic links and junctions, to files or folders, sorted. They are never followed.
+    pub links: Vec<PathBuf>,
+}
+
+/// Lists `.md` files under `dir`, recursively, and the symbolic links met on the way. Hidden
+/// entries (`.obsidian`, `.git`) are skipped. Links are recorded, not followed, so a link cannot
+/// loop back into the tree.
+pub fn note_paths(dir: &Path) -> Result<Listing> {
+    let mut out = Listing::default();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).with_context(|| format!("read dir {}", d.display()))? {
@@ -262,42 +289,66 @@ pub fn note_paths(dir: &Path) -> Result<Vec<PathBuf>> {
             }
             let path = entry.path();
             let kind = entry.file_type()?;
-            if kind.is_dir() {
+            if kind.is_symlink() {
+                out.links.push(path);
+            } else if kind.is_dir() {
                 stack.push(path);
             } else if kind.is_file()
                 && path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
             {
-                out.push(path);
+                out.notes.push(path);
             }
         }
     }
-    out.sort();
+    out.notes.sort();
+    out.links.sort();
     Ok(out)
 }
 
-/// Verifies every note under `dir`.
-pub fn verify_wiki(dir: &Path, index: &impl MessageIndex) -> Result<Report> {
-    let mut notes = Vec::new();
-    for path in note_paths(dir)? {
-        let failures = match std::fs::read_to_string(&path) {
-            Ok(text) => verify_note(&text, index)?,
-            Err(_) => vec![Failure::Unreadable],
-        };
-        let rel = path.strip_prefix(dir).unwrap_or(&path);
-        notes.push(NoteReport {
-            path: rel.to_string_lossy().replace('\\', "/"),
-            passed: failures.is_empty(),
-            failures,
-        });
+/// Reads a note as UTF-8 text. `Ok(None)` means the bytes are not UTF-8 text. Any other I/O error
+/// (permission, lock, missing file) is an `Err`, not a note failure.
+fn read_note(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read note {}", path.display())),
     }
+}
+
+/// Verifies every note under `dir`. Each symbolic link under `dir` is one failed entry.
+/// An I/O error while reading a note aborts with `Err`.
+pub fn verify_wiki(dir: &Path, index: &impl MessageIndex) -> Result<Report> {
+    let listing = note_paths(dir)?;
+    let mut notes = Vec::new();
+    for path in &listing.notes {
+        let failures = match read_note(path)? {
+            Some(text) => verify_note(&text, index)?,
+            None => vec![Failure::Unreadable],
+        };
+        notes.push(note_report(dir, path, failures));
+    }
+    for path in &listing.links {
+        notes.push(note_report(dir, path, vec![Failure::SymbolicLink]));
+    }
+    notes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Report::from_notes(notes))
+}
+
+fn note_report(dir: &Path, path: &Path, failures: Vec<Failure>) -> NoteReport {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    NoteReport {
+        path: rel.to_string_lossy().replace('\\', "/"),
+        passed: failures.is_empty(),
+        failures,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct BrokenIndex;
 
@@ -335,6 +386,176 @@ mod tests {
     fn id_set_rejects_malformed_line_with_its_number() {
         let err = IdSet::parse("discord:1\nbroken\n").unwrap_err();
         assert!(err.to_string().starts_with("line 2:"), "{err}");
+    }
+
+    /// A fresh folder under the system temp dir, removed on drop. The name includes the process
+    /// id and a per-process counter, so each test gets its own folder.
+    struct TempWiki(PathBuf);
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    impl TempWiki {
+        fn new(label: &str) -> Self {
+            let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("llm-verify-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write(&self, rel: &str, bytes: impl AsRef<[u8]>) {
+            let file = self.0.join(rel);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(file, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TempWiki {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Creates a symbolic link. Returns the error when the environment does not allow it.
+    fn make_symlink(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            if is_dir {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link, is_dir);
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+    }
+
+    fn note_paths_relative(dir: &TempWiki) -> Vec<String> {
+        note_paths(dir.path())
+            .unwrap()
+            .notes
+            .iter()
+            .map(|p| {
+                p.strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn note_paths_skips_hidden_entries_and_non_md_files() {
+        let dir = TempWiki::new("paths");
+        dir.write("a.md", "");
+        dir.write("sub/B.MD", "");
+        dir.write("notes.txt", "");
+        dir.write(".git/config.md", "");
+        dir.write(".obsidian/x.md", "");
+        dir.write("sub/.hidden.md", "");
+        assert_eq!(note_paths_relative(&dir), vec!["a.md", "sub/B.MD"]);
+        assert!(note_paths(dir.path()).unwrap().links.is_empty());
+    }
+
+    #[test]
+    fn empty_wiki_has_no_notes_and_does_not_pass() {
+        let dir = TempWiki::new("empty");
+        dir.write("readme.txt", "");
+        let report = verify_wiki(dir.path(), &IdSet::default()).unwrap();
+        assert_eq!(report.total, 0);
+        assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn all_notes_passing_is_a_pass() {
+        let dir = TempWiki::new("pass");
+        dir.write("a.md", "---\nsource: [discord:1]\n---\nbody\n");
+        let index = IdSet::parse("discord:1\n").unwrap();
+        let report = verify_wiki(dir.path(), &index).unwrap();
+        assert_eq!(report.total, 1);
+        assert!(report.all_passed());
+    }
+
+    #[test]
+    fn invalid_utf8_note_is_reported_as_unreadable() {
+        let dir = TempWiki::new("utf8");
+        dir.write("bad.md", [0xff, 0xfe, 0x00]);
+        let report = verify_wiki(dir.path(), &IdSet::default()).unwrap();
+        assert_eq!(report.notes[0].failures, vec![Failure::Unreadable]);
+        assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn symlinks_are_reported_and_not_followed() {
+        let dir = TempWiki::new("links");
+        dir.write("real.md", "no frontmatter\n");
+        let outside = TempWiki::new("links-target");
+        outside.write("note.md", "---\nsource: [discord:1]\n---\n");
+        let links = [
+            (
+                outside.path().join("note.md"),
+                dir.path().join("linked.md"),
+                false,
+            ),
+            (
+                outside.path().to_path_buf(),
+                dir.path().join("folder"),
+                true,
+            ),
+            (dir.path().to_path_buf(), dir.path().join("loop"), true),
+        ];
+        for (target, link, is_dir) in &links {
+            if let Err(e) = make_symlink(target, link, *is_dir) {
+                eprintln!("skipped symlink test: cannot create a link here: {e}");
+                return;
+            }
+        }
+        let report = verify_wiki(dir.path(), &IdSet::default()).unwrap();
+        // real.md, folder, linked.md, loop. The note inside the linked folder is not reached.
+        assert_eq!(report.total, 4);
+        let links_failed: Vec<&str> = report
+            .notes
+            .iter()
+            .filter(|n| n.failures == vec![Failure::SymbolicLink])
+            .map(|n| n.path.as_str())
+            .collect();
+        assert_eq!(links_failed, vec!["folder", "linked.md", "loop"]);
+        assert!(!report.all_passed());
+    }
+
+    #[test]
+    fn symbolic_link_failure_text_and_json() {
+        assert_eq!(
+            Failure::SymbolicLink.to_string(),
+            "symbolic link not verified"
+        );
+        assert_eq!(
+            serde_json::to_string(&Failure::SymbolicLink).unwrap(),
+            r#"{"kind":"symbolic_link"}"#
+        );
+    }
+
+    #[test]
+    fn only_invalid_utf8_is_unreadable_other_io_errors_abort() {
+        let dir = TempWiki::new("read");
+        dir.write("bad.md", [0xff, 0xfe, 0x00]);
+        assert_eq!(read_note(&dir.path().join("bad.md")).unwrap(), None);
+        assert!(read_note(&dir.path().join("missing.md")).is_err());
     }
 
     #[test]
@@ -420,6 +641,24 @@ mod tests {
     }
 
     #[test]
+    fn long_bad_source_value_is_cut_to_forty_chars() {
+        let long = "가".repeat(45);
+        let text = note(&format!("source: [\"{long}\"]\n"));
+        let expected = format!("{}…(45 chars)", "가".repeat(40));
+        assert_eq!(
+            check(&text),
+            vec![Failure::InvalidSourceId { value: expected }]
+        );
+    }
+
+    #[test]
+    fn bad_source_value_of_forty_chars_is_kept_whole() {
+        let value = "a".repeat(40);
+        let text = note(&format!("source: [{value}]\n"));
+        assert_eq!(check(&text), vec![Failure::InvalidSourceId { value }]);
+    }
+
+    #[test]
     fn malformed_id_fails_even_with_valid_ones() {
         let text = note("source: [discord:1234567890, bad]\n");
         assert_eq!(
@@ -486,7 +725,7 @@ mod tests {
 
         let empty = Report::from_notes(vec![]);
         assert_eq!(empty.pass_rate, None);
-        assert!(empty.all_passed());
+        assert!(!empty.all_passed());
     }
 
     #[test]
