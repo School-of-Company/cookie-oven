@@ -128,6 +128,37 @@ pub fn classify(filename: &str, content_type: Option<&str>, size: u32) -> Attach
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentOutcome {
+    Image,
+    Kakao { lines: usize },
+    Text,
+    Skipped(AttachmentKind),
+    Failed,
+}
+
+/// The reply shown to the uploader: one line per file.
+pub fn upload_report(results: &[(&str, AttachmentOutcome)]) -> String {
+    let mut out = String::from("저장 결과");
+    for (name, outcome) in results {
+        let name: String = name.chars().take(80).collect();
+        let line = match outcome {
+            AttachmentOutcome::Image => "사진 저장".to_owned(),
+            AttachmentOutcome::Kakao { lines } => format!("카톡 대화 {lines}줄 저장"),
+            AttachmentOutcome::Text => "텍스트 저장".to_owned(),
+            AttachmentOutcome::Skipped(AttachmentKind::TooLarge) => {
+                "저장 안 됨 (용량 초과: 사진 25MB, 텍스트 20MB까지)".to_owned()
+            }
+            AttachmentOutcome::Skipped(_) => {
+                "저장 안 됨 (지원하지 않는 형식: 사진, .txt, .csv만)".to_owned()
+            }
+            AttachmentOutcome::Failed => "저장 안 됨 (처리 실패, 다시 올려 주세요)".to_owned(),
+        };
+        out.push_str(&format!("\n- {}: {line}", name.replace('`', "'")));
+    }
+    out
+}
+
 /// File name safe to join under the attachments dir: no separators, no `..`, ASCII only.
 pub fn safe_file_name(attachment_id: &str, filename: &str) -> String {
     let base = filename.rsplit(['/', '\\']).next().unwrap_or("");
@@ -271,6 +302,28 @@ mod tests {
         assert_eq!(
             classify("a.png", Some("image/png"), MAX_IMAGE_BYTES + 1),
             AttachmentKind::TooLarge
+        );
+    }
+
+    #[test]
+    fn upload_report_lists_each_file() {
+        let report = upload_report(&[
+            ("a.png", AttachmentOutcome::Image),
+            ("chat.txt", AttachmentOutcome::Kakao { lines: 3 }),
+            (
+                "big.png",
+                AttachmentOutcome::Skipped(AttachmentKind::TooLarge),
+            ),
+            (
+                "a.pdf",
+                AttachmentOutcome::Skipped(AttachmentKind::Unsupported),
+            ),
+        ]);
+        assert_eq!(
+            report,
+            "저장 결과\n- a.png: 사진 저장\n- chat.txt: 카톡 대화 3줄 저장\n\
+             - big.png: 저장 안 됨 (용량 초과: 사진 25MB, 텍스트 20MB까지)\n\
+             - a.pdf: 저장 안 됨 (지원하지 않는 형식: 사진, .txt, .csv만)"
         );
     }
 

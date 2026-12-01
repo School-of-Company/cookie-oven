@@ -171,17 +171,20 @@ Invite permissions `68608` = View Channel (1024) + Send Messages (2048) +
 Read Message History (65536). Developer Portal: enable **Message Content Intent**.
 Re-authorizing the invite link on a server where the bot already is updates its permissions.
 
-### Upload limits
+### Upload feedback and limits
 
-The bot gives the uploader no feedback in Discord; skips and failures are only logged.
+After a message with attachments, the bot replies to it with one line per file
+(`store::upload_report`): stored as image / KakaoTalk N lines / text, or not stored with the
+reason. The reply allows no mentions, because file names are user input. Messages without
+attachments get no reply. A failed reply is only logged.
 
 | Limit | Value | Where | What happens |
 |---|---|---|---|
 | Discord upload | ~10 MB per file without Nitro | Discord | Upload is refused; the bot never sees it |
-| Image | 25 MB | `store::MAX_IMAGE_BYTES` | Skipped, logged |
-| `.txt`/`.csv` | 20 MB | `store::MAX_TEXT_BYTES` | Skipped, logged |
-| Other file types | - | `store::classify` | Skipped, logged |
-| Download size mismatch | - | `main.rs` | Treated as failed, logged |
+| Image | 25 MB | `store::MAX_IMAGE_BYTES` | Not stored; reply says why |
+| `.txt`/`.csv` | 20 MB | `store::MAX_TEXT_BYTES` | Not stored; reply says why |
+| Other file types | - | `store::classify` | Not stored; reply says why |
+| Download size mismatch | - | `main.rs` | Not stored; reply says failed |
 
 A KakaoTalk export over the Discord limit can be split into several files; each upload is its
 own batch. Images are never deleted by the bot: watch the disk on the server.
@@ -204,7 +207,7 @@ ls -lhR data/attachments
 ```
 
 Log lines to look for: `kakao export stored lines=N new=M`, `attachment stored kind=Image`,
-`skip attachment kind=TooLarge`, `attachment download ...`.
+`skip attachment kind=TooLarge`, `attachment download ...`, `upload reply failed`.
 
 ## Not built yet
 

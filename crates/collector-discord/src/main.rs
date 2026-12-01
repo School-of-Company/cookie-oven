@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use common::{Config, Db, mask_sensitive, parse_kakao};
 use serenity::all::{
-    Attachment as DiscordAttachment, Client, ConnectionStage, Context, EventHandler,
-    GatewayIntents, Message, MessageType, Ready, ShardStageUpdateEvent,
+    Attachment as DiscordAttachment, Client, ConnectionStage, Context, CreateAllowedMentions,
+    CreateMessage, EventHandler, GatewayIntents, Message, MessageType, Ready,
+    ShardStageUpdateEvent,
 };
 use serenity::async_trait;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use store::{Approved, AttachmentKind, Decision, MsgFacts};
+use store::{Approved, AttachmentKind, AttachmentOutcome, Decision, MsgFacts};
 
 struct Handler {
     db: Arc<Mutex<Db>>,
@@ -78,9 +79,23 @@ impl EventHandler for Handler {
             Ok(outcome) => debug!(channel_id, ?outcome, "stored"),
             Err(e) => warn!(channel_id, error = %e, "store failed"),
         }
+        if msg.attachments.is_empty() {
+            return;
+        }
+        let mut results = Vec::with_capacity(msg.attachments.len());
         for a in &msg.attachments {
-            self.store_attachment(&msg, a, approved, &channel_name)
+            let outcome = self
+                .store_attachment(&msg, a, approved, &channel_name)
                 .await;
+            results.push((a.filename.as_str(), outcome));
+        }
+        let reply = CreateMessage::new()
+            .content(store::upload_report(&results))
+            .reference_message(&msg)
+            // File names are user input; never let them ping anyone.
+            .allowed_mentions(CreateAllowedMentions::new());
+        if let Err(e) = msg.channel_id.send_message(&ctx, reply).await {
+            warn!(channel_id, error = %e, "upload reply failed");
         }
     }
 }
@@ -93,13 +108,13 @@ impl Handler {
         a: &DiscordAttachment,
         approved: Approved,
         channel_name: &str,
-    ) {
+    ) -> AttachmentOutcome {
         let channel_id = msg.channel_id.to_string();
         let attachment_id = a.id.to_string();
         let kind = store::classify(&a.filename, a.content_type.as_deref(), a.size);
         if !matches!(kind, AttachmentKind::Image | AttachmentKind::Text) {
             debug!(channel_id, attachment_id, ?kind, "skip attachment");
-            return;
+            return AttachmentOutcome::Skipped(kind);
         }
         let bytes = match a.download().await {
             // serenity does not check the HTTP status; a size mismatch means an error page.
@@ -109,11 +124,11 @@ impl Handler {
                     channel_id,
                     attachment_id, "attachment download size mismatch"
                 );
-                return;
+                return AttachmentOutcome::Failed;
             }
             Err(e) => {
                 warn!(channel_id, attachment_id, error = %e, "attachment download failed");
-                return;
+                return AttachmentOutcome::Failed;
             }
         };
 
@@ -127,6 +142,7 @@ impl Handler {
             local_path: None,
             text: None,
         };
+        let outcome;
         if kind == AttachmentKind::Image {
             let dir = self.attachments_dir.join(msg.id.to_string());
             let path = dir.join(store::safe_file_name(&attachment_id, &a.filename));
@@ -134,15 +150,18 @@ impl Handler {
                 std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
             {
                 warn!(channel_id, attachment_id, error = %e, "image write failed");
-                return;
+                return AttachmentOutcome::Failed;
             }
             row.local_path = Some(path.display().to_string());
+            outcome = AttachmentOutcome::Image;
         } else {
             let raw = String::from_utf8_lossy(&bytes);
             let chat = parse_kakao(&raw);
             if chat.is_empty() {
                 row.text = Some(mask_sensitive(&raw));
+                outcome = AttachmentOutcome::Text;
             } else {
+                outcome = AttachmentOutcome::Kakao { lines: chat.len() };
                 let records: Vec<_> = chat
                     .into_iter()
                     .enumerate()
@@ -158,14 +177,20 @@ impl Handler {
                     ),
                     Err(e) => {
                         warn!(channel_id, attachment_id, error = %e, "kakao export store failed");
-                        return;
+                        return AttachmentOutcome::Failed;
                     }
                 }
             }
         }
         match store::save_attachment(&self.db, approved, &row) {
-            Ok(_) => debug!(channel_id, attachment_id, ?kind, "attachment stored"),
-            Err(e) => warn!(channel_id, attachment_id, error = %e, "attachment store failed"),
+            Ok(_) => {
+                debug!(channel_id, attachment_id, ?kind, "attachment stored");
+                outcome
+            }
+            Err(e) => {
+                warn!(channel_id, attachment_id, error = %e, "attachment store failed");
+                AttachmentOutcome::Failed
+            }
         }
     }
 }
