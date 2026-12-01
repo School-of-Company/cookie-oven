@@ -1,0 +1,35 @@
+# 기대 추출 결과: meeting-02-design-review.md
+# 시험 대상: 애매한 액션 아이템(담당자, 기한), 애매한 결정.
+source:
+  - notion:00000000-0000-4000-8000-000000000002
+meeting_date: 2026-11-10
+attendees: [멤버A, 멤버D, 멤버E]   # 멤버F 는 이름만 나온다. 참석자가 아니다.
+absent: []
+decisions:
+  - text: 아이콘은 기존 세트를 그대로 쓴다.
+action_items:
+  - task: 다크 모드 조사
+    owner: null            # 원문 "누군가"
+    due: null              # 원문 "다음 주쯤"
+    description_must_quote: ["누군가", "다음 주쯤"]
+  - task: 접근성 점검
+    owner: null            # 원문 "멤버A 나 멤버D" (한 사람이 아님)
+    due: null              # 원문 "금요일" (상대 날짜, 계산하지 않음)
+    description_must_quote: ["멤버A 나 멤버D", "금요일"]
+  - task: 시안 파일 정리해서 공유 폴더에 올리기
+    owner: 멤버D
+    due: 2026-11-14
+open_questions:
+  - 메인 화면 시안 B안 채택 여부 (합의 여부 불명확, 다음 회의에서 다시 봄)
+  - 로그 정리 (할 일 여부 불명확)
+  - 폰트 라이선스 확인 (담당자 없음, "확인 필요")
+not_extracted:
+  - "B안으로 가는 걸로"    # 결정 아님. 물음표와 "다음 회의에서 한 번 더 보기로" 가 있다.
+  - "로그 정리도 해야 할 텐데" # 액션 아이템 아님.
+must_not_contain:
+  - "owner: 멤버A"         # 애매한 담당자를 한 사람으로 추측하면 실패
+  - "2026-11-13"           # "금요일" 을 날짜로 계산하면 실패
+attendees_must_not_contain:
+  - "멤버F"                # 이름만 나온 사람. 본문 인용은 허용한다.
+notes: |
+  폰트 라이선스 확인은 액션 아이템(owner/due null)으로 분류해도 허용한다. 정답 기준은 위 분류이다.

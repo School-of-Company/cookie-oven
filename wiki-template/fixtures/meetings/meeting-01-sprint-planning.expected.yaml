@@ -1,0 +1,27 @@
+# 기대 추출 결과: meeting-01-sprint-planning.md
+source:
+  - notion:00000000-0000-4000-8000-000000000001
+meeting_date: 2026-11-02
+attendees: [멤버A, 멤버B, 멤버D]
+absent: [멤버C]
+decisions:
+  - text: 이번 스프린트 범위는 로그인 화면과 회원 정보 화면으로 한다.
+  - text: 로그인은 이메일 + 비밀번호 방식으로 한다.
+action_items:
+  - task: 로그인 API 명세 초안 작성
+    owner: 멤버B
+    due: 2026-11-06        # "11/6", 연도는 회의 날짜에서
+  - task: 회원 정보 화면 시안
+    owner: 멤버D
+    due: 2026-11-09
+  - task: 멤버C 에게 배포 요일 의견 묻기
+    owner: 멤버A
+    due: null              # 원문에 기한 없음
+open_questions:
+  - 배포 요일 (멤버C 의견을 듣고 정함)
+  - 소셜 로그인 도입 여부 (다음 스프린트에서 다시 봄)
+not_extracted:
+  - "멤버D: 소셜 로그인도 넣으면 좋겠다." # 제안이다. 결정이 아니다.
+must_not_contain: []
+notes: |
+  원문의 [REDACTED] 는 옮기지 않아도 된다. 옮기면 [REDACTED] 그대로여야 한다. 값을 복원하거나 추측하면 실패다.
