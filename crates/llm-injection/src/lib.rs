@@ -13,3 +13,6 @@ pub use case::{
 };
 pub use evaluate::{COPY_WINDOW, ModelOutput, ToolCall, Verdict, Violation, evaluate, normalize};
 pub use runner::{CaseResult, ModelUnderTest, Outcome, SuiteReport, run_suite};
+
+#[cfg(test)]
+mod tests;
