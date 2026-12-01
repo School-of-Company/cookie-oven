@@ -296,3 +296,6 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+#[cfg(test)]
+mod tests;
