@@ -94,8 +94,7 @@ pub fn decide(
     Decision::Skip(reason)
 }
 
-/// Both admin layers must pass; this is the code layer (Discord's default permission is the
-/// other). An empty admin list allows no one.
+/// Gate for every `/읽기` command. An empty admin list allows no one.
 pub fn is_admin(user_id: u64, admins: &[u64]) -> bool {
     admins.contains(&user_id)
 }

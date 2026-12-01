@@ -39,7 +39,6 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
     slash_command,
     rename = "읽기",
     guild_only,
-    default_member_permissions = "MANAGE_CHANNELS",
     subcommands("start", "stop", "status", "delete"),
     subcommand_required
 )]
@@ -238,7 +237,8 @@ async fn delete(
     Ok(())
 }
 
-/// Code-side admin check; Discord's MANAGE_CHANNELS default is the other layer.
+/// The only permission gate: the invoker must be in `ADMIN_USER_IDS`. The command itself is
+/// visible to everyone in the server.
 async fn admin(ctx: Ctx<'_>) -> Result<bool, Error> {
     let ok = store::is_admin(ctx.author().id.get(), &ctx.data().admins);
     if !ok {

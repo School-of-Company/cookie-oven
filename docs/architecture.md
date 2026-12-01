@@ -92,8 +92,9 @@ Keep these true. Each has a test or a type that enforces it.
     `delete_blocked_channel` refuses an empty id and re-checks `status='blocked'` in the same
     transaction. Tests: `delete_without_channel_id_is_refused`,
     `delete_blocked_channel_removes_only_its_rows`.
-11. **Admin actions need both layers.** Discord default permission `MANAGE_CHANNELS` on `/읽기`
-    and `store::is_admin` (user id in `ADMIN_USER_IDS`; empty list = nobody).
+11. **Only admins run `/읽기`.** The command is visible to every member (no Discord default
+    permission, by owner's decision); `store::is_admin` lets only user ids in `ADMIN_USER_IDS`
+    act (empty list = nobody). Everyone else gets "권한이 없어요" and nothing changes.
 
 ## Storage (`crates/common/src/db.rs`)
 
