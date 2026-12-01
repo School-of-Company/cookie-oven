@@ -228,3 +228,6 @@ fn try_lock(path: &Path) -> Result<Option<File>, LlmError> {
         Err(TryLockError::Error(e)) => Err(LlmError::Lock(e.kind())),
     }
 }
+
+#[cfg(test)]
+mod tests;
