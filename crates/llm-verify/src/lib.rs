@@ -134,7 +134,7 @@ impl fmt::Display for Failure {
                     "invalid source id {value:?} (want <source>:<external_id>)"
                 )
             }
-            Self::UnknownSource { id } => write!(f, "source id {id} not in DB"),
+            Self::UnknownSource { id } => write!(f, "source id {id} not in source index"),
             Self::Unreadable => f.write_str("file is not readable UTF-8 text"),
         }
     }
@@ -198,7 +198,7 @@ pub fn extract_sources(text: &str) -> Result<Vec<SourceId>, Vec<Failure>> {
 }
 
 /// Checks one note's text. Returns every failure found (empty = pass).
-/// A DB error aborts with `Err`; it is not counted as a note failure.
+/// An index lookup error aborts with `Err`; it is not counted as a note failure.
 pub fn verify_note(text: &str, index: &impl MessageIndex) -> Result<Vec<Failure>> {
     let ids = match extract_sources(text) {
         Ok(ids) => ids,
