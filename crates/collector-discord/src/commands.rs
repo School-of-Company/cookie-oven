@@ -1,0 +1,409 @@
+//! `/읽기` slash commands. Thin: every rule lives in `common::Db` or `store`.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use common::{
+    ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, StartCheck, StopOutcome,
+};
+use poise::CreateReply;
+use poise::serenity_prelude::{
+    self as serenity, ButtonStyle, ChannelType, ComponentInteractionCollector, CreateActionRow,
+    CreateAllowedMentions, CreateButton, CreateInteractionResponse,
+    CreateInteractionResponseMessage, GuildChannel,
+};
+use tracing::{info, warn};
+
+use crate::store::{self, SOURCE, lock};
+
+pub struct Data {
+    pub db: Arc<Mutex<Db>>,
+    pub admins: Vec<u64>,
+    pub attachments_dir: std::path::PathBuf,
+}
+
+pub type Error = anyhow::Error;
+type Ctx<'a> = poise::Context<'a, Data, Error>;
+
+const NOTICE: &str = "이 채널은 쿠키 위키 정리를 위해 수집됩니다.";
+const NO_PERMISSION: &str = "권한이 없어요";
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn all() -> Vec<poise::Command<Data, Error>> {
+    vec![read()]
+}
+
+/// 채널 수집을 관리해요
+#[poise::command(
+    slash_command,
+    rename = "읽기",
+    guild_only,
+    default_member_permissions = "MANAGE_CHANNELS",
+    subcommands("start", "stop", "status", "delete"),
+    subcommand_required
+)]
+async fn read(_: Ctx<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// 이 채널(또는 지정한 채널)의 수집을 시작해요
+#[poise::command(slash_command, rename = "시작", guild_only, ephemeral)]
+async fn start(
+    ctx: Ctx<'_>,
+    #[rename = "채널"]
+    #[description = "대상 채널 (생략하면 지금 채널)"]
+    #[channel_types("Text", "PublicThread", "PrivateThread")]
+    channel: Option<GuildChannel>,
+) -> Result<(), Error> {
+    if !admin(ctx).await? {
+        return Ok(());
+    }
+    let Some(target) = target_channel(ctx, channel).await? else {
+        return Ok(());
+    };
+    let id = target.id.to_string();
+    let check = lock(&ctx.data().db).check_start(SOURCE, &id)?;
+    match check {
+        StartCheck::AlreadyCollecting => {
+            return reply(ctx, format!("<#{id}>은 이미 수집 중이에요")).await;
+        }
+        StartCheck::TalkChannel => return reply(ctx, "대화 방으로 등록된 채널이에요").await,
+        StartCheck::Ready => {}
+    }
+    // The notice must go out first: a channel is never collected without telling its members.
+    if let Err(e) = target.id.say(ctx, NOTICE).await {
+        warn!(channel_id = id, error = %e, "notice failed; channel not allowed");
+        return reply(
+            ctx,
+            format!("<#{id}>에 공지를 보내지 못해서 수집을 시작하지 않았어요. 봇에게 이 채널의 메시지 보내기 권한이 있는지 확인해 주세요."),
+        )
+        .await;
+    }
+    lock(&ctx.data().db).allow_channel(
+        SOURCE,
+        &id,
+        &target.name,
+        &ctx.author().id.to_string(),
+        now(),
+    )?;
+    info!(channel_id = id, "channel allowed");
+    reply(ctx, format!("<#{id}> 수집을 시작했어요")).await
+}
+
+/// 채널 수집을 멈춰요 (저장된 메시지는 그대로 둬요)
+#[poise::command(slash_command, rename = "중단", guild_only, ephemeral)]
+async fn stop(
+    ctx: Ctx<'_>,
+    #[rename = "채널"]
+    #[description = "대상 채널 (생략하면 지금 채널)"]
+    #[channel_types("Text", "PublicThread", "PrivateThread")]
+    channel: Option<GuildChannel>,
+) -> Result<(), Error> {
+    if !admin(ctx).await? {
+        return Ok(());
+    }
+    let Some(target) = target_channel(ctx, channel).await? else {
+        return Ok(());
+    };
+    let id = target.id.to_string();
+    let outcome = lock(&ctx.data().db).block_channel(SOURCE, &id)?;
+    let text = match outcome {
+        StopOutcome::Stopped => {
+            info!(channel_id = id, "channel blocked");
+            format!("<#{id}> 수집을 중단했어요. 저장된 메시지는 그대로예요.")
+        }
+        StopOutcome::AlreadyStopped => format!("<#{id}>은 이미 중단된 채널이에요"),
+        StopOutcome::NeverAllowed => format!("<#{id}>은 수집한 적이 없는 채널이에요"),
+    };
+    reply(ctx, text).await
+}
+
+/// 수집 중인 채널과 저장 건수를 보여줘요
+#[poise::command(slash_command, rename = "상태", guild_only, ephemeral)]
+async fn status(ctx: Ctx<'_>) -> Result<(), Error> {
+    if !admin(ctx).await? {
+        return Ok(());
+    }
+    let rows = lock(&ctx.data().db).channel_overview(SOURCE)?;
+    reply(ctx, status_text(&rows)).await
+}
+
+/// 중단한 채널의 저장된 메시지를 지워요
+#[poise::command(slash_command, rename = "삭제", guild_only, ephemeral)]
+async fn delete(
+    ctx: Ctx<'_>,
+    #[rename = "채널"]
+    #[description = "대상 채널 (생략하면 지금 채널)"]
+    #[channel_types("Text", "PublicThread", "PrivateThread")]
+    channel: Option<GuildChannel>,
+) -> Result<(), Error> {
+    if !admin(ctx).await? {
+        return Ok(());
+    }
+    let Some(target) = target_channel(ctx, channel).await? else {
+        return Ok(());
+    };
+    let id = target.id.to_string();
+    let check = lock(&ctx.data().db).check_delete(SOURCE, &id)?;
+    let count = match check {
+        DeleteCheck::StillCollecting => {
+            return reply(
+                ctx,
+                format!("<#{id}>은 수집 중이에요. 먼저 `/읽기 중단`을 하세요."),
+            )
+            .await;
+        }
+        DeleteCheck::NeverAllowed => {
+            return reply(ctx, format!("<#{id}>은 수집한 적이 없는 채널이에요")).await;
+        }
+        DeleteCheck::Ready { messages } => messages,
+    };
+
+    let confirm_id = format!("{}-delete-confirm", ctx.id());
+    let cancel_id = format!("{}-delete-cancel", ctx.id());
+    let buttons = CreateActionRow::Buttons(vec![
+        CreateButton::new(&confirm_id)
+            .label("삭제")
+            .style(ButtonStyle::Danger),
+        CreateButton::new(&cancel_id)
+            .label("취소")
+            .style(ButtonStyle::Secondary),
+    ]);
+    let handle = ctx
+        .send(
+            CreateReply::default()
+                .content(format!(
+                    "<#{id}>과 그 스레드에 저장된 메시지 {count}건과 첨부 기록, 사진 파일을 지울까요? 30초 안에 눌러 주세요."
+                ))
+                .components(vec![buttons])
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await?;
+
+    let (a, b) = (confirm_id.clone(), cancel_id.clone());
+    let press = ComponentInteractionCollector::new(ctx)
+        .author_id(ctx.author().id)
+        .channel_id(ctx.channel_id())
+        .timeout(CONFIRM_TIMEOUT)
+        .filter(move |p| p.data.custom_id == a || p.data.custom_id == b)
+        .await;
+    let Some(press) = press else {
+        handle
+            .edit(
+                ctx,
+                CreateReply::default()
+                    .content("시간이 지나서 취소했어요")
+                    .components(vec![]),
+            )
+            .await?;
+        return Ok(());
+    };
+
+    let text = if press.data.custom_id == confirm_id {
+        let outcome = lock(&ctx.data().db).delete_blocked_channel(SOURCE, &id)?;
+        match outcome {
+            DeleteOutcome::Deleted {
+                messages,
+                attachments,
+                local_paths,
+            } => {
+                let removed = remove_files(&ctx.data().attachments_dir, &local_paths);
+                info!(
+                    channel_id = id,
+                    messages,
+                    attachments,
+                    files = removed,
+                    "channel data deleted"
+                );
+                format!(
+                    "<#{id}>의 메시지 {messages}건, 첨부 기록 {attachments}건, 사진 파일 {removed}개를 지웠어요"
+                )
+            }
+            DeleteOutcome::NotBlocked => format!("<#{id}>이 다시 수집 중이라서 지우지 않았어요"),
+        }
+    } else {
+        "취소했어요".to_owned()
+    };
+    press
+        .create_response(
+            ctx,
+            CreateInteractionResponse::UpdateMessage(
+                CreateInteractionResponseMessage::new()
+                    .content(text)
+                    .components(vec![]),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Code-side admin check; Discord's MANAGE_CHANNELS default is the other layer.
+async fn admin(ctx: Ctx<'_>) -> Result<bool, Error> {
+    let ok = store::is_admin(ctx.author().id.get(), &ctx.data().admins);
+    if !ok {
+        ctx.say(NO_PERMISSION).await?;
+    }
+    Ok(ok)
+}
+
+/// The channel a command acts on: the option, else the current channel. A thread resolves
+/// to its parent, because threads are collected through their parent. Only text channels.
+async fn target_channel(
+    ctx: Ctx<'_>,
+    given: Option<GuildChannel>,
+) -> Result<Option<GuildChannel>, Error> {
+    let channel = match given {
+        Some(c) => Some(c),
+        None => ctx.guild_channel().await,
+    };
+    let channel = match channel {
+        Some(c)
+            if matches!(
+                c.kind,
+                ChannelType::PublicThread | ChannelType::PrivateThread
+            ) =>
+        {
+            match c.parent_id {
+                Some(parent) => parent.to_channel(ctx).await.ok().and_then(|c| c.guild()),
+                None => None,
+            }
+        }
+        other => other,
+    };
+    match channel {
+        Some(c) if c.kind == ChannelType::Text => Ok(Some(c)),
+        Some(_) => {
+            reply(ctx, "텍스트 채널(또는 그 스레드)만 지정할 수 있어요").await?;
+            Ok(None)
+        }
+        None => {
+            reply(ctx, "채널 정보를 가져오지 못했어요").await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn reply(ctx: Ctx<'_>, text: impl Into<String>) -> Result<(), Error> {
+    ctx.send(
+        CreateReply::default()
+            .content(text)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Removes image files, only under `dir`. Returns how many were removed.
+fn remove_files(dir: &Path, paths: &[String]) -> usize {
+    let mut removed = 0;
+    for p in paths.iter().map(Path::new) {
+        if !p.starts_with(dir) {
+            warn!("attachment path outside attachments dir; not removed");
+            continue;
+        }
+        if std::fs::remove_file(p).is_ok() {
+            removed += 1;
+            // The per-message folder is removed once it is empty; an error means it is not.
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+    removed
+}
+
+pub fn status_text(rows: &[ChannelOverview]) -> String {
+    let line = |r: &ChannelOverview| {
+        let mut s = format!("- <#{}> · {}건", r.channel_id, r.messages);
+        if let Some(by) = &r.allowed_by {
+            s.push_str(&format!(" · <@{by}>"));
+        }
+        if let Some(at) = r.allowed_at {
+            s.push_str(&format!(" · <t:{at}:f>"));
+        }
+        s
+    };
+    let (on, off): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .partition(|r| r.status == ChannelStatus::Allowed);
+    if on.is_empty() && off.is_empty() {
+        return "수집 중인 채널이 없어요".to_owned();
+    }
+    let mut out = String::new();
+    for (title, group) in [("**수집 중**", &on), ("**중단됨**", &off)] {
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(title);
+        for r in group.iter() {
+            out.push('\n');
+            out.push_str(&line(r));
+        }
+        out.push('\n');
+    }
+    // Discord limit is 2000 characters.
+    if out.chars().count() > 1900 {
+        out = out.chars().take(1900).collect::<String>() + "\n…";
+    }
+    out.trim_end().to_owned()
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Registers commands once at startup: one guild when `dev_guild` is set (instant), else global.
+pub async fn register(
+    ctx: &serenity::Context,
+    commands: &[poise::Command<Data, Error>],
+    dev_guild: Option<u64>,
+) {
+    let subcommands: usize = commands.iter().map(|c| c.subcommands.len()).sum();
+    let (mode, result) = match dev_guild {
+        Some(g) => (
+            "guild",
+            poise::builtins::register_in_guild(ctx, commands, serenity::GuildId::new(g)).await,
+        ),
+        None => (
+            "global",
+            poise::builtins::register_globally(ctx, commands).await,
+        ),
+    };
+    match result {
+        Ok(()) => info!(
+            mode,
+            commands = commands.len(),
+            subcommands,
+            "commands registered"
+        ),
+        Err(e) => warn!(mode, error = %e, "command registration failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_groups_and_has_no_bodies() {
+        let row = |id: &str, status, n| ChannelOverview {
+            channel_id: id.into(),
+            status,
+            allowed_by: Some("7".into()),
+            allowed_at: Some(1_700_000_000),
+            messages: n,
+        };
+        let text = status_text(&[
+            row("100", ChannelStatus::Allowed, 12),
+            row("200", ChannelStatus::Blocked, 3),
+        ]);
+        assert_eq!(
+            text,
+            "**수집 중**\n- <#100> · 12건 · <@7> · <t:1700000000:f>\n**중단됨**\n- <#200> · 3건 · <@7> · <t:1700000000:f>"
+        );
+        assert_eq!(status_text(&[]), "수집 중인 채널이 없어요");
+    }
+}

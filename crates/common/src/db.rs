@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS messages (
     deleted      INTEGER NOT NULL DEFAULT 0,
     batch_id     TEXT,
     processed_at INTEGER,
+    parent_channel_id TEXT,
     UNIQUE(source, external_id)
 );
 CREATE TABLE IF NOT EXISTS channels (
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS channels (
     allowed_by TEXT,
     allowed_at INTEGER,
     cursor     TEXT,
+    purpose    TEXT NOT NULL DEFAULT 'collect' CHECK (purpose IN ('collect', 'talk')),
     PRIMARY KEY (source, channel_id)
 );
 CREATE TABLE IF NOT EXISTS attachments (
@@ -47,6 +49,16 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 ";
 
+/// Columns added after the first release. `init` adds any that an older database lacks.
+const MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("messages", "parent_channel_id", "TEXT"),
+    (
+        "channels",
+        "purpose",
+        "TEXT NOT NULL DEFAULT 'collect' CHECK (purpose IN ('collect', 'talk'))",
+    ),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub source: String,
@@ -62,6 +74,9 @@ pub struct Message {
     pub edited_at: Option<i64>,
     /// Groups rows that came from one upload (e.g. a KakaoTalk export file).
     pub batch_id: Option<String>,
+    /// For a thread message: the channel the thread belongs to. Deleting a channel's data
+    /// also deletes rows whose parent is that channel.
+    pub parent_channel_id: Option<String>,
 }
 
 /// A file attached to a message. Images keep a `local_path`; non-chat text keeps masked `text`.
@@ -121,6 +136,17 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA).context("create schema")?;
+        for (table, column, decl) in MIGRATIONS {
+            let exists: bool = conn.query_row(
+                &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+                [column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+                    .with_context(|| format!("add column {table}.{column}"))?;
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -139,8 +165,9 @@ impl Db {
             None => {
                 tx.execute(
                     "INSERT INTO messages (source, channel_id, channel_name, author_id, author_name,
-                                           ts, text, url, external_id, edited_at, batch_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                           ts, text, url, external_id, edited_at, batch_id,
+                                           parent_channel_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         m.source,
                         m.channel_id,
@@ -152,7 +179,8 @@ impl Db {
                         m.url,
                         m.external_id,
                         m.edited_at,
-                        m.batch_id
+                        m.batch_id,
+                        m.parent_channel_id
                     ],
                 )?;
                 UpsertOutcome::Inserted
@@ -252,12 +280,232 @@ impl Db {
             "SELECT c.channel_id, COUNT(m.id) FROM channels c
              LEFT JOIN messages m
                ON m.source = c.source AND m.channel_id = c.channel_id AND m.deleted = 0
-             WHERE c.source = ?1 AND c.status = 'allowed'
+             WHERE c.source = ?1 AND c.status = 'allowed' AND c.purpose = 'collect'
              GROUP BY c.channel_id ORDER BY c.channel_id",
         )?;
         let rows = stmt.query_map(params![source], |r| {
             // COUNT is never negative.
             Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Result of `/읽기 시작` checks, before the notice is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartCheck {
+    Ready,
+    AlreadyCollecting,
+    TalkChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    Stopped,
+    AlreadyStopped,
+    NeverAllowed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteCheck {
+    /// Blocked; this many stored messages (channel and its threads) would be deleted.
+    Ready {
+        messages: u64,
+    },
+    StillCollecting,
+    NeverAllowed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// `local_paths` are image files the caller must remove from disk.
+    Deleted {
+        messages: u64,
+        attachments: u64,
+        local_paths: Vec<String>,
+    },
+    /// The channel was not blocked when the delete ran; nothing was deleted.
+    NotBlocked,
+}
+
+/// One row of `/읽기 상태`. Never carries message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelOverview {
+    pub channel_id: String,
+    pub status: ChannelStatus,
+    pub allowed_by: Option<String>,
+    pub allowed_at: Option<i64>,
+    /// Non-deleted messages in the channel and its threads.
+    pub messages: u64,
+}
+
+// Every statement that removes rows is scoped to one channel and its threads by this filter.
+const CHANNEL_SCOPE: &str = "(channel_id = ?1 OR parent_channel_id = ?1)";
+
+impl Db {
+    /// True only for a `collect` channel whose status is `allowed`.
+    pub fn is_collecting(&self, source: &str, channel_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM channels WHERE source = ?1 AND channel_id = ?2
+                   AND status = 'allowed' AND purpose = 'collect'",
+                params![source, channel_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn channel_state(&self, source: &str, channel_id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT status, purpose FROM channels WHERE source = ?1 AND channel_id = ?2",
+                params![source, channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn check_start(&self, source: &str, channel_id: &str) -> Result<StartCheck> {
+        Ok(match self.channel_state(source, channel_id)? {
+            Some((_, purpose)) if purpose == "talk" => StartCheck::TalkChannel,
+            Some((status, _)) if status == "allowed" => StartCheck::AlreadyCollecting,
+            _ => StartCheck::Ready,
+        })
+    }
+
+    /// Marks a channel allowed for collection. A blocked channel becomes allowed again.
+    /// A `talk` channel is left unchanged; call `check_start` first.
+    pub fn allow_channel(
+        &self,
+        source: &str,
+        channel_id: &str,
+        name: &str,
+        by: &str,
+        at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO channels (source, channel_id, name, status, allowed_by, allowed_at)
+             VALUES (?1, ?2, ?3, 'allowed', ?4, ?5)
+             ON CONFLICT (source, channel_id) DO UPDATE SET
+                 name = excluded.name, status = 'allowed',
+                 allowed_by = excluded.allowed_by, allowed_at = excluded.allowed_at
+             WHERE channels.purpose = 'collect'",
+            params![source, channel_id, name, by, at],
+        )?;
+        Ok(())
+    }
+
+    /// Stops collection. Stored messages are kept.
+    pub fn block_channel(&self, source: &str, channel_id: &str) -> Result<StopOutcome> {
+        Ok(match self.channel_state(source, channel_id)? {
+            None => StopOutcome::NeverAllowed,
+            Some((status, _)) if status == "blocked" => StopOutcome::AlreadyStopped,
+            Some(_) => {
+                self.conn.execute(
+                    "UPDATE channels SET status = 'blocked' WHERE source = ?1 AND channel_id = ?2",
+                    params![source, channel_id],
+                )?;
+                StopOutcome::Stopped
+            }
+        })
+    }
+
+    fn scoped_message_count(&self, channel_id: &str) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            &format!("SELECT count(*) FROM messages WHERE deleted = 0 AND {CHANNEL_SCOPE}"),
+            [channel_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    pub fn check_delete(&self, source: &str, channel_id: &str) -> Result<DeleteCheck> {
+        Ok(match self.channel_state(source, channel_id)? {
+            None => DeleteCheck::NeverAllowed,
+            Some((status, _)) if status != "blocked" => DeleteCheck::StillCollecting,
+            Some(_) => DeleteCheck::Ready {
+                messages: self.scoped_message_count(channel_id)?,
+            },
+        })
+    }
+
+    /// Deletes every message (all sources) of a blocked channel and its threads, plus their
+    /// attachment rows. Re-checks the block inside the transaction. The `channels` row stays.
+    pub fn delete_blocked_channel(
+        &mut self,
+        source: &str,
+        channel_id: &str,
+    ) -> Result<DeleteOutcome> {
+        anyhow::ensure!(
+            !channel_id.trim().is_empty(),
+            "channel id is required to delete"
+        );
+        let tx = self.conn.transaction()?;
+        let blocked = tx
+            .query_row(
+                "SELECT 1 FROM channels WHERE source = ?1 AND channel_id = ?2 AND status = 'blocked'",
+                params![source, channel_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !blocked {
+            return Ok(DeleteOutcome::NotBlocked);
+        }
+        let scoped_ids =
+            format!("SELECT external_id FROM messages WHERE source = ?2 AND {CHANNEL_SCOPE}");
+        let local_paths = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT local_path FROM attachments
+                 WHERE source = ?2 AND local_path IS NOT NULL AND message_external_id IN ({scoped_ids})"
+            ))?;
+            let rows = stmt.query_map(params![channel_id, source], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        let attachments = tx.execute(
+            &format!(
+                "DELETE FROM attachments WHERE source = ?2 AND message_external_id IN ({scoped_ids})"
+            ),
+            params![channel_id, source],
+        )?;
+        let messages = tx.execute(
+            &format!("DELETE FROM messages WHERE {CHANNEL_SCOPE}"),
+            [channel_id],
+        )?;
+        tx.commit()?;
+        Ok(DeleteOutcome::Deleted {
+            messages: messages as u64,
+            attachments: attachments as u64,
+            local_paths,
+        })
+    }
+
+    /// Collect channels with their stored counts, allowed first, then by id.
+    pub fn channel_overview(&self, source: &str) -> Result<Vec<ChannelOverview>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.channel_id, c.status, c.allowed_by, c.allowed_at,
+                    (SELECT count(*) FROM messages m WHERE m.deleted = 0
+                       AND (m.channel_id = c.channel_id OR m.parent_channel_id = c.channel_id))
+             FROM channels c
+             WHERE c.source = ?1 AND c.purpose = 'collect'
+             ORDER BY c.status = 'blocked', c.channel_id",
+        )?;
+        let rows = stmt.query_map([source], |r| {
+            let status: String = r.get(1)?;
+            Ok(ChannelOverview {
+                channel_id: r.get(0)?,
+                status: if status == "allowed" {
+                    ChannelStatus::Allowed
+                } else {
+                    ChannelStatus::Blocked
+                },
+                allowed_by: r.get(2)?,
+                allowed_at: r.get(3)?,
+                messages: r.get::<_, i64>(4)? as u64,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -280,6 +528,7 @@ mod tests {
             external_id: id.into(),
             edited_at: None,
             batch_id: None,
+            parent_channel_id: None,
         }
     }
 
@@ -436,5 +685,217 @@ mod tests {
             UpsertOutcome::Unchanged
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- channel commands ----
+
+    fn thread_msg(id: &str, thread: &str, parent: &str) -> Message {
+        Message {
+            channel_id: thread.into(),
+            parent_channel_id: Some(parent.into()),
+            ..msg(id, "in thread")
+        }
+    }
+
+    fn in_channel(id: &str, channel: &str) -> Message {
+        Message {
+            channel_id: channel.into(),
+            ..msg(id, "hi")
+        }
+    }
+
+    fn make_talk(db: &Db, channel: &str) {
+        db.conn
+            .execute(
+                "INSERT INTO channels (source, channel_id, name, status, purpose)
+                 VALUES ('discord', ?1, 'talk', 'allowed', 'talk')",
+                [channel],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn start_on_collecting_channel_changes_nothing() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.check_start("discord", "100").unwrap(), StartCheck::Ready);
+        db.allow_channel("discord", "100", "general", "7", 1)
+            .unwrap();
+        assert_eq!(
+            db.check_start("discord", "100").unwrap(),
+            StartCheck::AlreadyCollecting
+        );
+        let before = db.channel_overview("discord").unwrap();
+        assert_eq!(before[0].allowed_by.as_deref(), Some("7"));
+        assert_eq!(before[0].allowed_at, Some(1));
+    }
+
+    #[test]
+    fn blocked_channel_can_be_allowed_again() {
+        let db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "general", "7", 1)
+            .unwrap();
+        assert_eq!(
+            db.block_channel("discord", "100").unwrap(),
+            StopOutcome::Stopped
+        );
+        assert!(!db.is_collecting("discord", "100").unwrap());
+        assert_eq!(db.check_start("discord", "100").unwrap(), StartCheck::Ready);
+        db.allow_channel("discord", "100", "general", "8", 2)
+            .unwrap();
+        assert!(db.is_collecting("discord", "100").unwrap());
+        assert_eq!(
+            db.channel_overview("discord").unwrap()[0]
+                .allowed_by
+                .as_deref(),
+            Some("8")
+        );
+    }
+
+    #[test]
+    fn stop_keeps_messages() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "general", "7", 1)
+            .unwrap();
+        db.upsert_message(&in_channel("1", "100")).unwrap();
+        assert_eq!(
+            db.block_channel("discord", "100").unwrap(),
+            StopOutcome::Stopped
+        );
+        assert_eq!(
+            db.block_channel("discord", "100").unwrap(),
+            StopOutcome::AlreadyStopped
+        );
+        assert_eq!(
+            db.block_channel("discord", "999").unwrap(),
+            StopOutcome::NeverAllowed
+        );
+        let o = &db.channel_overview("discord").unwrap()[0];
+        assert_eq!((o.status, o.messages), (ChannelStatus::Blocked, 1));
+    }
+
+    #[test]
+    fn delete_refuses_collecting_and_unknown_channels() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "general", "7", 1)
+            .unwrap();
+        db.upsert_message(&in_channel("1", "100")).unwrap();
+        assert_eq!(
+            db.check_delete("discord", "100").unwrap(),
+            DeleteCheck::StillCollecting
+        );
+        assert_eq!(
+            db.check_delete("discord", "999").unwrap(),
+            DeleteCheck::NeverAllowed
+        );
+        assert_eq!(
+            db.delete_blocked_channel("discord", "100").unwrap(),
+            DeleteOutcome::NotBlocked
+        );
+        assert_eq!(db.scoped_message_count("100").unwrap(), 1);
+    }
+
+    #[test]
+    fn delete_blocked_channel_removes_only_its_rows() {
+        let mut db = Db::open_in_memory().unwrap();
+        for ch in ["100", "200"] {
+            db.allow_channel("discord", ch, "c", "7", 1).unwrap();
+        }
+        db.upsert_message(&in_channel("1", "100")).unwrap();
+        db.upsert_message(&thread_msg("2", "150", "100")).unwrap();
+        db.upsert_message(&Message {
+            source: "kakao".into(),
+            batch_id: Some("1".into()),
+            ..in_channel("1:0", "100")
+        })
+        .unwrap();
+        db.upsert_message(&in_channel("3", "200")).unwrap();
+        db.upsert_message(&thread_msg("4", "250", "200")).unwrap();
+        let att = |id: &str, msg_id: &str| Attachment {
+            source: "discord".into(),
+            attachment_id: id.into(),
+            message_external_id: msg_id.into(),
+            filename: "a.png".into(),
+            content_type: Some("image/png".into()),
+            size: 1,
+            local_path: Some(format!("data/attachments/{msg_id}/{id}.png")),
+            text: None,
+        };
+        db.insert_attachment(&att("a1", "1")).unwrap();
+        db.insert_attachment(&att("a3", "3")).unwrap();
+
+        db.block_channel("discord", "100").unwrap();
+        assert_eq!(
+            db.check_delete("discord", "100").unwrap(),
+            DeleteCheck::Ready { messages: 3 }
+        );
+        assert_eq!(
+            db.delete_blocked_channel("discord", "100").unwrap(),
+            DeleteOutcome::Deleted {
+                messages: 3,
+                attachments: 1,
+                local_paths: vec!["data/attachments/1/a1.png".into()],
+            }
+        );
+        assert_eq!(db.scoped_message_count("100").unwrap(), 0);
+        assert_eq!(db.scoped_message_count("200").unwrap(), 2);
+        let left: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+        assert_eq!(
+            db.channel_status("discord", "100").unwrap(),
+            Some(ChannelStatus::Blocked)
+        );
+    }
+
+    #[test]
+    fn delete_without_channel_id_is_refused() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_message(&in_channel("1", "100")).unwrap();
+        // A blocked row with an empty id must still not open an unscoped delete.
+        db.conn
+            .execute(
+                "INSERT INTO channels (source, channel_id, name, status) VALUES ('discord', '', 'x', 'blocked')",
+                [],
+            )
+            .unwrap();
+        assert!(db.delete_blocked_channel("discord", "").is_err());
+        assert!(db.delete_blocked_channel("discord", "  ").is_err());
+        assert_eq!(db.scoped_message_count("100").unwrap(), 1);
+    }
+
+    #[test]
+    fn talk_channel_is_refused_and_not_collected() {
+        let db = Db::open_in_memory().unwrap();
+        make_talk(&db, "300");
+        assert_eq!(
+            db.check_start("discord", "300").unwrap(),
+            StartCheck::TalkChannel
+        );
+        db.allow_channel("discord", "300", "x", "7", 1).unwrap();
+        assert!(!db.is_collecting("discord", "300").unwrap());
+        assert!(db.channel_overview("discord").unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_database_gets_new_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE channels (source TEXT NOT NULL, channel_id TEXT NOT NULL, name TEXT NOT NULL,
+               status TEXT NOT NULL, allowed_by TEXT, allowed_at INTEGER, cursor TEXT,
+               PRIMARY KEY (source, channel_id));
+             INSERT INTO channels VALUES ('discord', '100', 'g', 'allowed', '7', 1, NULL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, source TEXT NOT NULL, channel_id TEXT NOT NULL,
+               channel_name TEXT NOT NULL, author_id TEXT NOT NULL, author_name TEXT NOT NULL,
+               ts INTEGER NOT NULL, text TEXT NOT NULL, url TEXT NOT NULL, external_id TEXT NOT NULL,
+               edited_at INTEGER, deleted INTEGER NOT NULL DEFAULT 0, batch_id TEXT, processed_at INTEGER,
+               UNIQUE(source, external_id));",
+        )
+        .unwrap();
+        let mut db = Db::init(conn).unwrap();
+        assert!(db.is_collecting("discord", "100").unwrap());
+        db.upsert_message(&thread_msg("1", "150", "100")).unwrap();
+        assert_eq!(db.scoped_message_count("100").unwrap(), 1);
     }
 }
