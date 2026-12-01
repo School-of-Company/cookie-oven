@@ -78,9 +78,19 @@ impl EventHandler for Handler {
             Ok(outcome) => debug!(channel_id, ?outcome, "stored"),
             Err(e) => warn!(channel_id, error = %e, "store failed"),
         }
+        if msg.attachments.is_empty() {
+            return;
+        }
+        let mut all_stored = true;
         for a in &msg.attachments {
-            self.store_attachment(&msg, a, approved, &channel_name)
+            all_stored &= self
+                .store_attachment(&msg, a, approved, &channel_name)
                 .await;
+        }
+        // Tells the uploader the outcome; too large, unsupported or failed files get ❌.
+        let mark = if all_stored { '✅' } else { '❌' };
+        if let Err(e) = msg.react(&ctx, mark).await {
+            warn!(channel_id, error = %e, "reaction failed");
         }
     }
 }
@@ -93,13 +103,13 @@ impl Handler {
         a: &DiscordAttachment,
         approved: Approved,
         channel_name: &str,
-    ) {
+    ) -> bool {
         let channel_id = msg.channel_id.to_string();
         let attachment_id = a.id.to_string();
         let kind = store::classify(&a.filename, a.content_type.as_deref(), a.size);
         if !matches!(kind, AttachmentKind::Image | AttachmentKind::Text) {
             debug!(channel_id, attachment_id, ?kind, "skip attachment");
-            return;
+            return false;
         }
         let bytes = match a.download().await {
             // serenity does not check the HTTP status; a size mismatch means an error page.
@@ -109,11 +119,11 @@ impl Handler {
                     channel_id,
                     attachment_id, "attachment download size mismatch"
                 );
-                return;
+                return false;
             }
             Err(e) => {
                 warn!(channel_id, attachment_id, error = %e, "attachment download failed");
-                return;
+                return false;
             }
         };
 
@@ -134,7 +144,7 @@ impl Handler {
                 std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
             {
                 warn!(channel_id, attachment_id, error = %e, "image write failed");
-                return;
+                return false;
             }
             row.local_path = Some(path.display().to_string());
         } else {
@@ -158,14 +168,20 @@ impl Handler {
                     ),
                     Err(e) => {
                         warn!(channel_id, attachment_id, error = %e, "kakao export store failed");
-                        return;
+                        return false;
                     }
                 }
             }
         }
         match store::save_attachment(&self.db, approved, &row) {
-            Ok(_) => debug!(channel_id, attachment_id, ?kind, "attachment stored"),
-            Err(e) => warn!(channel_id, attachment_id, error = %e, "attachment store failed"),
+            Ok(_) => {
+                debug!(channel_id, attachment_id, ?kind, "attachment stored");
+                true
+            }
+            Err(e) => {
+                warn!(channel_id, attachment_id, error = %e, "attachment store failed");
+                false
+            }
         }
     }
 }

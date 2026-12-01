@@ -165,6 +165,49 @@ sqlite3 data/cookie.db "INSERT INTO channels (source, channel_id, name, status, 
 The allow check runs per message, so a newly allowed channel takes effect without a restart.
 Keep `RUST_LOG` at `info` or `debug` in production: serenity `trace` logs can include payloads.
 
+### Bot permissions
+
+Invite permissions `68672` = View Channel (1024) + Send Messages (2048) + Add Reactions (64) +
+Read Message History (65536). Developer Portal: enable **Message Content Intent**.
+Re-authorizing the invite link on a server where the bot already is updates its permissions.
+
+### Upload feedback and limits
+
+After a message with attachments, the bot reacts on it:
+✅ every attachment was stored; ❌ at least one was skipped or failed. Messages without
+attachments get no reaction. A failed reaction (missing Add Reactions) is only logged.
+
+| Limit | Value | Where | What happens |
+|---|---|---|---|
+| Discord upload | ~10 MB per file without Nitro | Discord | Upload is refused; the bot never sees it |
+| Image | 25 MB | `store::MAX_IMAGE_BYTES` | Skipped, ❌ |
+| `.txt`/`.csv` | 20 MB | `store::MAX_TEXT_BYTES` | Skipped, ❌ |
+| Other file types | - | `store::classify` | Skipped, ❌ |
+| Download size mismatch | - | `main.rs` | Treated as failed, ❌ |
+
+A KakaoTalk export over the Discord limit can be split into several files; each upload is its
+own batch. Images are never deleted by the bot: watch the disk on the server.
+
+### Check what was stored
+
+```bash
+# attachments (images: local_path; non-chat text: text_len)
+sqlite3 -header -column data/cookie.db "SELECT attachment_id, filename, content_type, size,
+  local_path, length(text) AS text_len FROM attachments ORDER BY id DESC LIMIT 10"
+
+# KakaoTalk uploads, one row per batch
+sqlite3 -header -column data/cookie.db "SELECT batch_id, count(*) AS lines,
+  datetime(min(ts),'unixepoch','+9 hours') AS first_kst,
+  datetime(max(ts),'unixepoch','+9 hours') AS last_kst
+  FROM messages WHERE source='kakao' GROUP BY batch_id"
+
+# image files
+ls -lhR data/attachments
+```
+
+Log lines to look for: `kakao export stored lines=N new=M`, `attachment stored kind=Image`,
+`skip attachment kind=TooLarge`, `attachment download ...`, `reaction failed`.
+
 ## Not built yet
 
 Image OCR or masking, files other than images and `.txt`/`.csv`, slash commands (allow/block), backfill, edit and delete events (`mark_deleted` exists but is not
