@@ -786,4 +786,245 @@ mod tests {
         let violations = check_with(MEETING_PATH, &text);
         assert_eq!(checks(&violations), vec![2]);
     }
+
+    #[test]
+    fn slug_must_be_lowercase_ascii() {
+        let text = valid_meeting();
+        let violations = check_with("notes/meeting/2026-11-03-Wiki_Rules.md", &text);
+        assert_eq!(checks(&violations), vec![1]);
+    }
+
+    #[test]
+    fn path_must_have_type_folder() {
+        let text = valid_meeting();
+        let violations = check_with("meeting/2026-11-03-wiki-rules-sync.md", &text);
+        assert_eq!(checks(&violations), vec![1]);
+    }
+
+    #[test]
+    fn duplicate_file_name_in_batch_is_reported() {
+        let text = valid_meeting();
+        let violations = check_with("notes/meeting/2026-11-02-source-id-format.md", &text);
+        assert_eq!(checks(&violations), vec![1]);
+    }
+
+    #[test]
+    fn unknown_key_is_reported() {
+        let old = "updated: 2026-11-03\n";
+        let new = "updated: 2026-11-03\nextra_field: x\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![2]);
+    }
+
+    #[test]
+    fn missing_meeting_key_is_reported() {
+        let old = "absent:\n  - 멤버C\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, "");
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![2]);
+    }
+
+    #[test]
+    fn status_must_be_allowed_value() {
+        let old = "status: active\n";
+        let new = "status: archived\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![3]);
+    }
+
+    #[test]
+    fn updated_before_created_is_reported() {
+        let old = "updated: 2026-11-03\n";
+        let new = "updated: 2026-11-01\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![3]);
+    }
+
+    #[test]
+    fn invalid_calendar_date_is_reported() {
+        let old = "created: 2026-11-03\n";
+        let new = "created: 2026-02-30\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![3]);
+    }
+
+    #[test]
+    fn tags_must_be_lowercase() {
+        let old = "  - sample\n  - wiki\nvisibility";
+        let new = "  - Sample\n  - wiki\nvisibility";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![3]);
+    }
+
+    #[test]
+    fn absolute_code_path_is_reported() {
+        let old = "  - crates/common/src/db.rs\n";
+        let new = "  - /etc/db.rs\n";
+        let text = SAMPLE_DECISION.to_owned();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(DECISION_PATH, &text);
+        assert_eq!(checks(&violations), vec![3]);
+    }
+
+    #[test]
+    fn empty_source_is_reported() {
+        let old = "source:\n  - discord:900000000000000201\n  - discord:900000000000000202\n  - discord:900000000000000203\n  - discord:900000000000000204\n";
+        let new = "source: []\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![4]);
+    }
+
+    #[test]
+    fn source_not_in_allowed_list_is_reported() {
+        let old = "  - discord:900000000000000204\n";
+        let new = "  - discord:900000000000000999\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![4]);
+    }
+
+    #[test]
+    fn duplicate_source_is_reported() {
+        let old = "  - discord:900000000000000204\n";
+        let new = "  - discord:900000000000000203\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![4]);
+    }
+
+    #[test]
+    fn superseded_without_superseded_by_is_reported() {
+        let old = "status: active\n";
+        let new = "status: superseded\n";
+        let text = SAMPLE_DECISION.to_owned();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(DECISION_PATH, &text);
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn supersedes_without_link_brackets_is_reported() {
+        let old = "supersedes: []\n";
+        let new = "supersedes:\n  - 2026-11-02-source-id-format\n";
+        let text = SAMPLE_TOPIC.to_owned();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(TOPIC_PATH, &text);
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn supersedes_to_missing_note_is_reported() {
+        let old = "supersedes: []\n";
+        let new = "supersedes:\n  - \"[[2026-11-99-missing]]\"\n";
+        let text = SAMPLE_TOPIC.to_owned();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(TOPIC_PATH, &text);
+        assert_eq!(checks(&violations), vec![9]);
+    }
+
+    #[test]
+    fn owner_must_be_null() {
+        let old = "\nowner: null";
+        let new = "\nowner: 민수";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![7]);
+    }
+
+    #[test]
+    fn action_item_assignee_must_be_null() {
+        let old = "| 샘플 노트 세 개 작성 | null | null |";
+        let new = "| 샘플 노트 세 개 작성 | 민수 | null |";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![7]);
+    }
+
+    #[test]
+    fn broken_body_link_is_reported() {
+        let old = "- [[2026-11-04-attachment-handling]]";
+        let new = "- [[2026-11-99-missing]]";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![9]);
+    }
+
+    #[test]
+    fn missing_required_heading_is_reported() {
+        let old = "## 미해결 질문\n";
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, "");
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![10]);
+    }
+
+    #[test]
+    fn headings_out_of_order_are_reported() {
+        let text = valid_meeting();
+        assert!(text.contains("## 액션 아이템\n"));
+        assert!(text.contains("## 미해결 질문\n"));
+        let text = text
+            .replace("## 액션 아이템\n", "@@A@@")
+            .replace("## 미해결 질문\n", "## 액션 아이템\n")
+            .replace("@@A@@", "## 미해결 질문\n");
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![10]);
+    }
+
+    #[test]
+    fn long_mention_expression_is_reported() {
+        let old = "담당 \"LLM 쪽\", 기한 \"다음 회의 전까지\"'";
+        let new = format!("담당 \"{}\", 기한 \"다음 회의 전까지\"'", "가".repeat(31));
+        let text = valid_meeting();
+        assert!(text.contains(old));
+        let text = text.replace(old, &new);
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![11]);
+    }
+
+    #[test]
+    fn meeting_key_in_topic_is_reported() {
+        let old = "created: 2026-11-04\n";
+        let new = "absent: []\ncreated: 2026-11-04\n";
+        let text = SAMPLE_TOPIC.to_owned();
+        assert!(text.contains(old));
+        let text = text.replace(old, new);
+        let violations = check_with(TOPIC_PATH, &text);
+        assert_eq!(checks(&violations), vec![12]);
+    }
 }
