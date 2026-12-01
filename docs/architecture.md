@@ -6,6 +6,15 @@ sensitive data, and stores them in SQLite for later processing (wiki, Notion; no
 Read this before changing `crates/`. Update it in the same commit when an invariant, the schema,
 or a public API below changes.
 
+## Target pipeline
+
+![Cookie Project - Wiki Pipeline](images/wiki-pipeline.svg)
+
+This is the planned system. Built today: the Discord collector and the Raw DB only. Everything
+else in the diagram (Notion, GitHub and KakaoTalk collectors, Wiki Generator, LLM Wiki, consumers,
+Hub) does not exist yet. Collectors never call an LLM; consumers only read the wiki; a consumer's
+write to Hub needs human approval.
+
 ## Workspace
 
 | Crate | Kind | Role |
