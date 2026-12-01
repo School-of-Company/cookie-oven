@@ -477,6 +477,16 @@ fn bad_tool_arguments_report_position_not_text() {
     assert!(!format!("{call:?}").contains("SECRET-ARG"));
 }
 
+#[test]
+fn message_debug_shows_sizes_not_text() {
+    let msg = Message::user("SECRET-PROMPT");
+    let dump = format!("{msg:?}");
+
+    assert!(!dump.contains("SECRET-PROMPT"));
+    assert!(dump.contains("Text(13 bytes)"), "{dump}");
+    assert!(dump.starts_with("Message { role: User"), "{dump}");
+}
+
 #[tokio::test]
 async fn debug_output_hides_prompt_and_response_text() {
     let c = client(FakeTransport::with(vec![chat_reply()]));

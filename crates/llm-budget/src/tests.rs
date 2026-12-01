@@ -122,7 +122,7 @@ fn request(prompt: &str, max_tokens: u64) -> ChatRequest {
 
 /// Estimate of `request("p", max)`: 17 input tokens * 10 + max * 300 units.
 fn est(max: u64) -> u64 {
-    credits_for(MESSAGE_OVERHEAD_TOKENS + 1, 0, max, 0).units()
+    credits_for(MESSAGE_OVERHEAD_TOKENS + 1, 0, max, 0).0
 }
 
 #[derive(Debug, PartialEq, Eq)]

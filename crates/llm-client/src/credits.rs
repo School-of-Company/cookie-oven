@@ -23,10 +23,6 @@ pub struct Credits(pub u64);
 impl Credits {
     pub const ZERO: Self = Self(0);
 
-    pub fn units(self) -> u64 {
-        self.0
-    }
-
     pub fn saturating_add(self, other: Self) -> Self {
         Self(self.0.saturating_add(other.0))
     }

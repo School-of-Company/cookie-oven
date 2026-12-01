@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+pub use llm_client::ConfigError;
 use llm_client::Credits;
 use llm_client::credits::PROVIDER_DAILY_LIMIT;
 
@@ -25,14 +26,6 @@ pub struct BudgetConfig {
     pub user_daily_calls: u64,
     /// Offset added to UTC before cutting days, in seconds (KST = 32400).
     pub day_offset_secs: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ConfigError {
-    #[error("missing or empty environment variable: {0}")]
-    Missing(&'static str),
-    #[error("invalid value in {key}: {entry:?}")]
-    Invalid { key: &'static str, entry: String },
 }
 
 impl BudgetConfig {

@@ -165,8 +165,8 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                     input_tokens: u.new_input_tokens(),
                     cached_tokens: u.cached_tokens(),
                     output_tokens: u.completion_tokens,
-                    credit_units: u.credits(est.images).units(),
-                    remaining_credit_units: out.remaining_credits.map(Credits::units),
+                    credit_units: u.credits(est.images).0,
+                    remaining_credit_units: out.remaining_credits.map(|c| c.0),
                     error_kind: None,
                 }
             }
@@ -177,7 +177,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 output_tokens: 0,
                 // Unknown real cost: keep the worst case when the provider may have billed.
                 credit_units: if e.may_have_charged() {
-                    est.credits.units()
+                    est.credits.0
                 } else {
                     0
                 },
@@ -268,7 +268,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 cached_tokens: 0,
                 output_tokens: est.output_tokens,
                 images: est.images,
-                credit_units: est.credits.units(),
+                credit_units: est.credits.0,
                 outcome: if refusal.is_some() {
                     Outcome::Blocked
                 } else {
