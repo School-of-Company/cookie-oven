@@ -68,6 +68,7 @@ page_id 의 표기(하이픈 포함 여부, 대소문자)도 정해지지 않았
   - `task`: 할 일. 원문 뜻을 바꾸지 않고 짧게 쓴다.
   - `owner`: 담당자. 항상 `null` 이다. LLM 은 채우지 않는다. 사람이 승인 단계에서 정한다.
   - `due`: 기한. 항상 `null` 이다. LLM 은 채우지 않는다. 사람이 승인 단계에서 정한다.
+  - `mentioned`: 원문 언급. 본문 표의 `원문 언급` 칸과 같은 값이다. 형식은 아래 "원문 언급" 을 따른다. 언급이 없으면 `없음` 이다.
 - frontmatter `action_items` 의 `owner` 와 `due` 필드는 항상 `null` 로 두고 지우지 않으며, 사람이 승인 단계에서 채울 자리이다.
 - 원문 언급:
   - 원문이 담당자나 기한을 언급하면 본문 액션 아이템 표의 `원문 언급` 칸에 원문 표현 그대로 적는다.
@@ -90,14 +91,27 @@ page_id 의 표기(하이픈 포함 여부, 대소문자)도 정해지지 않았
 
 ## 4. 노트 형식
 
-노트 하나는 회의록 페이지 하나에 대응한다. 아래 필드 외의 공통 필드는 `wiki-template/CLAUDE.md` 를 따른다.
+노트 하나는 회의록 페이지 하나에 대응한다. 아래 필드 외의 공통 필드는 위키 노트 규칙(`wiki-template/CLAUDE.md`, #22)을 따른다.
+이 파일은 이 브랜치에 없다. 원본은 `origin/feat/llm-note-rules` 에 있다.
+회의 전용 키(`meeting_date`, `attendees`, `absent`, `action_items`)는 같은 파일 2절의 `type: meeting` 전용 키 표와 이름, 타입, 허용 값이 같다.
 
 ```markdown
 ---
 type: meeting
 title: 2026-11-02 스프린트 계획 회의
+status: active                # 3절. 합의가 확인되면 active, 아니면 draft
 source:
   - notion:00000000-0000-4000-8000-000000000001
+code_paths: []                # 출처에 나온 경로만. 없으면 []
+tags: []                      # 영어 소문자, 숫자, -. 없으면 []
+visibility: team              # 6절. [REDACTED] 나 민감 주제가 있으면 restricted
+hub_task_key: null            # LLM 은 항상 null
+supersedes: []                # 5절. 이전 회의가 결정을 뒤집을 때만 "[[파일 이름]]"
+superseded_by: null           # 5절. superseded 이면 "[[파일 이름]]", 아니면 null
+owner: null                   # 7절. 항상 null
+due: null                     # 7절. 항상 null
+created: 2026-11-02           # 노트를 처음 만든 날(UTC)
+updated: 2026-11-02           # 노트를 마지막으로 고친 날(UTC). created 이상
 meeting_date: 2026-11-02      # 원문에 없으면 null
 attendees: [멤버A, 멤버B]
 absent: [멤버C]
@@ -105,7 +119,7 @@ action_items:
   - task: 로그인 API 명세 초안 작성
     owner: null               # 항상 null (3.3절)
     due: null                 # 항상 null (3.3절)
-supersedes: []                # 5.2절
+    mentioned: '담당 "멤버B", 기한 "11/6"'
 ---
 
 # 2026-11-02 스프린트 계획 회의
@@ -159,10 +173,10 @@ supersedes: []                # 5.2절
 ### 5.2 다른 회의가 이전 결정을 뒤집은 경우
 
 - 새 회의 노트의 해당 결정에 "이전 결정을 대체함" 이라고 쓰고, 이전 회의의 출처 ID 를 적는다.
-- 새 노트 frontmatter `supersedes` 에 이전 회의의 출처 ID 를 넣는다.
+- 새 노트 frontmatter `supersedes` 에 이전 회의 노트의 위키링크를 넣는다: `"[[파일 이름]]"`. 파일 이름은 확장자를 뺀 이름이다. 예: `"[[2026-11-02-sprint-planning]]"`.
 - 원문이 이전 결정을 명시적으로 가리킬 때만 이렇게 한다("지난 회의에서 정한 X 를 Y 로 바꾼다").
   내용이 비슷하다는 이유만으로 대체 관계를 만들지 않는다.
-- 이전 회의 노트는 이 회의록 처리 단계에서 수정하지 않는다. 이전 노트의 갱신은 그 노트의 출처가 다시 처리될 때만 한다.
+- 이전 회의 노트는 위키 노트 규칙(`wiki-template/CLAUDE.md`, #22) 5절 절차로 갱신한다. `status` 를 `superseded` 로, `superseded_by` 를 새 노트의 위키링크로, `updated` 를 바꾼다. 다른 필드와 본문은 바꾸지 않는다.
 
 ### 5.3 원본 페이지가 삭제된 경우
 
