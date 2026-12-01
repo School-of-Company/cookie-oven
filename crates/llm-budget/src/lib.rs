@@ -185,7 +185,9 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 error_kind: Some(e.kind()),
             },
         };
-        let updated = store::finish(&self.lock(), id, &finish);
+        // The row moves to the day of completion, not of approval.
+        let day = self.day_of(self.clock.now_unix());
+        let updated = store::finish(&self.lock(), id, &finish, day);
         if let Err(e) = updated {
             // The row keeps its estimate, which is never below the real cost of this call.
             tracing::warn!(error = %e, id, "llm call record update failed");

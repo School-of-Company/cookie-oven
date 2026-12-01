@@ -30,7 +30,7 @@ CREATE INDEX IF NOT EXISTS llm_calls_day_user ON llm_calls (day, user_id);
 pub(crate) struct CallRow {
     /// Unix seconds, UTC, when the call was approved.
     pub ts: i64,
-    /// Budget day index.
+    /// Budget day index of the approval. [`finish`] replaces it with the completion day.
     pub day: i64,
     pub model: String,
     pub purpose: &'static str,
@@ -182,12 +182,13 @@ pub(crate) fn insert(conn: &Connection, row: &CallRow) -> rusqlite::Result<i64> 
     Ok(conn.last_insert_rowid())
 }
 
-/// Stores the result of call `id` and gives it the next `finished_seq`.
-pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>) -> rusqlite::Result<()> {
+/// Stores the result of call `id`, moves it to the completion `day`, and gives it the next
+/// `finished_seq`. The caller runs it inside one transaction.
+pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>, day: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE llm_calls SET outcome = ?2, input_tokens = ?3, cached_tokens = ?4,
                               output_tokens = ?5, credit_units = ?6,
-                              remaining_credit_units = ?7, error_kind = ?8,
+                              remaining_credit_units = ?7, error_kind = ?8, day = ?9,
                               finished_seq = (SELECT COALESCE(MAX(finished_seq), 0) + 1
                                               FROM llm_calls WHERE id != ?1)
          WHERE id = ?1",
@@ -200,6 +201,7 @@ pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>) -> rusqlite::Re
             to_i64(f.credit_units),
             f.remaining_credit_units.map(to_i64),
             f.error_kind,
+            day,
         ],
     )?;
     Ok(())

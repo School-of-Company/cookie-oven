@@ -19,7 +19,8 @@ check charges the full output.
 
 A budget day starts at 00:00 in `LLM_DAY_UTC_OFFSET_HOURS` (default KST). AI Hub resets its
 usage every day at 00:00 KST, so the default offset of 9 hours matches it (confirmed on the AI
-Hub screen). Checks run in this order:
+Hub screen). A call counts on the day it finishes. Its checks use the day it was approved.
+Checks run in this order:
 
 1. The provider answered `insufficient_quota` today -> blocked (`provider_quota`).
 2. `user_id` set and that user already made `LLM_USER_DAILY_CALL_LIMIT` calls -> blocked
@@ -47,7 +48,7 @@ One row per attempt, in its own SQLite file (`LLM_DATABASE_PATH`). Credit column
 
 | Column | Meaning |
 |---|---|
-| `ts`, `day` | Unix seconds (UTC) and budget day index |
+| `ts`, `day` | `ts`: Unix seconds (UTC) of approval. `day`: budget day of completion (of approval while running or blocked) |
 | `model`, `purpose`, `user_id` | `purpose`: `wiki_gen`, `ask`, `todo`, `review`, `draft`. `user_id` may be NULL. |
 | `input_tokens`, `cached_tokens`, `output_tokens`, `images` | Actual usage; the estimate while running or when blocked |
 | `credit_units` | Actual cost; the estimate when blocked; 0 for a failure the provider does not bill, the estimate when it may have billed |
