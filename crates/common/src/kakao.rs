@@ -186,6 +186,11 @@ fn csv_rows(raw: &str) -> Vec<Vec<String>> {
     rows
 }
 
+/// Unix seconds of 00:00 KST on the given date.
+pub fn kst_midnight(y: i64, m: u32, d: u32) -> i64 {
+    kst_to_utc((y, m, d), (0, 0, 0))
+}
+
 fn kst_to_utc((y, m, d): (i64, u32, u32), (h, min, s): (u32, u32, u32)) -> i64 {
     days_from_civil(y, m, d) * 86_400 + i64::from(h * 3600 + min * 60 + s) - KST_OFFSET_SECS
 }

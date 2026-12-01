@@ -27,6 +27,8 @@ crates/common/src/
   config.rs   Config, ConfigError         env -> typed config
   db.rs       Db, Message, UpsertOutcome, ChannelStatus
   kakao.rs    parse_kakao, KakaoMessage   KakaoTalk export -> messages
+  export.rs   export_after, export_ids    seq-ordered feed for the wiki generator
+  bin/cookie-export.rs                    JSONL CLI over export.rs (read-only, no token)
   mask.rs     mask_sensitive
 crates/collector-discord/src/
   main.rs     startup, shutdown, serenity EventHandler, to_record
@@ -87,14 +89,18 @@ Keep these true. Each has a test or a type that enforces it.
    **not masked** (no OCR).
 9. **Attachment paths are safe.** File names on disk are `<attachment_id>.<ext>` from
    `store::safe_file_name`; the uploader's file name is only stored in the DB.
-10. **Deletes are always scoped to one channel.** Every row-removing statement uses the fixed
-    filter `CHANNEL_SCOPE` (`channel_id = ?1 OR parent_channel_id = ?1`), and
-    `delete_blocked_channel` refuses an empty id and re-checks `status='blocked'` in the same
-    transaction. Tests: `delete_without_channel_id_is_refused`,
-    `delete_blocked_channel_removes_only_its_rows`.
+10. **Deletes are always scoped to one channel.** `delete_blocked_channel` selects rows only
+    through the fixed filter `CHANNEL_SCOPE` (`channel_id = ?1 OR parent_channel_id = ?1`),
+    refuses an empty id and re-checks `status='blocked'` in the same transaction. Tests:
+    `delete_without_channel_id_is_refused`, `delete_blocked_channel_removes_only_its_rows`.
 11. **Anyone in the server can run `/읽기`.** By owner's decision there is no permission
     check (no Discord default permission, no `ADMIN_USER_IDS` check). Any member can start,
     stop or delete collection for a text channel. `ADMIN_USER_IDS` is still parsed but unused.
+12. **Every change to a message gets a new `seq`.** Insert, edit, `mark_deleted` and
+    `/읽기 삭제` each assign `MAX(seq) + 1` inside their transaction; a repeat upsert does not.
+    Messages are never physically deleted; deletes leave tombstones, so the wiki generator sees
+    them in the feed. Tests: `seq_moves_on_insert_edit_delete_but_not_on_repeat`,
+    `channel_delete_leaves_tombstones_that_export_reports`.
 
 ## Storage (`crates/common/src/db.rs`)
 
@@ -107,11 +113,14 @@ Columns: see `SCHEMA` in `db.rs`.
 | API | Behavior |
 |---|---|
 | `upsert_message` | New -> `Inserted`. `text` or `edited_at` changed -> update `text`, clear `processed_at`, `Updated`. Same, or row deleted -> `Unchanged`. One transaction. |
-| `mark_deleted(source, channel_id, external_id)` | `text=''`, `deleted=1`, `processed_at=NULL`. Unknown id -> inserts a tombstone. |
+| `mark_deleted(source, channel_id, external_id)` | `text=''`, `deleted=1`, new `seq`. Unknown id -> inserts a tombstone. Already deleted -> no change. |
 | `set_channel_status` / `channel_status` | Upsert / read a channel's `ChannelStatus`. |
 | `allowed_channel_counts(source)` | `(channel_id, non-deleted count)` per allowed channel. |
 
-`processed_at = NULL` means "downstream must (re)process this row". Edits and deletes reset it.
+`seq` is the change order the wiki generator reads by (see Wiki feed). `processed_at` is
+still reset on edits and deletes but nothing reads it; issue #21 decides whether to drop it.
+`Db::open` sets WAL mode so a reader does not block the collector. Older databases get `seq`
+backfilled from `id` on open.
 
 `attachments` rows are keyed by `(source, attachment_id)` and inserted once
 (`insert_attachment` returns `false` on a repeat).
@@ -220,6 +229,30 @@ ls -lhR data/attachments
 Log lines to look for: `kakao export stored lines=N new=M`, `attachment stored kind=Image`,
 `skip attachment kind=TooLarge`, `attachment download ...`, `upload reply failed`.
 
+## Wiki feed (`crates/common/src/export.rs`, `cookie-export`)
+
+The wiki generator never opens the DB. It runs `cookie-export` on the same server and keeps
+the last `seq` it processed in the wiki repo, committed with the notes it wrote (issue #21,
+option 다안).
+
+```bash
+cookie-export --after <seq> [--limit 500] [--channel <id>] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
+cookie-export --ids <file>        # one source_id per line; current state, unknown ids omitted
+# --db <path> or env DATABASE_PATH; default data/cookie.db. Opens read-only.
+```
+
+`--after` prints one JSON object per message in `seq` order, then
+`{"next_after": <seq>, "more": <bool>}`. Fields are `FeedRow`: `seq`, `source_id`
+(`<source>:<external_id>`, what notes cite), `source`, `channel_id`, `parent_channel_id`,
+`channel_name`, `author_name`, `ts`, `edited_at` (UTC unix seconds), `deleted`, `text` (masked;
+empty when deleted), `url`, `batch_id`, `attachments` (`filename`, `content_type`, masked
+`text` for non-chat text files; images never carry content). The JSON shape is the contract:
+change it only with a version bump announced on #21. `--channel` includes the channel's
+threads. A filtered run needs its own `last_seq`. `--ids` is for the source verifier (#24).
+
+The DB must have been opened once by the collector (which adds `seq`) before
+`cookie-export` can read it. `project` is not in the feed yet; per-project split is undecided.
+
 ## Slash commands (`crates/collector-discord/src/commands.rs`)
 
 `/읽기` with subcommands, guild only, replies ephemeral, mentions disabled. Registered once in
@@ -231,7 +264,7 @@ A registration failure is logged and collection keeps running.
 | `시작 [채널]` | `check_start`: already collecting -> no-op; `purpose='talk'` -> refused. Then the notice "이 채널은 쿠키 위키 정리를 위해 수집됩니다." is posted; if that fails nothing is recorded. Then `allow_channel` (`allowed_by`, `allowed_at`). A blocked channel can be allowed again. |
 | `중단 [채널]` | `block_channel` -> `status='blocked'`; messages stay. Never-allowed -> message only. |
 | `상태` | `channel_overview`: collecting and stopped channels, counts incl. threads, who/when. No message text. |
-| `삭제 [채널]` | `check_delete`: only a blocked channel. Confirm button, invoker only, 30 s timeout. `delete_blocked_channel` removes messages of the channel and its threads (all sources, incl. `kakao`) and their attachment rows; the caller deletes the image files under the attachments dir. The `channels` row stays blocked. |
+| `삭제 [채널]` | `check_delete`: only a blocked channel. Confirm button, invoker only, 30 s timeout. `delete_blocked_channel` turns messages of the channel and its threads (all sources, incl. `kakao`) into tombstones (body and author cleared, new `seq`) and deletes their attachment rows; the caller deletes the image files under the attachments dir. The `channels` row stays blocked. |
 
 The channel option defaults to the current channel. A thread resolves to its parent. Only text
 channels are accepted (not forum or announcement channels).
@@ -243,7 +276,7 @@ stored before `parent_channel_id` existed have no parent and are not removed by 
 
 ## Not built yet
 
-Image OCR or masking, files other than images and `.txt`/`.csv`, talk channels, forum channels, backfill, edit and delete events (`mark_deleted` exists but is not
+Image OCR or masking, files other than images and `.txt`/`.csv`, talk channels, forum channels, project split of channels and the feed, backfill, edit and delete events (`mark_deleted` exists but is not
 wired), restart catch-up via `channels.cursor`, wiki and Notion export, Dockerfile, CI/CD.
 
 ## Verify a change
