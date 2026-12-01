@@ -62,14 +62,19 @@ fn print_human(report: &Report) {
     );
 }
 
-fn run() -> Result<bool> {
-    let args = parse_args(std::env::args().skip(1))?;
+/// `Ok(true)` all notes passed, `Ok(false)` a note failed, `Err` a usage, I/O or id-list error
+/// or an empty wiki.
+fn run(args: impl Iterator<Item = String>) -> Result<bool> {
+    let args = parse_args(args)?;
     // Id list file for now; a read-only DB-backed `MessageIndex` replaces this once decided.
     let text = std::fs::read_to_string(&args.sources)
         .with_context(|| format!("read id list {}", args.sources.display()))?;
     let index =
         IdSet::parse(&text).with_context(|| format!("parse id list {}", args.sources.display()))?;
     let report = verify_wiki(&args.wiki, &index)?;
+    if report.total == 0 {
+        bail!("no notes found in {}", args.wiki.display());
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -78,13 +83,19 @@ fn run() -> Result<bool> {
     Ok(report.all_passed())
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
-        Err(e) => {
-            eprintln!("llm-verify: {e:#}");
-            ExitCode::from(2)
-        }
+/// Maps a [`run`] result to the process exit code: 0 pass, 1 failed note, 2 error.
+fn exit_code(result: &Result<bool>) -> u8 {
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => 2,
     }
+}
+
+fn main() -> ExitCode {
+    let result = run(std::env::args().skip(1));
+    if let Err(e) = &result {
+        eprintln!("llm-verify: {e:#}");
+    }
+    ExitCode::from(exit_code(&result))
 }

@@ -20,7 +20,7 @@
 //! Exit codes:
 //! - `0`: every note passed.
 //! - `1`: at least one note failed. The caller must not commit the wiki.
-//! - `2`: usage, I/O or id-list error.
+//! - `2`: usage, I/O or id-list error, or no `.md` notes were found.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -242,8 +242,9 @@ impl Report {
         }
     }
 
+    /// `true` only when at least one note was checked and none failed.
     pub fn all_passed(&self) -> bool {
-        self.failed == 0
+        self.total > 0 && self.failed == 0
     }
 }
 
@@ -484,7 +485,7 @@ mod tests {
 
         let empty = Report::from_notes(vec![]);
         assert_eq!(empty.pass_rate, None);
-        assert!(empty.all_passed());
+        assert!(!empty.all_passed());
     }
 
     #[test]
