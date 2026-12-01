@@ -367,6 +367,31 @@ async fn other_errors_are_classified_and_not_retried() {
 }
 
 #[tokio::test]
+async fn quota_is_recognized_from_type_alone() {
+    let body = json!({"error": {"message": "SECRET-ERROR-BODY", "type": "insufficient_quota", "code": "other"}});
+    let c = client(FakeTransport::with(vec![reply(429, body, None)]));
+
+    assert_eq!(
+        c.chat(&request()).await.unwrap_err(),
+        LlmError::QuotaExhausted
+    );
+    assert_eq!(c.transport.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_429_without_a_readable_body_is_rate_limited() {
+    let empty = Ok(HttpResponse {
+        status: 429,
+        remaining_credits: None,
+        body: Vec::new(),
+    });
+    let c = client(FakeTransport::with(vec![empty]));
+
+    assert_eq!(c.chat(&request()).await.unwrap_err(), LlmError::RateLimited);
+    assert!(c.transport.sleeps.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn undecodable_body_is_a_decode_error_that_may_have_charged() {
     let c = client(FakeTransport::with(vec![reply(
         200,

@@ -81,10 +81,18 @@ impl LlmError {
             401 => Self::Unauthorized,
             413 => Self::TooLarge,
             422 => Self::Unprocessable,
-            429 if error_code(body).as_deref() == Some("insufficient_quota") => {
-                Self::QuotaExhausted
-            }
-            429 => Self::RateLimited,
+            429 => match quota_exhausted(body) {
+                Some(true) => Self::QuotaExhausted,
+                Some(false) => Self::RateLimited,
+                None => {
+                    // Only the status is logged: the body may hold account text.
+                    tracing::warn!(
+                        status,
+                        "429 body could not be parsed; treated as rate limited"
+                    );
+                    Self::RateLimited
+                }
+            },
             502 => Self::Upstream,
             503 => Self::Unavailable,
             other => Self::Status(other),
@@ -92,7 +100,9 @@ impl LlmError {
     }
 }
 
-fn error_code(body: &[u8]) -> Option<String> {
+/// `Some(true)` when either `code` or `type` is `insufficient_quota`. `None` when the body is
+/// not the error envelope.
+fn quota_exhausted(body: &[u8]) -> Option<bool> {
     #[derive(Deserialize)]
     struct Envelope {
         error: Detail,
@@ -104,7 +114,12 @@ fn error_code(body: &[u8]) -> Option<String> {
         kind: Option<String>,
     }
     let e: Envelope = serde_json::from_slice(body).ok()?;
-    e.error.code.or(e.error.kind)
+    Some(
+        [e.error.code, e.error.kind]
+            .iter()
+            .flatten()
+            .any(|v| v == "insufficient_quota"),
+    )
 }
 
 /// Tool-call arguments did not match the expected type. Holds position only, never the text.
