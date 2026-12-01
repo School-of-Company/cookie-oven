@@ -134,14 +134,18 @@ async fn main() -> ExitCode {
         }
     };
 
+    // shutdown_all returns early when no shard has started yet, and then client.start() never
+    // returns. Racing the two makes a signal during startup still end the process.
     let shards = client.shard_manager.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown().await;
-        info!("shutdown signal received; closing gateway");
-        shards.shutdown_all().await;
-    });
-
-    if let Err(e) = client.start().await {
+    let result = tokio::select! {
+        r = client.start() => r,
+        () = wait_for_shutdown() => {
+            info!("shutdown signal received; closing gateway");
+            shards.shutdown_all().await;
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
         error!("client stopped with error: {e}");
         return ExitCode::FAILURE;
     }
