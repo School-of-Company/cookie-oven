@@ -198,9 +198,9 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
         (ts + self.config.day_offset_secs).div_euclid(SECS_PER_DAY)
     }
 
-    /// Credits still available today: the smaller of our own cap minus our records, and the
-    /// provider's last `X-RateLimit-Remaining-Credits` today minus every non-blocked call after
-    /// that header's row.
+    /// Credits still available on `day`: the smaller of our own cap minus our records, and the
+    /// provider's balance. The provider balance is the header with the latest finish on `day`,
+    /// minus every call on `day` that is still running or finished after that header.
     ///
     /// A non-streamed response reports the balance after its own charge, so the header row is
     /// not subtracted again. `llm-client` does not stream. If streaming is added, a streamed
@@ -209,11 +209,10 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
         let ours = self
             .config
             .daily_limit
-            .saturating_sub(Credits(store::spent_on(conn, day, 0)?));
-        let provider = match store::last_remaining_on(conn, day)? {
-            Some((id, remaining)) => {
-                Credits(remaining).saturating_sub(Credits(store::spent_on(conn, day, id + 1)?))
-            }
+            .saturating_sub(Credits(store::spent_on(conn, day)?));
+        let provider = match store::last_header_on(conn, day)? {
+            Some((seq, remaining)) => Credits(remaining)
+                .saturating_sub(Credits(store::spent_after_header(conn, day, seq)?)),
             None => ours,
         };
         Ok(ours.min(provider))
