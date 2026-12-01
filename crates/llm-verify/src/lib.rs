@@ -161,6 +161,20 @@ fn frontmatter(text: &str) -> Result<&str, Failure> {
     Err(Failure::UnterminatedFrontmatter)
 }
 
+/// Longest bad `source` value copied into a failure, in characters.
+const PREVIEW_CHARS: usize = 40;
+
+/// Keeps the first [`PREVIEW_CHARS`] characters of a bad value and adds its full length. The value
+/// is cut on a character boundary, so a multi-byte character is never split.
+fn preview(value: &str) -> String {
+    let n = value.chars().count();
+    if n <= PREVIEW_CHARS {
+        return value.to_owned();
+    }
+    let head: String = value.chars().take(PREVIEW_CHARS).collect();
+    format!("{head}…({n} chars)")
+}
+
 /// Extracts the `source` ids of a note. Only the `source` field is looked at.
 pub fn extract_sources(text: &str) -> Result<Vec<SourceId>, Vec<Failure>> {
     let yaml = frontmatter(text).map_err(|f| vec![f])?;
@@ -187,11 +201,11 @@ pub fn extract_sources(text: &str) -> Result<Vec<SourceId>, Vec<Failure>> {
         match item {
             Value::String(s) => match SourceId::parse(s) {
                 Some(id) => ids.push(id),
-                None => bad.push(Failure::InvalidSourceId { value: s.clone() }),
+                None => bad.push(Failure::InvalidSourceId { value: preview(s) }),
             },
             other => bad.push(Failure::InvalidSourceId {
                 value: serde_yaml_ng::to_string(other)
-                    .map(|s| s.trim_end().to_owned())
+                    .map(|s| preview(s.trim_end()))
                     .unwrap_or_else(|_| "<non-string>".to_owned()),
             }),
         }
@@ -442,6 +456,24 @@ mod tests {
                 Failure::InvalidSourceId { value: "42".into() },
             ]
         );
+    }
+
+    #[test]
+    fn long_bad_source_value_is_cut_to_forty_chars() {
+        let long = "가".repeat(45);
+        let text = note(&format!("source: [\"{long}\"]\n"));
+        let expected = format!("{}…(45 chars)", "가".repeat(40));
+        assert_eq!(
+            check(&text),
+            vec![Failure::InvalidSourceId { value: expected }]
+        );
+    }
+
+    #[test]
+    fn bad_source_value_of_forty_chars_is_kept_whole() {
+        let value = "a".repeat(40);
+        let text = note(&format!("source: [{value}]\n"));
+        assert_eq!(check(&text), vec![Failure::InvalidSourceId { value }]);
     }
 
     #[test]
