@@ -167,23 +167,21 @@ Keep `RUST_LOG` at `info` or `debug` in production: serenity `trace` logs can in
 
 ### Bot permissions
 
-Invite permissions `68672` = View Channel (1024) + Send Messages (2048) + Add Reactions (64) +
+Invite permissions `68608` = View Channel (1024) + Send Messages (2048) +
 Read Message History (65536). Developer Portal: enable **Message Content Intent**.
 Re-authorizing the invite link on a server where the bot already is updates its permissions.
 
-### Upload feedback and limits
+### Upload limits
 
-After a message with attachments, the bot reacts on it:
-✅ every attachment was stored; ❌ at least one was skipped or failed. Messages without
-attachments get no reaction. A failed reaction (missing Add Reactions) is only logged.
+The bot gives the uploader no feedback in Discord; skips and failures are only logged.
 
 | Limit | Value | Where | What happens |
 |---|---|---|---|
 | Discord upload | ~10 MB per file without Nitro | Discord | Upload is refused; the bot never sees it |
-| Image | 25 MB | `store::MAX_IMAGE_BYTES` | Skipped, ❌ |
-| `.txt`/`.csv` | 20 MB | `store::MAX_TEXT_BYTES` | Skipped, ❌ |
-| Other file types | - | `store::classify` | Skipped, ❌ |
-| Download size mismatch | - | `main.rs` | Treated as failed, ❌ |
+| Image | 25 MB | `store::MAX_IMAGE_BYTES` | Skipped, logged |
+| `.txt`/`.csv` | 20 MB | `store::MAX_TEXT_BYTES` | Skipped, logged |
+| Other file types | - | `store::classify` | Skipped, logged |
+| Download size mismatch | - | `main.rs` | Treated as failed, logged |
 
 A KakaoTalk export over the Discord limit can be split into several files; each upload is its
 own batch. Images are never deleted by the bot: watch the disk on the server.
@@ -206,7 +204,7 @@ ls -lhR data/attachments
 ```
 
 Log lines to look for: `kakao export stored lines=N new=M`, `attachment stored kind=Image`,
-`skip attachment kind=TooLarge`, `attachment download ...`, `reaction failed`.
+`skip attachment kind=TooLarge`, `attachment download ...`.
 
 ## Not built yet
 
