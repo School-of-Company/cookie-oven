@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_yaml_ng::Value;
 
 /// A parsed `<source>:<external_id>` id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceId {
     pub source: String,
     pub external_id: String,
@@ -67,7 +67,7 @@ pub trait MessageIndex {
 
 /// A fixed set of known ids, e.g. loaded from an id list file.
 #[derive(Debug, Default, Clone)]
-pub struct IdSet(HashSet<(String, String)>);
+pub struct IdSet(HashSet<SourceId>);
 
 impl IdSet {
     /// Parses one `<source>:<external_id>` per line. Blank lines and lines starting with `#`
@@ -81,7 +81,7 @@ impl IdSet {
             }
             let id = SourceId::parse(line)
                 .with_context(|| format!("line {}: not a <source>:<external_id> id", n + 1))?;
-            set.insert((id.source, id.external_id));
+            set.insert(id);
         }
         Ok(Self(set))
     }
@@ -89,9 +89,7 @@ impl IdSet {
 
 impl MessageIndex for IdSet {
     fn contains(&self, id: &SourceId) -> Result<bool> {
-        Ok(self
-            .0
-            .contains(&(id.source.clone(), id.external_id.clone())))
+        Ok(self.0.contains(id))
     }
 }
 
