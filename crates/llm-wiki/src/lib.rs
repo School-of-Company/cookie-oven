@@ -12,7 +12,9 @@ pub mod index;
 pub mod input;
 pub mod model;
 pub mod note;
+pub mod prompt;
 pub mod state;
+pub mod tools;
 pub mod validate;
 
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
