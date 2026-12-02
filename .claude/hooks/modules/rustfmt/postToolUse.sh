@@ -1,12 +1,13 @@
 #!/bin/bash
 # Format an edited .rs file with rustfmt. Exits 0 without acting when the file is not in a Cargo
 # project or rustfmt is not installed, so installing this module in a non-Rust repo is harmless.
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/input.sh"
 INPUT=$(cat)
-command -v jq > /dev/null 2>&1 || { echo "[Hook] rustfmt skipped: jq not installed" >&2; exit 0; }
-TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name')
+hook_detect || { echo "[Hook] rustfmt skipped: jq not installed" >&2; exit 0; }
+TOOL_NAME=$(hook_get .tool_name)
 if [[ "$TOOL_NAME" == "Edit" ]] || [[ "$TOOL_NAME" == "Write" ]]; then
-    FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // empty')
-    CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
+    FILE_PATH=$(hook_get .tool_input.file_path)
+    CWD=$(hook_get .cwd)
     [[ "$FILE_PATH" == /* || -z "$CWD" ]] || FILE_PATH="$CWD/$FILE_PATH"
     [[ "$FILE_PATH" == *.rs && -f "$FILE_PATH" ]] || exit 0
     command -v rustfmt > /dev/null 2>&1 || exit 0
