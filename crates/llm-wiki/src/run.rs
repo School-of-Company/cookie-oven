@@ -185,6 +185,8 @@ async fn execute<S: ChangeSource, M: NoteModel>(
 
     let mut generate_cfg = cfg.generate.clone();
     generate_cfg.index_limit = cfg.index_limit;
+    // Order: generate every group, write the notes, apply deletions, supersessions and edit
+    // marks, then commit. `generate_all` returns an error before any write when a group fails.
     let (mut notes, skips) = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
     let (superseded_in_batch, disk_pairs) = plan_supersessions(&mut notes, &index, &cfg.today)?;
 
@@ -196,28 +198,17 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let written_paths: BTreeSet<PathBuf> = written.iter().cloned().collect();
     let edit_index = index_without_paths(&index, &written_paths);
     let edits = apply_edits(&cfg.wiki_root, &edit_index, &edited, &cfg.today)?;
-    let flagged: BTreeSet<PathBuf> = deletion
-        .partial
-        .iter()
-        .chain(&edits.flagged)
-        .cloned()
-        .collect();
+    let flagged = flagged_paths(&deletion.partial, &edits.flagged);
 
-    let paths: Vec<PathBuf> = written
-        .iter()
-        .chain(&deletion.edited)
-        .chain(&supersession.edited)
-        .chain(&edits.flagged)
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let paths = collect_commit_paths(
+        &written,
+        &deletion.edited,
+        &supersession.edited,
+        &edits.flagged,
+    );
     let deletions_applied = batch.deletions.len() as u64;
     let notes_written = written.len() as u64;
-    let message = format!(
-        "wiki: 노트 {notes_written}개 반영, 삭제 {deletions_applied}건 (seq {}..{to_seq})",
-        from_seq.unwrap_or(to_seq)
-    );
+    let message = commit_message(notes_written, deletions_applied, from_seq, to_seq);
     commit_wiki(&cfg.wiki_root, &paths, to_seq, &message)?;
 
     Ok(RunReport {
@@ -232,6 +223,48 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         from_seq,
         to_seq: Some(to_seq),
     })
+}
+
+/// Paths for the one commit of a run: the written notes, then the notes edited by each step.
+/// Sorted, each path once.
+fn collect_commit_paths(
+    written: &[PathBuf],
+    deletion_edited: &[PathBuf],
+    supersession_edited: &[PathBuf],
+    edits_flagged: &[PathBuf],
+) -> Vec<PathBuf> {
+    written
+        .iter()
+        .chain(deletion_edited)
+        .chain(supersession_edited)
+        .chain(edits_flagged)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Notes flagged in this run: those that lost some sources and those with edited sources.
+/// A note in both lists is returned once.
+fn flagged_paths(deletion_partial: &[PathBuf], edits_flagged: &[PathBuf]) -> BTreeSet<PathBuf> {
+    deletion_partial
+        .iter()
+        .chain(edits_flagged)
+        .cloned()
+        .collect()
+}
+
+/// Commit message of a run: notes written, deletions applied and the `seq` range.
+fn commit_message(
+    notes_written: u64,
+    deletions_applied: u64,
+    from_seq: Option<u64>,
+    to_seq: u64,
+) -> String {
+    format!(
+        "wiki: 노트 {notes_written}개 반영, 삭제 {deletions_applied}건 (seq {}..{to_seq})",
+        from_seq.unwrap_or(to_seq)
+    )
 }
 
 /// The source ids of the messages that were edited and not deleted, in `records` order.
