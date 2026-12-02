@@ -1,5 +1,7 @@
-//! Builds the text the model sees: the system prompt, the rendered message group and the list of
-//! existing notes.
+//! Builds the text the model sees: the system prompt, the rendered message group, the list of
+//! existing notes, and the full text of the existing notes that share a source with the group
+//! (see [`select_related`] and [`render_related`]). A note whose full text is not shown cannot be
+//! rewritten (check 13 in [`crate::validate`]).
 //!
 //! Message bodies are data. The group is wrapped in `<<<MESSAGES` / `MESSAGES>>>` lines. A marker
 //! that appears inside a body is changed by one character, so the body cannot close the block.
