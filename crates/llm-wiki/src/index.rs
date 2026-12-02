@@ -341,6 +341,21 @@ superseded_by: null
     }
 
     #[test]
+    fn scan_reads_crlf_notes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let crlf = DECISION_NOTE.replace("\r\n", "\n").replace('\n', "\r\n");
+        write(dir.path(), "notes/decision/2026-02-01-format.md", crlf);
+        let index = WikiIndex::scan(dir.path()).expect("scan");
+        assert!(index.errors.is_empty());
+        assert_eq!(index.notes.len(), 1);
+        let note = &index.notes[0];
+        assert_eq!(note.title, "출처 형식");
+        assert_eq!(note.status, "active");
+        assert_eq!(note.sources.len(), 2);
+        assert_eq!(note.supersedes, vec!["2026-01-01-old-format".to_owned()]);
+    }
+
+    #[test]
     fn scan_skips_hidden_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         write(

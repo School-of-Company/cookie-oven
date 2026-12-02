@@ -773,6 +773,27 @@ mod tests {
         assert_eq!(check_with(TOPIC_PATH, SAMPLE_TOPIC), vec![]);
     }
 
+    fn to_crlf(text: &str) -> String {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    }
+
+    #[test]
+    fn crlf_sample_notes_have_no_violations() {
+        assert_eq!(check_with(DECISION_PATH, &to_crlf(SAMPLE_DECISION)), vec![]);
+        assert_eq!(check_with(MEETING_PATH, &to_crlf(SAMPLE_MEETING)), vec![]);
+        assert_eq!(check_with(TOPIC_PATH, &to_crlf(SAMPLE_TOPIC)), vec![]);
+    }
+
+    #[test]
+    fn crlf_violations_match_lf() {
+        let text = valid_meeting()
+            .replace("visibility: team\n", "")
+            .replace("## 요약\n", "## 요약 메모\n");
+        let lf = check_with(MEETING_PATH, &text);
+        assert!(!lf.is_empty(), "the broken note must have violations");
+        assert_eq!(check_with(MEETING_PATH, &to_crlf(&text)), lf);
+    }
+
     #[test]
     fn folder_must_match_type() {
         let text = valid_meeting();
