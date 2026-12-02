@@ -925,6 +925,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-injection"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "llm-verify"
 version = "0.1.0"
 dependencies = [
@@ -932,6 +941,23 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+]
+
+[[package]]
+name = "llm-wiki"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "llm-budget",
+ "llm-client",
+ "llm-verify",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

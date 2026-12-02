@@ -1,0 +1,4 @@
+# 훅용 Rust 이미지. 로컬에 rustfmt·cargo 가 없을 때 rustfmt 훅과 clippy 훅(옵트인)이 이 이미지를 쓴다.
+FROM rust:1
+
+RUN rustup component add clippy rustfmt
