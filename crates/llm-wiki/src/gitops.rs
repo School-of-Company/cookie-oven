@@ -10,7 +10,8 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,13 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often the caller checks whether a git run has ended.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Longest wait for the output of a git run after git has ended. A helper process that git
+/// started (for example gpg-agent) can keep the output pipes open. Then the output is dropped.
+const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+
+/// Name of the git index lock. Its presence means another git process may be using the index.
+const INDEX_LOCK: &str = "index.lock";
 
 /// `last_seq` path relative to the wiki folder. Git paths use `/`.
 const STATE_FILE_REL: &str = ".llm-wiki/last_seq";
@@ -76,10 +84,16 @@ pub enum GitError {
         #[source]
         source: io::Error,
     },
-    /// The paths of this run could not be unstaged after a failed commit. Check the git index
-    /// by hand before the next run.
-    #[error("staged paths could not be unstaged after a failed commit (exit code {code:?})")]
-    UnstageFailed { code: Option<i32> },
+    /// The paths of this run could not be unstaged after `cause` failed. `cause` is the error
+    /// that started the undo, and it is kept. `index_lock` is true when `.git/index.lock` is still
+    /// there. The lock is not removed, because another git process may own it. Check the git
+    /// index by hand before the next run.
+    #[error("{cause}; staged paths could not be unstaged (index.lock still present: {index_lock})")]
+    UnstageFailed {
+        #[source]
+        cause: Box<GitError>,
+        index_lock: bool,
+    },
     /// git could not be started, or a file could not be read.
     #[error("cannot run git: {0}")]
     Io(#[from] io::Error),
@@ -89,7 +103,8 @@ pub enum GitError {
 ///
 /// `paths` are relative to `wiki_root`. The commit is made only when the staged set changed.
 /// If the commit fails, this run unstages its paths and the old `last_seq` value is put back.
-/// Once the commit is made, nothing is undone. Nothing is pushed.
+/// When `HEAD` moved before the failure, the commit was made: nothing is undone, and the result
+/// is [`CommitInfo::Committed`]. Nothing is pushed.
 pub fn commit_wiki(
     wiki_root: &Path,
     paths: &[PathBuf],
@@ -106,10 +121,30 @@ pub fn commit_wiki(
     let staged = staged_paths(paths);
     let previous = read_previous_state(wiki_root)?;
     write_last_seq(wiki_root, last_seq)?;
+    let head_before = head_hash(wiki_root);
     match stage_and_commit(wiki_root, &staged, message) {
         Ok(info) => Ok(info),
-        Err(err) => Err(roll_back(wiki_root, &staged, previous, err)),
+        Err(err) => after_failed_commit(wiki_root, &staged, previous, head_before, err),
     }
+}
+
+/// Decides what a failed [`stage_and_commit`] leaves behind.
+///
+/// When `HEAD` moved, git made the commit before it failed or timed out. Nothing is undone then:
+/// the commit stands with its `last_seq`, and it is reported as made. Otherwise the run is rolled
+/// back with [`roll_back`].
+fn after_failed_commit(
+    wiki_root: &Path,
+    staged: &[String],
+    previous: Option<Vec<u8>>,
+    head_before: Option<String>,
+    err: GitError,
+) -> Result<CommitInfo, GitError> {
+    let head_after = head_hash(wiki_root);
+    if head_after.is_some() && head_after != head_before {
+        return Ok(CommitInfo::Committed { hash: head_after });
+    }
+    Err(roll_back(wiki_root, staged, previous, err))
 }
 
 /// The paths this run stages: the notes and `last_seq`, in git's `/` form.
@@ -154,9 +189,59 @@ fn run_git(wiki_root: &Path, args: &[&str]) -> Result<Output, GitError> {
     })
 }
 
-/// Runs `command` with piped output. Returns `Ok(None)` when it has not ended within `limit`.
-/// The process is killed then, and its output is dropped.
+/// The part of a child process that [`wait_limited`] uses. A trait, so the error path can be
+/// tested with a fake process.
+trait Reap {
+    /// Checks whether the process has ended. `Ok(None)` while it runs.
+    fn poll_status(&mut self) -> io::Result<Option<ExitStatus>>;
+    /// Kills the process and waits for it. Errors are ignored: the process is not needed any more.
+    fn stop(&mut self);
+}
+
+impl Reap for Child {
+    fn poll_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.try_wait()
+    }
+
+    fn stop(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+}
+
+/// Waits for `child` until `deadline`. Returns `Ok(None)` when it has not ended by then.
+///
+/// The child is stopped and reaped in both cases where this returns no status: at the deadline,
+/// and when polling fails. A failed poll must not leave a running child behind.
+fn wait_limited<C: Reap>(child: &mut C, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        match child.poll_status() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if Instant::now() >= deadline => {
+                child.stop();
+                return Ok(None);
+            }
+            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Err(err) => {
+                child.stop();
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Runs `command` with piped output. Returns `Ok(None)` when it has not ended within `limit`,
+/// or when its output is not read to the end within [`OUTPUT_GRACE`] after it ended. The process
+/// is killed in the first case. The output is dropped in both.
 fn run_limited(command: &mut Command, limit: Duration) -> io::Result<Option<Output>> {
+    run_limited_with_grace(command, limit, OUTPUT_GRACE)
+}
+
+fn run_limited_with_grace(
+    command: &mut Command,
+    limit: Duration,
+    grace: Duration,
+) -> io::Result<Option<Output>> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -164,34 +249,43 @@ fn run_limited(command: &mut Command, limit: Duration) -> io::Result<Option<Outp
     let mut child = command.spawn()?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(Output {
-                status,
-                stdout: stdout.join().unwrap_or_default(),
-                stderr: stderr.join().unwrap_or_default(),
-            }));
-        }
-        if Instant::now() >= deadline {
-            // Killing the process closes its pipes, so the reader threads end on their own.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        thread::sleep(POLL_INTERVAL);
+    let Some(status) = wait_limited(&mut child, Instant::now() + limit)? else {
+        // The process was killed, which closes its pipes. The reader threads end on their own.
+        return Ok(None);
+    };
+    // A helper process can still hold a pipe after git has ended. Waiting for it is bounded.
+    let read_by = Instant::now() + grace;
+    let stdout = collect(&stdout, read_by);
+    let stderr = collect(&stderr, read_by);
+    match (stdout, stderr) {
+        (Some(stdout), Some(stderr)) => Ok(Some(Output {
+            status,
+            stdout,
+            stderr,
+        })),
+        _ => Ok(None),
     }
 }
 
-/// Reads a pipe to its end on another thread, so a full pipe cannot block the child.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+/// Reads a pipe to its end on another thread, so a full pipe cannot block the child. The bytes
+/// are sent back on the returned channel.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
             let _ = pipe.read_to_end(&mut bytes);
         }
-        bytes
-    })
+        // The receiver may be gone after a timeout. Then nobody needs the bytes.
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+/// The bytes of a pipe, or `None` when they are not complete by `until`.
+fn collect(rx: &mpsc::Receiver<Vec<u8>>, until: Instant) -> Option<Vec<u8>> {
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 fn check_repo_root(wiki_root: &Path) -> Result<(), GitError> {
@@ -272,8 +366,11 @@ fn head_hash(wiki_root: &Path) -> Option<String> {
 }
 
 /// Undoes what this run did before a failed commit: unstages its paths and puts the old
-/// `last_seq` back. A failed undo is returned in place of `err`, because the repository or the
-/// state would then need a manual check.
+/// `last_seq` back.
+///
+/// `err` is returned when both undo steps work. When the old `last_seq` cannot be put back, that
+/// error is returned, because the state then needs a manual check. When only the unstage fails,
+/// [`GitError::UnstageFailed`] keeps `err` as its cause.
 fn roll_back(
     wiki_root: &Path,
     staged: &[String],
@@ -283,8 +380,12 @@ fn roll_back(
     let unstaged = unstage(wiki_root, staged);
     let restored = restore_state(wiki_root, previous);
     match (unstaged, restored) {
-        (Err(undo), _) | (Ok(()), Err(undo)) => undo,
+        (_, Err(undo)) => undo,
         (Ok(()), Ok(())) => err,
+        (Err(_), Ok(())) => GitError::UnstageFailed {
+            cause: Box::new(err),
+            index_lock: index_lock_present(wiki_root),
+        },
     }
 }
 
@@ -293,13 +394,20 @@ fn unstage(wiki_root: &Path, staged: &[String]) -> Result<(), GitError> {
     let mut reset: Vec<&str> = vec!["reset", "-q", "--"];
     reset.extend(staged.iter().map(String::as_str));
     let output = run_git(wiki_root, &reset)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(GitError::UnstageFailed {
-            code: output.status.code(),
-        })
+    check_success(&output, "reset")
+}
+
+/// True when the index lock file of `wiki_root` exists. Only reads: the lock is never removed.
+/// Returns `false` when git cannot give the lock path.
+fn index_lock_present(wiki_root: &Path) -> bool {
+    let Ok(output) = run_git(wiki_root, &["rev-parse", "--git-path", INDEX_LOCK]) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
     }
+    let text = String::from_utf8_lossy(&output.stdout);
+    wiki_root.join(text.trim()).exists()
 }
 
 fn check_success(output: &Output, command: &'static str) -> Result<(), GitError> {
@@ -611,6 +719,164 @@ exit 1
             b"hi
 "
         );
+    }
+
+    /// A child process that fails or never ends, for [`wait_limited`].
+    struct FakeChild {
+        poll_fails: bool,
+        stopped: bool,
+    }
+
+    impl Reap for FakeChild {
+        fn poll_status(&mut self) -> io::Result<Option<ExitStatus>> {
+            if self.poll_fails {
+                Err(io::Error::other("poll failed"))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    #[test]
+    fn failed_poll_stops_the_child_and_returns_the_error() {
+        let mut child = FakeChild {
+            poll_fails: true,
+            stopped: false,
+        };
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(wait_limited(&mut child, far).is_err());
+        assert!(child.stopped, "a child whose poll failed must be stopped");
+    }
+
+    #[test]
+    fn child_still_running_at_the_deadline_is_stopped() {
+        let mut child = FakeChild {
+            poll_fails: false,
+            stopped: false,
+        };
+        let out = wait_limited(&mut child, Instant::now()).expect("no io error");
+        assert!(out.is_none());
+        assert!(child.stopped, "a child past its deadline must be stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_held_open_by_a_helper_process_does_not_block_forever() {
+        // The background `sleep` keeps the pipe open after `sh` has ended.
+        let mut helper = Command::new("sh");
+        helper.args(["-c", "sleep 3 & echo hi"]);
+        let started = Instant::now();
+        let out = run_limited_with_grace(
+            &mut helper,
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+        )
+        .expect("spawn");
+        assert!(
+            out.is_none(),
+            "output is not complete, so no output is returned"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?} for the output",
+            started.elapsed()
+        );
+    }
+
+    /// Stages `rel` in `dir` with git, as a commit would.
+    fn stage_for_test(dir: &Path, rel: &str) -> Vec<String> {
+        git(dir, &["add", "--", rel]);
+        vec![rel.to_owned(), STATE_FILE_REL.to_owned()]
+    }
+
+    #[test]
+    fn timeout_without_index_lock_keeps_the_timeout_error() {
+        let dir = repo();
+        write_note(dir.path(), "notes/topic/a.md", "x\n");
+        let staged = stage_for_test(dir.path(), "notes/topic/a.md");
+        let err = roll_back(
+            dir.path(),
+            &staged,
+            None,
+            GitError::Timeout {
+                command: "commit".to_owned(),
+            },
+        );
+        assert!(
+            matches!(err, GitError::Timeout { .. }),
+            "the original error must stay: {err:?}"
+        );
+        assert!(
+            git(dir.path(), &["diff", "--cached", "--name-only"])
+                .trim()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn index_lock_left_behind_is_reported_and_not_removed() {
+        let dir = repo();
+        write_note(dir.path(), "notes/topic/a.md", "x\n");
+        write_last_seq(dir.path(), 3).expect("seed");
+        let previous = read_previous_state(dir.path()).expect("read");
+        write_last_seq(dir.path(), 9).expect("new value");
+        let staged = stage_for_test(dir.path(), "notes/topic/a.md");
+        let lock = dir.path().join(".git").join("index.lock");
+        fs::write(&lock, b"").expect("lock");
+
+        let err = roll_back(
+            dir.path(),
+            &staged,
+            previous,
+            GitError::Timeout {
+                command: "commit".to_owned(),
+            },
+        );
+        match err {
+            GitError::UnstageFailed { cause, index_lock } => {
+                assert!(index_lock, "the lock must be reported");
+                assert!(matches!(*cause, GitError::Timeout { .. }), "{cause:?}");
+            }
+            other => panic!("expected UnstageFailed, got {other:?}"),
+        }
+        assert!(lock.exists(), "the lock file must not be removed");
+        assert_eq!(read_last_seq(dir.path()).expect("read"), 3);
+    }
+
+    #[test]
+    fn moved_head_after_timeout_keeps_the_commit_and_last_seq() {
+        let dir = repo();
+        write_note(dir.path(), "notes/topic/a.md", "x\n");
+        let first = [PathBuf::from("notes/topic/a.md")];
+        commit_wiki(dir.path(), &first, 3, "first").expect("first commit");
+        let head_before = head_hash(dir.path());
+
+        write_note(dir.path(), "notes/topic/b.md", "y\n");
+        write_last_seq(dir.path(), 3).expect("seed");
+        let previous = read_previous_state(dir.path()).expect("read");
+        write_last_seq(dir.path(), 9).expect("new value");
+        let staged = stage_for_test(dir.path(), "notes/topic/b.md");
+        // The commit lands in git, and then the run reports a timeout.
+        git(dir.path(), &["commit", "-q", "--no-verify", "-m", "second"]);
+
+        let info = after_failed_commit(
+            dir.path(),
+            &staged,
+            previous,
+            head_before,
+            GitError::Timeout {
+                command: "commit".to_owned(),
+            },
+        )
+        .expect("the commit stands");
+        let head = head_hash(dir.path());
+        assert_eq!(info, CommitInfo::Committed { hash: head });
+        assert_eq!(read_last_seq(dir.path()).expect("read"), 9);
+        assert_eq!(commit_count(dir.path()), 2);
     }
 
     #[cfg(unix)]
