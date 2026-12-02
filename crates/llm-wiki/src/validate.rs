@@ -6,7 +6,7 @@
 //! Messages name keys, item numbers, line numbers and value kinds only. They never carry note
 //! text, so they are safe to log.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use llm_verify::{MessageIndex, SourceId};
 use serde_yaml_ng::{Mapping, Value};
@@ -70,6 +70,67 @@ pub struct ValidationContext<'a> {
     pub existing_stems: &'a StemMap,
     /// File stems written in the same batch, with their paths.
     pub batch_stems: &'a StemMap,
+    /// Facts of the notes already in the wiki (and written earlier in the run), by file stem.
+    pub existing_facts: &'a FactMap,
+    /// Facts of the notes proposed in the same response, by file stem.
+    pub batch_facts: &'a FactMap,
+}
+
+/// What check 6 needs to know about one note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteFacts {
+    /// The frontmatter `type` value. Empty when missing.
+    pub note_type: String,
+    /// The frontmatter `status` value. Empty when missing.
+    pub status: String,
+    /// File stems named in `supersedes`.
+    pub supersedes: Vec<String>,
+    /// File stem named in `superseded_by`, if any.
+    pub superseded_by: Option<String>,
+}
+
+/// File stem to the facts of that note.
+pub type FactMap = BTreeMap<String, NoteFacts>;
+
+/// Facts of one note's text. `None` when its frontmatter cannot be split.
+pub fn facts_of(text: &str) -> Option<NoteFacts> {
+    let parsed = parse_note(text).ok()?;
+    let fm = &parsed.frontmatter;
+    Some(NoteFacts {
+        note_type: fm
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        status: fm
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        supersedes: fm
+            .get("supersedes")
+            .and_then(list_items)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(link_stem)
+            .collect(),
+        superseded_by: fm.get("superseded_by").and_then(link_stem),
+    })
+}
+
+/// The file stem named by a `[[file name]]` value. `None` for other values.
+fn link_stem(value: &Value) -> Option<String> {
+    value.as_str().and_then(wikilink_target).map(str::to_owned)
+}
+
+/// The file stem of a `notes/<type>/<file>.md` path.
+fn stem_of_rel(rel_path: &str) -> &str {
+    rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .strip_suffix(".md")
+        .unwrap_or("")
 }
 
 fn violation(check: u8, message: impl Into<String>) -> Violation {
@@ -104,7 +165,7 @@ pub fn validate_note(rel_path: &str, text: &str, ctx: &ValidationContext<'_>) ->
     }
     check_values(fm, &mut out);
     check_sources(fm, ctx, &mut out);
-    check_supersession(fm, ctx, &mut out);
+    check_supersession(fm, stem_of_rel(rel_path), note_type, ctx, &mut out);
     check_owner_and_due(fm, &mut out);
     check_body(&parsed, note_type, ctx, &mut out);
     out
@@ -333,8 +394,15 @@ fn check_sources(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<Violat
     }
 }
 
-/// Check 6 for `supersedes` and `superseded_by` format, and check 9 for their targets.
-fn check_supersession(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<Violation>) {
+/// Check 6 for `supersedes` and `superseded_by` format, and check 9 for their targets. Check 6
+/// also covers each target's type and status, and cycles with other notes of the same response.
+fn check_supersession(
+    fm: &Mapping,
+    own_stem: &str,
+    note_type: Option<&str>,
+    ctx: &ValidationContext<'_>,
+    out: &mut Vec<Violation>,
+) {
     let superseded = fm.get("status").and_then(Value::as_str) == Some(STATUS_SUPERSEDED);
     if let Some(value) = fm.get("supersedes") {
         match list_items(value) {
@@ -349,6 +417,8 @@ fn check_supersession(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<V
                 for (i, item) in items.iter().enumerate() {
                     check_link(item, &format!("`supersedes` item {}", i + 1), ctx, out);
                 }
+                let targets: Vec<String> = items.iter().filter_map(|v| link_stem(v)).collect();
+                check_targets(own_stem, note_type, &targets, ctx, out);
             }
         }
     }
@@ -369,6 +439,74 @@ fn check_supersession(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<V
             ));
         }
     }
+}
+
+/// Check 6 for each `supersedes` target. The target must have the same `type`, must not be
+/// superseded already (unless it names this note), must not lead back to this note, and must not
+/// be named by another note of the same response.
+fn check_targets(
+    own_stem: &str,
+    note_type: Option<&str>,
+    targets: &[String],
+    ctx: &ValidationContext<'_>,
+    out: &mut Vec<Violation>,
+) {
+    for target in targets {
+        if target == own_stem {
+            out.push(violation(6, "`supersedes` names the note itself"));
+            continue;
+        }
+        let facts = ctx
+            .batch_facts
+            .get(target)
+            .or_else(|| ctx.existing_facts.get(target));
+        let Some(facts) = facts else {
+            // Not in the wiki: check 9 reports it.
+            continue;
+        };
+        if note_type.is_some_and(|t| t != facts.note_type) {
+            out.push(violation(6, "`supersedes` target has a different `type`"));
+        }
+        let already =
+            facts.status == STATUS_SUPERSEDED && facts.superseded_by.as_deref() != Some(own_stem);
+        if already {
+            out.push(violation(6, "`supersedes` target is already superseded"));
+        }
+        if ctx.batch_facts.contains_key(target) && reaches(target, own_stem, ctx.batch_facts) {
+            out.push(violation(
+                6,
+                "`supersedes` links in this response form a cycle",
+            ));
+        }
+        let shared = ctx
+            .batch_facts
+            .iter()
+            .any(|(stem, f)| stem != own_stem && f.supersedes.iter().any(|s| s == target));
+        if shared {
+            out.push(violation(
+                6,
+                "`supersedes` target is also superseded by another note in this response",
+            ));
+        }
+    }
+}
+
+/// True when `to` can be reached from `from` by following `supersedes` links in `facts`.
+fn reaches(from: &str, to: &str, facts: &FactMap) -> bool {
+    let mut stack: Vec<&str> = vec![from];
+    let mut seen: HashSet<&str> = HashSet::new();
+    while let Some(stem) = stack.pop() {
+        if stem == to {
+            return true;
+        }
+        if !seen.insert(stem) {
+            continue;
+        }
+        if let Some(f) = facts.get(stem) {
+            stack.extend(f.supersedes.iter().map(String::as_str));
+        }
+    }
+    false
 }
 
 fn check_link(value: &Value, label: &str, ctx: &ValidationContext<'_>, out: &mut Vec<Violation>) {
@@ -754,10 +892,13 @@ mod tests {
         let sources = all_sources();
         let existing = StemMap::new();
         let batch = batch_stems();
+        let no_facts = FactMap::new();
         let ctx = ValidationContext {
             allowed_sources: &sources,
             existing_stems: &existing,
             batch_stems: &batch,
+            existing_facts: &no_facts,
+            batch_facts: &no_facts,
         };
         validate_note(rel_path, text, &ctx)
     }
@@ -1047,5 +1188,172 @@ mod tests {
         let text = text.replace(old, new);
         let violations = check_with(TOPIC_PATH, &text);
         assert_eq!(checks(&violations), vec![12]);
+    }
+
+    /// Checks one note with facts given, so check 6 cross-rules run. The keys of `existing` and
+    /// `batch` are put into `existing_stems` as `notes/<type>/<stem>.md` so check 9 stays quiet
+    /// about them.
+    fn check_facts(
+        rel_path: &str,
+        text: &str,
+        existing: FactMap,
+        batch: FactMap,
+    ) -> Vec<Violation> {
+        let sources = all_sources();
+        let batch_paths = batch_stems();
+        let mut stems = StemMap::new();
+        for facts_map in [&existing, &batch] {
+            for (stem, facts) in facts_map {
+                stems.insert(
+                    stem.clone(),
+                    format!("notes/{}/{}.md", facts.note_type, stem),
+                );
+            }
+        }
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &stems,
+            batch_stems: &batch_paths,
+            existing_facts: &existing,
+            batch_facts: &batch,
+        };
+        validate_note(rel_path, text, &ctx)
+    }
+
+    fn facts_with(
+        note_type: &str,
+        status: &str,
+        supersedes: &[&str],
+        superseded_by: Option<&str>,
+    ) -> NoteFacts {
+        NoteFacts {
+            note_type: note_type.to_owned(),
+            status: status.to_owned(),
+            supersedes: supersedes.iter().map(|s| s.to_string()).collect(),
+            superseded_by: superseded_by.map(str::to_owned),
+        }
+    }
+
+    /// The three wiki notes the check 6 tests supersede: an active decision, an active topic and
+    /// a superseded decision replaced by another note.
+    fn target_facts() -> FactMap {
+        let mut existing = FactMap::new();
+        existing.insert(
+            "2026-10-01-old-decision".to_owned(),
+            facts_with("decision", "active", &[], None),
+        );
+        existing.insert(
+            "2026-10-02-old-topic".to_owned(),
+            facts_with("topic", "active", &[], None),
+        );
+        existing.insert(
+            "2026-10-03-replaced".to_owned(),
+            facts_with("decision", "superseded", &[], Some("2026-11-30-other")),
+        );
+        existing
+    }
+
+    /// The sample decision note with its `supersedes: []` line replaced by one link to `target`.
+    fn supersedes_text(target: &str) -> String {
+        let old = "supersedes: []\n";
+        let text = SAMPLE_DECISION.to_owned();
+        assert!(text.contains(old));
+        text.replace(old, &format!("supersedes:\n  - \"[[{target}]]\"\n"))
+    }
+
+    /// A batch holding only the note whose text is `text`, with the facts read from that text.
+    fn own_batch(text: &str) -> FactMap {
+        let mut batch = FactMap::new();
+        batch.insert(
+            "2026-11-02-source-id-format".to_owned(),
+            facts_of(text).expect("sample note facts"),
+        );
+        batch
+    }
+
+    #[test]
+    fn supersedes_active_same_type_target_has_no_violation() {
+        let text = supersedes_text("2026-10-01-old-decision");
+        let violations = check_facts(DECISION_PATH, &text, target_facts(), own_batch(&text));
+        assert_eq!(checks(&violations), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn supersedes_self_is_reported() {
+        let text = supersedes_text("2026-11-02-source-id-format");
+        let violations = check_facts(DECISION_PATH, &text, target_facts(), own_batch(&text));
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn supersedes_different_type_is_reported() {
+        let text = supersedes_text("2026-10-02-old-topic");
+        let violations = check_facts(DECISION_PATH, &text, target_facts(), own_batch(&text));
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn supersedes_already_superseded_target_is_reported() {
+        let text = supersedes_text("2026-10-03-replaced");
+        let violations = check_facts(DECISION_PATH, &text, target_facts(), own_batch(&text));
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn supersedes_target_superseded_by_this_note_is_allowed() {
+        let mut existing = target_facts();
+        existing
+            .get_mut("2026-10-03-replaced")
+            .expect("fixture target")
+            .superseded_by = Some("2026-11-02-source-id-format".to_owned());
+        let text = supersedes_text("2026-10-03-replaced");
+        let violations = check_facts(DECISION_PATH, &text, existing, own_batch(&text));
+        assert_eq!(checks(&violations), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn supersedes_cycle_in_same_response_is_reported() {
+        let text = supersedes_text("2026-11-05-other");
+        let mut batch = own_batch(&text);
+        batch.insert(
+            "2026-11-05-other".to_owned(),
+            facts_with("decision", "active", &["2026-11-02-source-id-format"], None),
+        );
+        let violations = check_facts(DECISION_PATH, &text, FactMap::new(), batch);
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn supersedes_same_target_from_two_notes_in_response_is_reported() {
+        let text = supersedes_text("2026-10-01-old-decision");
+        let mut batch = own_batch(&text);
+        batch.insert(
+            "2026-11-06-second".to_owned(),
+            facts_with("decision", "active", &["2026-10-01-old-decision"], None),
+        );
+        let violations = check_facts(DECISION_PATH, &text, target_facts(), batch);
+        assert_eq!(checks(&violations), vec![6]);
+    }
+
+    #[test]
+    fn facts_of_reads_type_status_and_links() {
+        let facts = facts_of(SAMPLE_DECISION).expect("sample frontmatter");
+        assert_eq!(facts.note_type, "decision");
+        assert_eq!(facts.status, "active");
+        assert_eq!(facts.supersedes, Vec::<String>::new());
+        assert_eq!(facts.superseded_by, None);
+        assert_eq!(facts_of("not a note"), None);
+    }
+
+    #[test]
+    fn facts_of_reads_superseded_by_as_stem() {
+        let text = SAMPLE_DECISION
+            .replace("status: active\n", "status: superseded\n")
+            .replace(
+                "superseded_by: null\n",
+                "superseded_by: \"[[2026-11-30-other]]\"\n",
+            );
+        let facts = facts_of(&text).expect("superseded frontmatter");
+        assert_eq!(facts.superseded_by, Some("2026-11-30-other".to_owned()));
     }
 }

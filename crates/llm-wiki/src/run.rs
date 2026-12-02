@@ -35,7 +35,7 @@ use crate::prompt::civil_from_days;
 use crate::runs::{ErrorKind, Outcome, RunSummary, Runs, RunsError};
 use crate::state::{StateError, read_last_seq};
 use crate::tools::SkipReason;
-use crate::validate::Violation;
+use crate::validate::{Violation, facts_of};
 use crate::write::{WriteError, write_notes};
 
 /// Default number of change records read in one run.
@@ -224,6 +224,9 @@ async fn generate_all<M: NoteModel>(
                     // A later group that proposes the same path replaces the earlier note.
                     ctx.extra_stems
                         .insert(stem_of(&note.path), note.path.clone());
+                    if let Some(facts) = facts_of(&note.content) {
+                        ctx.extra_facts.insert(stem_of(&note.path), facts);
+                    }
                     notes.retain(|n| n.path != note.path);
                     notes.push(note);
                 }

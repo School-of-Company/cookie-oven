@@ -14,7 +14,7 @@ use crate::index::{SourceSet, StemMap, WikiIndex};
 use crate::model::{ModelError, NoteModel};
 use crate::prompt::{DEFAULT_INDEX_LIMIT, build_system_prompt, render_group, render_index};
 use crate::tools::{Proposal, SkipReason, parse_proposal, tool_definitions};
-use crate::validate::{ValidationContext, Violation, validate_note};
+use crate::validate::{FactMap, ValidationContext, Violation, facts_of, validate_note};
 
 /// Check number for rules that are about the response, not the note checklist in `CLAUDE.md`.
 pub const CHECK_RESPONSE: u8 = 0;
@@ -53,6 +53,8 @@ pub struct RunContext {
     pub extra_sources: SourceSet,
     /// File stems written earlier in this run, with their paths.
     pub extra_stems: StemMap,
+    /// Facts of the notes written earlier in this run, by file stem.
+    pub extra_facts: FactMap,
 }
 
 /// One note the model proposed and that passed every check.
@@ -110,6 +112,8 @@ pub async fn generate_group<M: NoteModel>(
     let allowed = AllowedSources(vec![&group_sources, &wiki_sources, &ctx.extra_sources]);
     let mut existing_stems = index.file_stems();
     existing_stems.extend(ctx.extra_stems.clone());
+    let mut existing_facts = index.note_facts();
+    existing_facts.extend(ctx.extra_facts.clone());
 
     let user_text = format!(
         "## 기존 노트 목록\n{}\n\n## 정리할 메시지\n{}\n\n위 메시지를 정리해 노트를 제안하라.",
@@ -135,6 +139,7 @@ pub async fn generate_group<M: NoteModel>(
             config.max_notes_per_group,
             &allowed,
             &existing_stems,
+            &existing_facts,
         ) {
             Judgement::Accepted(result) => return Ok(result),
             Judgement::Rejected { violations, retry } => {
@@ -189,6 +194,7 @@ fn judge(
     max_notes: usize,
     allowed: &AllowedSources<'_>,
     existing_stems: &StemMap,
+    existing_facts: &FactMap,
 ) -> Judgement {
     let mut global = Vec::new();
     if calls.is_empty() {
@@ -221,10 +227,22 @@ fn judge(
             batch_stems.insert(stem_of(path), path.clone());
         }
     }
+    // Facts of the notes proposed in this response. A note whose frontmatter cannot be read has
+    // no facts here; validate_note reports that note.
+    let mut batch_facts = FactMap::new();
+    for proposal in proposals.iter().flatten() {
+        if let Proposal::WriteNote { path, content } = proposal
+            && let Some(facts) = facts_of(content)
+        {
+            batch_facts.insert(stem_of(path), facts);
+        }
+    }
     let ctx = ValidationContext {
         allowed_sources: allowed,
         existing_stems,
         batch_stems: &batch_stems,
+        existing_facts,
+        batch_facts: &batch_facts,
     };
 
     let mut all = global.clone();

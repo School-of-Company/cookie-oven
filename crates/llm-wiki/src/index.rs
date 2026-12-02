@@ -12,7 +12,7 @@ use std::path::Path;
 use llm_verify::{MessageIndex, SourceId};
 
 use crate::note::{NoteParseError, ParsedNote, parse_note};
-use crate::validate::wikilink_target;
+use crate::validate::{FactMap, NoteFacts, wikilink_target};
 
 /// File stem to relative path (`notes/<type>/<file>.md`), for every note in a set.
 pub type StemMap = BTreeMap<String, String>;
@@ -147,6 +147,22 @@ impl WikiIndex {
                 .or_insert_with(|| note.path.clone());
         }
         stems
+    }
+
+    /// The facts check 6 needs, by file stem. The first note wins when two share a stem.
+    pub fn note_facts(&self) -> FactMap {
+        let mut facts = FactMap::new();
+        for note in &self.notes {
+            facts
+                .entry(note.file_stem.clone())
+                .or_insert_with(|| NoteFacts {
+                    note_type: note.note_type.clone(),
+                    status: note.status.clone(),
+                    supersedes: note.supersedes.clone(),
+                    superseded_by: note.superseded_by.clone(),
+                });
+        }
+        facts
     }
 
     /// Every source id that an indexed note cites in its `source` list.
