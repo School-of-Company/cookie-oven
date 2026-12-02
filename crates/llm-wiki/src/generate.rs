@@ -332,6 +332,7 @@ mod tests {
 
     use super::*;
     use crate::group::GroupKey;
+    use crate::index::NoteMeta;
     use crate::input::ChangeRecord;
 
     const SAMPLE_NOTE: &str = include_str!("../testdata/2026-11-02-source-id-format.md");
@@ -714,5 +715,70 @@ mod tests {
             run(&model, &group, &config).await,
             Err(GenerateError::ValidationFailed { .. })
         ));
+    }
+
+    fn indexed(stem: &str, note_type: &str, status: &str, superseded_by: Option<&str>) -> NoteMeta {
+        NoteMeta {
+            path: format!("notes/{note_type}/{stem}.md"),
+            file_stem: stem.to_owned(),
+            note_type: note_type.to_owned(),
+            status: status.to_owned(),
+            title: String::new(),
+            sources: Vec::new(),
+            supersedes: Vec::new(),
+            superseded_by: superseded_by.map(str::to_owned),
+        }
+    }
+
+    /// The sample note, changed to supersede the note named `target`.
+    fn superseding(target: &str) -> String {
+        SAMPLE_NOTE.replace(
+            "supersedes: []\n",
+            &format!("supersedes:\n  - \"[[{target}]]\"\n"),
+        )
+    }
+
+    #[tokio::test]
+    async fn supersession_of_superseded_note_is_rejected_then_retried() {
+        let index = WikiIndex {
+            notes: vec![
+                indexed("2026-10-01-old-decision", "decision", "active", None),
+                indexed(
+                    "2026-10-03-replaced",
+                    "decision",
+                    "superseded",
+                    Some("2026-11-30-other"),
+                ),
+                indexed("2026-11-03-wiki-rules-sync", "topic", "active", None),
+            ],
+            errors: Vec::new(),
+        };
+        let bad = calls_reply(&[(
+            "c1",
+            "write_note",
+            write_args(SAMPLE_PATH, &superseding("2026-10-03-replaced")),
+        )]);
+        let good = calls_reply(&[(
+            "c1",
+            "write_note",
+            write_args(SAMPLE_PATH, &superseding("2026-10-01-old-decision")),
+        )]);
+        let model = FakeModel::new(vec![bad, good]);
+
+        let out = generate_group(
+            &model,
+            "# 규칙",
+            &sample_group(),
+            &index,
+            &RunContext::default(),
+            &GenerateConfig::default(),
+        )
+        .await
+        .expect("second attempt passes");
+
+        assert!(matches!(out, GroupOutcome::Notes(ref n) if n.len() == 1));
+        let reqs = model.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(tool_texts(&reqs[1]).iter().any(|t| t.contains("점검 6")));
     }
 }
