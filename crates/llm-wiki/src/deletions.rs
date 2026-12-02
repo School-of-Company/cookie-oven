@@ -324,7 +324,7 @@ fn status_of(fm: &Mapping) -> &str {
 }
 
 /// Checks the shape `YYYY-MM-DD` and simple ranges for month and day.
-fn is_date(value: &str) -> bool {
+pub(crate) fn is_date(value: &str) -> bool {
     let b = value.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;

@@ -21,6 +21,7 @@ pub mod prompt;
 pub mod run;
 pub mod runs;
 pub mod state;
+pub mod supersede;
 pub mod tools;
 pub mod validate;
 pub mod write;
@@ -34,6 +35,7 @@ pub use lock::{LockError, RunLock};
 pub use note::{NoteParseError, ParsedNote, parse_note};
 pub use runs::{ErrorKind, Outcome, RunId, RunSummary, Runs, RunsError};
 pub use state::{StateError, read_last_seq, write_last_seq};
+pub use supersede::{SupersedeError, SupersedeReport, apply_supersessions};
 pub use validate::{ValidationContext, Violation, validate_note};
 pub use write::{WriteError, write_notes};
 
