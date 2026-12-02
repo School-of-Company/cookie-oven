@@ -21,6 +21,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS runs (
     groups_skipped INTEGER NOT NULL DEFAULT 0,
     deletions_applied INTEGER NOT NULL DEFAULT 0,
     orphaned INTEGER NOT NULL DEFAULT 0,
+    superseded INTEGER NOT NULL DEFAULT 0,
     outcome TEXT,
     failure_group_key TEXT,
     failure_checks TEXT,
@@ -65,6 +66,7 @@ pub enum ErrorKind {
     Validation,
     Write,
     Deletion,
+    Supersede,
     Git,
     State,
     Other,
@@ -78,6 +80,7 @@ impl ErrorKind {
             Self::Validation => "validation",
             Self::Write => "write",
             Self::Deletion => "deletion",
+            Self::Supersede => "supersede",
             Self::Git => "git",
             Self::State => "state",
             Self::Other => "other",
@@ -97,6 +100,8 @@ pub struct RunSummary {
     pub groups_skipped: u64,
     pub deletions_applied: u64,
     pub orphaned: u64,
+    /// Old notes marked `superseded` in this run.
+    pub superseded: u64,
     pub outcome: Outcome,
     /// Group key of the failed group, for example `discord:<channel id>`. `None` when none failed.
     pub failure_group_key: Option<String>,
@@ -138,6 +143,7 @@ impl Runs {
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
+        add_missing_columns(&conn)?;
         Ok(Self { conn })
     }
 
@@ -160,7 +166,8 @@ impl Runs {
         let changed = tx.execute(
             "UPDATE runs SET finished_at = ?2, to_seq = ?3, groups = ?4, notes_written = ?5,
                 groups_skipped = ?6, deletions_applied = ?7, orphaned = ?8, outcome = ?9,
-                failure_group_key = ?10, failure_checks = ?11, error_kind = ?12
+                failure_group_key = ?10, failure_checks = ?11, error_kind = ?12,
+                superseded = ?13
              WHERE id = ?1 AND outcome IS NULL",
             params![
                 id.0,
@@ -175,6 +182,7 @@ impl Runs {
                 summary.failure_group_key,
                 checks,
                 summary.error_kind.map(ErrorKind::as_str),
+                to_i64(summary.superseded)?,
             ],
         )?;
         if changed != 1 {
@@ -189,6 +197,19 @@ impl Runs {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Adds columns that a `runs` table from an older version lacks. Present columns are left alone.
+fn add_missing_columns(conn: &Connection) -> Result<(), RunsError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(runs)")?;
+    let names: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    if !names.iter().any(|name| name == "superseded") {
+        conn.execute_batch("ALTER TABLE runs ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
 }
 
 fn to_i64(value: u64) -> Result<i64, RunsError> {
@@ -229,6 +250,7 @@ mod tests {
             groups_skipped: 1,
             deletions_applied: 1,
             orphaned: 0,
+            superseded: 0,
             outcome,
             failure_group_key: None,
             failure_checks: Vec::new(),
@@ -499,6 +521,59 @@ mod tests {
             names.iter().any(|n| n == "error_kind"),
             "runs table must have an error_kind column"
         );
+    }
+
+    #[test]
+    fn database_without_superseded_column_gets_it_once_and_reopens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runs.sqlite");
+        {
+            // The `runs` table as the version before `superseded` created it.
+            let old = Connection::open(&path).expect("create old db");
+            old.execute_batch(
+                "CREATE TABLE runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    from_seq INTEGER NOT NULL,
+                    to_seq INTEGER,
+                    groups INTEGER NOT NULL DEFAULT 0,
+                    notes_written INTEGER NOT NULL DEFAULT 0,
+                    groups_skipped INTEGER NOT NULL DEFAULT 0,
+                    deletions_applied INTEGER NOT NULL DEFAULT 0,
+                    orphaned INTEGER NOT NULL DEFAULT 0,
+                    outcome TEXT,
+                    failure_group_key TEXT,
+                    failure_checks TEXT,
+                    error_kind TEXT
+                );
+                INSERT INTO runs (started_at, from_seq, outcome) VALUES ('2026-11-01T00:00:00Z', 1, 'ok');",
+            )
+            .expect("old schema");
+        }
+        drop(Runs::open(&path).expect("first open adds the column"));
+        let runs = Runs::open(&path).expect("second open leaves the column alone");
+        let id = runs.start("2026-12-02T00:00:00Z", 5).expect("start");
+        let mut s = summary(Outcome::Ok);
+        s.superseded = 2;
+        runs.finish(id, &s).expect("finish on old db");
+        let conn = Connection::open(&path).expect("reopen");
+        let superseded: i64 = conn
+            .query_row(
+                "SELECT superseded FROM runs WHERE id = ?1",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .expect("superseded value");
+        assert_eq!(superseded, 2);
+        let old_default: i64 = conn
+            .query_row(
+                "SELECT superseded FROM runs WHERE started_at = '2026-11-01T00:00:00Z'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old row kept with default");
+        assert_eq!(old_default, 0);
     }
 
     #[test]
