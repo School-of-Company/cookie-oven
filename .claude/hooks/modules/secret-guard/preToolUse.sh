@@ -7,6 +7,7 @@
 # 예전에는 1번만 검사했다. 그런데 `cat .env` 한 번이면 값이 대화와 로그에 그대로 남고, 실제로는
 # 그게 더 흔한 유출 경로다. 쓰기만 막는 것은 반쪽이었다.
 INPUT=$(cat)
+command -v jq > /dev/null 2>&1 || { echo "[Hook] secret-guard skipped: jq not installed" >&2; exit 0; }
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name')
 
 # ── 1) 파일에 자격증명을 쓰려는 경우 ────────────────────────────────────────

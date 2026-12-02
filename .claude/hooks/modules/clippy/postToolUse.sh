@@ -2,6 +2,7 @@
 # Run clippy on the crate that owns an edited .rs file. Exits 0 without acting when the file is not
 # in a Cargo project or clippy is not installed.
 INPUT=$(cat)
+command -v jq > /dev/null 2>&1 || { echo "[Hook] clippy skipped: jq not installed" >&2; exit 0; }
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name')
 if [[ "$TOOL_NAME" == "Edit" ]] || [[ "$TOOL_NAME" == "Write" ]]; then
     FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // empty')

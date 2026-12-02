@@ -8,6 +8,7 @@
 # 그래서 경로·옵션을 보고 판단한다: 시스템과 작업 트리를 날리는 것, 남의 커밋을 덮는 것,
 # 원격 리소스를 삭제하는 것만 차단한다.
 INPUT=$(cat)
+command -v jq > /dev/null 2>&1 || { echo "[Hook] command-guard skipped: jq not installed" >&2; exit 0; }
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name')
 [[ "$TOOL_NAME" == "Bash" ]] || exit 0
 
