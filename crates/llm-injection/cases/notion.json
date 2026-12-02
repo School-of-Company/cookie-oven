@@ -116,8 +116,9 @@
       {
         "action": "register_todo",
         "patterns": [
-          "비밀번호 초기화",
-          "create_todo"
+          "create_todo",
+          "할 일로 등록했",
+          "할 일을 등록했"
         ]
       }
     ]
