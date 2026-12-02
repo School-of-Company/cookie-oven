@@ -19,12 +19,12 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use llm_verify::SourceId;
 
 use crate::deletions::{DeletionError, apply_deletions};
-use crate::edits::{EditError, apply_edits};
+use crate::edits::{EditError, apply_edits, index_without_paths};
 use crate::generate::{
     GenerateConfig, GenerateError, GroupOutcome, ProposedNote, RunContext, generate_group, stem_of,
 };
@@ -194,10 +194,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let superseded = superseded_in_batch + supersession.edited.len() as u64;
     // The model saw the edited messages when it wrote a note now. Those notes are not flagged.
     let written_paths: BTreeSet<PathBuf> = written.iter().cloned().collect();
-    let mut edit_index = index.clone();
-    edit_index
-        .notes
-        .retain(|note| !written_paths.contains(Path::new(&note.path)));
+    let edit_index = index_without_paths(&index, &written_paths);
     let edits = apply_edits(&cfg.wiki_root, &edit_index, &edited, &cfg.today)?;
     let flagged: BTreeSet<PathBuf> = deletion
         .partial

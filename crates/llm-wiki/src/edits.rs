@@ -8,7 +8,7 @@
 //! by parsing the new text before anything is written. Running the same edits again changes
 //! nothing.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,15 @@ enum Planned {
 enum PlanFault {
     Note(NoteParseError),
     Verify,
+}
+
+/// A copy of `index` without the notes at `paths`. The caller uses it to skip notes that this run
+/// wrote, because the model saw their edited messages. Paths are relative to the wiki folder.
+pub(crate) fn index_without_paths(index: &WikiIndex, paths: &BTreeSet<PathBuf>) -> WikiIndex {
+    let mut out = index.clone();
+    out.notes
+        .retain(|note| !paths.contains(Path::new(&note.path)));
+    out
 }
 
 /// Marks each note that cites one of `edited` with [`EDITED_LINE`].
@@ -301,5 +310,68 @@ mod tests {
         let result = apply_edits(dir.path(), &index, &[id("discord:2")], "2026-13-40");
         assert!(matches!(result, Err(EditError::InvalidDate)));
         assert_eq!(read(dir.path()), ACTIVE);
+    }
+    fn meta(path: &str) -> crate::index::NoteMeta {
+        crate::index::NoteMeta {
+            path: path.to_owned(),
+            file_stem: "stem".to_owned(),
+            note_type: "topic".to_owned(),
+            status: "active".to_owned(),
+            title: "title".to_owned(),
+            sources: vec![id("discord:2")],
+            supersedes: Vec::new(),
+            superseded_by: None,
+        }
+    }
+
+    #[test]
+    fn index_without_paths_drops_only_the_listed_notes() {
+        let index = WikiIndex {
+            notes: vec![meta("notes/topic/a.md"), meta("notes/topic/b.md")],
+            errors: Vec::new(),
+        };
+        let skip: BTreeSet<PathBuf> = [PathBuf::from("notes/topic/a.md")].into_iter().collect();
+
+        let out = index_without_paths(&index, &skip);
+
+        assert_eq!(out.notes.len(), 1);
+        assert_eq!(out.notes[0].path, "notes/topic/b.md");
+        assert_eq!(index.notes.len(), 2, "the input index is not changed");
+    }
+
+    #[test]
+    fn note_rewritten_by_this_run_is_not_flagged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), PATH, ACTIVE);
+        let index = WikiIndex::scan(dir.path()).expect("scan");
+        let skip: BTreeSet<PathBuf> = [PathBuf::from(PATH)].into_iter().collect();
+
+        let report = apply_edits(
+            dir.path(),
+            &index_without_paths(&index, &skip),
+            &[id("discord:2")],
+            TODAY,
+        )
+        .expect("apply");
+
+        assert!(report.flagged.is_empty());
+        assert_eq!(read(dir.path()), ACTIVE);
+    }
+
+    #[test]
+    fn note_not_rewritten_by_this_run_is_flagged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), PATH, ACTIVE);
+        let index = WikiIndex::scan(dir.path()).expect("scan");
+
+        let report = apply_edits(
+            dir.path(),
+            &index_without_paths(&index, &BTreeSet::new()),
+            &[id("discord:2")],
+            TODAY,
+        )
+        .expect("apply");
+
+        assert_eq!(report.flagged, vec![PathBuf::from(PATH)]);
     }
 }
