@@ -247,3 +247,280 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm_wiki::{GitError, InputError, LockError, RunsError, WriteError};
+
+    /// Builds the argument words passed to `parse_args`.
+    fn to_args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_minimal_run_with_default_limit() {
+        let parsed = parse_args(&to_args(&["run", "--wiki", "w", "--input", "i.jsonl"]));
+        assert_eq!(
+            parsed,
+            Ok(Command::Run(RunArgs {
+                wiki: "w".into(),
+                input: "i.jsonl".into(),
+                limit: 500,
+                claude_md: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_limit_and_claude_md() {
+        let parsed = parse_args(&to_args(&[
+            "run",
+            "--wiki",
+            "w",
+            "--input",
+            "i",
+            "--limit",
+            "10",
+            "--claude-md",
+            "c.md",
+        ]));
+        assert_eq!(
+            parsed,
+            Ok(Command::Run(RunArgs {
+                wiki: "w".into(),
+                input: "i".into(),
+                limit: 10,
+                claude_md: Some("c.md".into()),
+            }))
+        );
+    }
+
+    #[test]
+    fn options_may_come_in_any_order() {
+        let parsed = parse_args(&to_args(&["run", "--input", "i", "--wiki", "w"]));
+        assert_eq!(
+            parsed,
+            Ok(Command::Run(RunArgs {
+                wiki: "w".into(),
+                input: "i".into(),
+                limit: 500,
+                claude_md: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn empty_args_are_usage_error() {
+        assert_eq!(parse_args(&to_args(&[])), Err(UsageError));
+    }
+
+    #[test]
+    fn unknown_subcommand_is_usage_error() {
+        let parsed = parse_args(&to_args(&["build", "--wiki", "w", "--input", "i"]));
+        assert_eq!(parsed, Err(UsageError));
+    }
+
+    #[test]
+    fn missing_wiki_is_usage_error() {
+        assert_eq!(
+            parse_args(&to_args(&["run", "--input", "i"])),
+            Err(UsageError)
+        );
+    }
+
+    #[test]
+    fn missing_input_is_usage_error() {
+        assert_eq!(
+            parse_args(&to_args(&["run", "--wiki", "w"])),
+            Err(UsageError)
+        );
+    }
+
+    #[test]
+    fn option_without_value_is_usage_error() {
+        assert_eq!(parse_args(&to_args(&["run", "--wiki"])), Err(UsageError));
+    }
+
+    #[test]
+    fn value_that_looks_like_flag_is_usage_error() {
+        assert_eq!(
+            parse_args(&to_args(&["run", "--wiki", "--input", "i"])),
+            Err(UsageError)
+        );
+    }
+
+    #[test]
+    fn empty_value_is_usage_error() {
+        assert_eq!(
+            parse_args(&to_args(&["run", "--wiki", "", "--input", "i"])),
+            Err(UsageError)
+        );
+    }
+
+    #[test]
+    fn zero_limit_is_usage_error() {
+        let parsed = parse_args(&to_args(&[
+            "run", "--wiki", "w", "--input", "i", "--limit", "0",
+        ]));
+        assert_eq!(parsed, Err(UsageError));
+    }
+
+    #[test]
+    fn non_numeric_limit_is_usage_error() {
+        let parsed = parse_args(&to_args(&[
+            "run", "--wiki", "w", "--input", "i", "--limit", "abc",
+        ]));
+        assert_eq!(parsed, Err(UsageError));
+    }
+
+    #[test]
+    fn negative_limit_is_usage_error() {
+        let parsed = parse_args(&to_args(&[
+            "run", "--wiki", "w", "--input", "i", "--limit", "-1",
+        ]));
+        assert_eq!(parsed, Err(UsageError));
+    }
+
+    #[test]
+    fn repeated_option_is_usage_error() {
+        let parsed = parse_args(&to_args(&[
+            "run", "--wiki", "a", "--input", "i", "--wiki", "b",
+        ]));
+        assert_eq!(parsed, Err(UsageError));
+    }
+
+    #[test]
+    fn unknown_option_is_usage_error() {
+        let parsed = parse_args(&to_args(&[
+            "run", "--wiki", "w", "--input", "i", "--foo", "x",
+        ]));
+        assert_eq!(parsed, Err(UsageError));
+    }
+
+    #[test]
+    fn group_validation_failure_exits_one() {
+        let err = RunError::ValidationFailed {
+            group_key: "k".into(),
+            checks: vec![7],
+        };
+        assert_eq!(exit_code_for(&err), EXIT_GROUP_FAILED);
+    }
+
+    #[test]
+    fn non_fatal_model_failure_exits_one() {
+        let err = RunError::ModelFailed {
+            group_key: "k".into(),
+        };
+        assert_eq!(exit_code_for(&err), 1);
+    }
+
+    #[test]
+    fn model_stop_exits_three() {
+        assert_eq!(exit_code_for(&RunError::ModelStopped), EXIT_MODEL_STOPPED);
+    }
+
+    #[test]
+    fn lock_error_exits_two() {
+        let err = RunError::Lock(LockError::AlreadyRunning { path: "p".into() });
+        assert_eq!(exit_code_for(&err), EXIT_ERROR);
+    }
+
+    #[test]
+    fn git_error_exits_two() {
+        assert_eq!(exit_code_for(&RunError::Git(GitError::NotARepo)), 2);
+    }
+
+    #[test]
+    fn input_error_exits_two() {
+        assert_eq!(
+            exit_code_for(&RunError::Input(InputError::DuplicateSeq { seq: 1 })),
+            2
+        );
+    }
+
+    #[test]
+    fn write_error_exits_two() {
+        let err = RunError::Write(WriteError::DuplicatePath { path: "p".into() });
+        assert_eq!(exit_code_for(&err), 2);
+    }
+
+    #[test]
+    fn error_label_names_each_kind() {
+        assert_eq!(error_label(&RunError::ModelStopped), "model-stopped");
+        assert_eq!(
+            error_label(&RunError::ModelFailed {
+                group_key: "k".into()
+            }),
+            "model"
+        );
+        assert_eq!(
+            error_label(&RunError::ValidationFailed {
+                group_key: "k".into(),
+                checks: vec![1]
+            }),
+            "validation"
+        );
+        assert_eq!(error_label(&RunError::Git(GitError::NotARepo)), "git");
+        assert_eq!(
+            error_label(&RunError::Lock(LockError::AlreadyRunning {
+                path: "p".into()
+            })),
+            "lock"
+        );
+        assert_eq!(
+            error_label(&RunError::Runs(RunsError::RelativePath)),
+            "run-log"
+        );
+    }
+
+    #[test]
+    fn failure_line_lists_checks_in_order() {
+        let err = RunError::ValidationFailed {
+            group_key: "discord:c1:1".into(),
+            checks: vec![7, 10],
+        };
+        assert_eq!(
+            failure_line(&err),
+            Some("failed group=discord:c1:1 checks=7,10".to_owned())
+        );
+    }
+
+    #[test]
+    fn failure_line_for_model_failure_has_empty_checks() {
+        let err = RunError::ModelFailed {
+            group_key: "discord:c1:1".into(),
+        };
+        assert_eq!(
+            failure_line(&err),
+            Some("failed group=discord:c1:1 checks=".to_owned())
+        );
+    }
+
+    #[test]
+    fn failure_line_is_none_for_other_errors() {
+        assert_eq!(failure_line(&RunError::ModelStopped), None);
+    }
+
+    #[test]
+    fn report_line_prints_counts_and_range() {
+        let report = RunReport {
+            groups: 2,
+            notes_written: 1,
+            groups_skipped: 0,
+            deletions_applied: 3,
+            orphaned: 1,
+            from_seq: Some(5),
+            to_seq: Some(9),
+        };
+        assert_eq!(
+            report_line(&report),
+            "ok groups=2 notes=1 skipped=0 deletions=3 orphaned=1 seq=5..9"
+        );
+    }
+
+    #[test]
+    fn report_line_for_empty_input_says_nothing_to_do() {
+        assert_eq!(report_line(&RunReport::default()), "ok nothing to do");
+    }
+}
