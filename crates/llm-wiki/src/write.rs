@@ -5,11 +5,13 @@
 //! way. Each note is written to a temporary file in the same folder, then renamed over the target.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::generate::ProposedNote;
+use crate::validate::windows_unsafe_name;
 
 /// Why notes could not be written. No variant carries note text.
 #[derive(Debug, thiserror::Error)]
@@ -59,8 +61,14 @@ pub fn write_notes(wiki_root: &Path, notes: &[ProposedNote]) -> Result<Vec<PathB
     Ok(written)
 }
 
+/// Counts the temporary files of this process, so each name is used once.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Writes `bytes` to `path` through a temporary file in the same folder, then renames it.
 /// Creates missing parent folders. The temporary name starts with `.`, so the index skips it.
+///
+/// The temporary file is created with `create_new`. A file or link that already has its name is
+/// an error, and it is never written through. The name holds the process id and a counter.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
@@ -71,13 +79,23 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .to_string_lossy()
         .into_owned();
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{name}.tmp"));
-    if let Err(err) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)) {
-        // Best effort: the temporary file may not exist, and the original error is what matters.
+    let tmp = dir.join(temp_name(&name));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = file.write_all(bytes).and_then(|()| {
+        drop(file);
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        // Best effort: the original error is what matters. The file was created by this call.
         let _ = fs::remove_file(&tmp);
-        return Err(err);
     }
-    Ok(())
+    result
+}
+
+/// A temporary file name for `name`: `.<name>.<process id>.<counter>.tmp`.
+fn temp_name(name: &str) -> String {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.{}.{n}.tmp", std::process::id())
 }
 
 /// Accepts only `notes/<type>/<file>.md` with plain names. Returns the path as a relative `PathBuf`.
@@ -96,7 +114,8 @@ fn safe_rel_path(raw: &str) -> Result<PathBuf, WriteError> {
         let plain = !part.is_empty()
             && !part.starts_with('.')
             && !part.contains(':')
-            && !part.chars().any(char::is_control);
+            && !part.chars().any(char::is_control)
+            && !windows_unsafe_name(part);
         if !plain {
             return Err(unsafe_path());
         }
@@ -218,6 +237,62 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, WriteError::DuplicatePath { .. }));
         assert!(!dir.path().join("notes").exists());
+    }
+
+    #[test]
+    fn windows_device_and_trailing_names_are_refused() {
+        for bad in [
+            "notes/con/2026-03-01-a.md",
+            "notes/nul/2026-03-01-a.md",
+            "notes/topic./2026-03-01-a.md",
+            "notes/topic/2026-03-01-a.md.",
+            "notes/topic/2026-03-01-a.md ",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let err = write_notes(dir.path(), &[note(bad, "x\n")]).unwrap_err();
+            assert!(
+                matches!(err, WriteError::UnsafePath { .. }),
+                "{bad:?} should be unsafe, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn temp_names_differ_for_each_write() {
+        let first = temp_name("a.md");
+        let second = temp_name("a.md");
+        assert_ne!(first, second);
+        assert!(first.starts_with(".a.md.") && first.ends_with(".tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_link_at_the_old_fixed_temp_name_is_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("victim.txt");
+        fs::create_dir_all(dir.path().join("notes/topic")).expect("mkdir");
+        std::os::unix::fs::symlink(&target, dir.path().join("notes/topic/.a.md.tmp"))
+            .expect("link");
+        write_notes(dir.path(), &[note("notes/topic/a.md", "new\n")]).expect("write");
+        assert!(!target.exists(), "the link target must not be written");
+        let text = fs::read_to_string(dir.path().join("notes/topic/a.md")).expect("read");
+        assert_eq!(text, "new\n");
+    }
+
+    #[test]
+    fn failed_rename_removes_the_temporary_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A folder at the target path makes the rename fail.
+        fs::create_dir_all(dir.path().join("notes/topic/a.md")).expect("mkdir");
+        let err = write_atomic(&dir.path().join("notes/topic/a.md"), b"x\n");
+        assert!(err.is_err());
+        let leftovers: Vec<String> = fs::read_dir(dir.path().join("notes/topic"))
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[cfg(unix)]

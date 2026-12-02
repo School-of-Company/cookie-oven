@@ -240,6 +240,19 @@ fn check_path(
         out.push(violation(1, "file name does not end with .md"));
         return None;
     };
+    if windows_unsafe_name(folder) || windows_unsafe_name(file) {
+        out.push(violation(1, "path has a name that Windows does not allow"));
+    }
+    if ctx
+        .wiki_paths
+        .iter()
+        .any(|other| other != rel_path && other.eq_ignore_ascii_case(rel_path))
+    {
+        out.push(violation(
+            1,
+            "path differs from a note in the wiki only in letter case",
+        ));
+    }
     check_stem_format(stem, out);
     for (label, map) in [
         ("the wiki", ctx.existing_stems),
@@ -253,6 +266,19 @@ fn check_path(
         }
     }
     Some((*folder).to_owned())
+}
+
+/// Device names that Windows reserves. They are refused with or without an extension.
+const WINDOWS_RESERVED: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// True for a folder or file name that Windows does not allow: a reserved device name before the
+/// first dot (case ignored), or a name that ends in a dot or a space. Pure.
+pub(crate) fn windows_unsafe_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    WINDOWS_RESERVED.contains(&base.as_str()) || name.ends_with('.') || name.ends_with(' ')
 }
 
 /// Check 1 for the file name shape: `YYYY-MM-DD-<slug>`, slug of lowercase ASCII, digits and `-`.
@@ -1393,6 +1419,91 @@ mod tests {
         let text = text.replace(old, new);
         let violations = check_with(TOPIC_PATH, &text);
         assert_eq!(checks(&violations), vec![12]);
+    }
+
+    /// Runs only the path part of check 1, with `wiki` as the paths already in the wiki.
+    fn path_violations(rel_path: &str, wiki: &[&str]) -> Vec<Violation> {
+        let sources = all_sources();
+        let existing = StemMap::new();
+        let batch = StemMap::new();
+        let no_facts = FactMap::new();
+        let no_notes = ExistingNotes::new();
+        let wiki_paths: BTreeSet<String> = wiki.iter().map(|p| (*p).to_owned()).collect();
+        let no_deleted = HashSet::new();
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &existing,
+            batch_stems: &batch,
+            existing_facts: &no_facts,
+            batch_facts: &no_facts,
+            updatable_notes: &no_notes,
+            wiki_paths: &wiki_paths,
+            deleted_sources: &no_deleted,
+        };
+        let mut out = Vec::new();
+        check_path(rel_path, &ctx, &mut out);
+        out
+    }
+
+    #[test]
+    fn windows_reserved_names_are_refused_with_or_without_extension() {
+        for bad in [
+            "con", "CON", "com9", "lpt1", "aux.txt", "nul.x.md", "Prn.log",
+        ] {
+            assert!(windows_unsafe_name(bad), "{bad}");
+        }
+        for ok in [
+            "console",
+            "com10",
+            "lpt0",
+            "nul2",
+            "topic",
+            "2026-11-03-con",
+        ] {
+            assert!(!windows_unsafe_name(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn names_ending_in_dot_or_space_are_refused() {
+        assert!(windows_unsafe_name("topic."));
+        assert!(windows_unsafe_name("topic "));
+        assert!(!windows_unsafe_name("topic"));
+    }
+
+    #[test]
+    fn reserved_folder_name_is_check_1() {
+        let out = path_violations("notes/con/2026-11-03-a.md", &[]);
+        assert_eq!(checks(&out), vec![1]);
+    }
+
+    #[test]
+    fn folder_name_ending_in_dot_is_check_1() {
+        let out = path_violations("notes/topic./2026-11-03-a.md", &[]);
+        assert_eq!(checks(&out), vec![1]);
+    }
+
+    #[test]
+    fn path_that_differs_from_a_wiki_path_only_in_case_is_check_1() {
+        let out = path_violations(
+            "notes/Topic/2026-11-03-a.md",
+            &["notes/topic/2026-11-03-a.md"],
+        );
+        assert_eq!(checks(&out), vec![1]);
+    }
+
+    #[test]
+    fn same_path_as_a_wiki_path_is_not_a_case_clash() {
+        let out = path_violations(
+            "notes/topic/2026-11-03-a.md",
+            &["notes/topic/2026-11-03-a.md"],
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn plain_path_has_no_path_violation() {
+        assert!(path_violations("notes/topic/2026-11-03-console.md", &[]).is_empty());
     }
 
     /// Checks one note with facts given, so check 6 cross-rules run. The keys of `existing` and
