@@ -4,7 +4,7 @@
 //! with normal names only. No `..`, no absolute path, no hidden name, and no symbolic link on the
 //! way. Each note is written to a temporary file in the same folder, then renamed over the target.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,9 +33,27 @@ pub enum WriteError {
 
 /// Writes every note under `wiki_root`. Returns the written paths, relative to `wiki_root`.
 ///
-/// All paths are checked first. If one is unsafe, no file is touched. An existing file at the
-/// same path is replaced.
+/// All paths are checked first (see [`check_notes`]). If one is unsafe, no file is touched. An
+/// existing file at the same path is replaced.
 pub fn write_notes(wiki_root: &Path, notes: &[ProposedNote]) -> Result<Vec<PathBuf>, WriteError> {
+    let targets = check_notes(wiki_root, notes)?;
+    let mut pending = Pending::default();
+    for (note, rel) in notes.iter().zip(&targets) {
+        pending.insert(rel.clone(), note.content.clone());
+    }
+    pending.write_all(wiki_root, |path, source| WriteError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(targets)
+}
+
+/// Checks the paths of `notes` without writing anything. Returns the relative paths, in order.
+/// Refuses unsafe paths, a symbolic link on the way, and two notes with one path.
+pub(crate) fn check_notes(
+    wiki_root: &Path,
+    notes: &[ProposedNote],
+) -> Result<Vec<PathBuf>, WriteError> {
     let mut seen = HashSet::new();
     let mut targets = Vec::with_capacity(notes.len());
     for note in notes {
@@ -48,17 +66,51 @@ pub fn write_notes(wiki_root: &Path, notes: &[ProposedNote]) -> Result<Vec<PathB
         }
         targets.push(rel);
     }
-    let mut written = Vec::with_capacity(targets.len());
-    for (note, rel) in notes.iter().zip(targets) {
-        write_atomic(&wiki_root.join(&rel), note.content.as_bytes()).map_err(|source| {
-            WriteError::Io {
-                path: rel.clone(),
-                source,
-            }
-        })?;
-        written.push(rel);
+    Ok(targets)
+}
+
+/// The new text of every file that one run changes, by path relative to the wiki folder.
+///
+/// A run plans all its changes here first. Each planning step reads the text that the earlier
+/// steps left, so the steps still apply one after another. Nothing is written until
+/// [`Pending::write_all`] runs, after every step has passed.
+#[derive(Debug, Default)]
+pub(crate) struct Pending {
+    files: BTreeMap<PathBuf, String>,
+}
+
+impl Pending {
+    /// Sets the new text of `rel`. A later call for the same path replaces the text.
+    pub(crate) fn insert(&mut self, rel: PathBuf, text: String) {
+        self.files.insert(rel, text);
     }
-    Ok(written)
+
+    /// The text that `rel` has now: the planned text, or the file on disk when nothing is planned.
+    pub(crate) fn read(&self, wiki_root: &Path, rel: &Path) -> io::Result<String> {
+        match self.files.get(rel) {
+            Some(text) => Ok(text.clone()),
+            None => fs::read_to_string(wiki_root.join(rel)),
+        }
+    }
+
+    /// The planned text of `rel`, if a step planned one.
+    pub(crate) fn get(&self, rel: &Path) -> Option<&str> {
+        self.files.get(rel).map(String::as_str)
+    }
+
+    /// Writes every planned file. `err` turns the I/O error of one file into the caller's error.
+    /// Files written before a failure stay written.
+    pub(crate) fn write_all<E>(
+        &self,
+        wiki_root: &Path,
+        err: impl Fn(&Path, io::Error) -> E,
+    ) -> Result<(), E> {
+        for (rel, text) in &self.files {
+            write_atomic(&wiki_root.join(rel), text.as_bytes())
+                .map_err(|source| err(rel, source))?;
+        }
+        Ok(())
+    }
 }
 
 /// Counts the temporary files of this process, so each name is used once.

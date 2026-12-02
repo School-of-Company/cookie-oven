@@ -17,31 +17,32 @@
 //! reads the same input again. It rewrites the same note paths when the model proposes them,
 //! which replaces the partial files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 
 use llm_verify::SourceId;
 
-use crate::deletions::{DeletionError, apply_deletions};
-use crate::edits::{EditError, apply_edits, index_without_paths};
+use crate::deletions::{DeletionError, plan_deletions};
+use crate::edits::{EditError, index_without_paths, plan_edits};
 use crate::generate::{
     GenerateConfig, GenerateError, GroupOutcome, GroupScope, ProposedNote, RunContext,
     generate_group, stem_of,
 };
 use crate::gitops::{GitError, commit_wiki};
 use crate::group::{Batch, Group, GroupConfig, group};
-use crate::index::{ScanError, WikiIndex};
+use crate::index::{ScanError, WikiIndex, note_meta};
 use crate::input::{ChangeRecord, ChangeSource, InputError};
 use crate::lock::{LockError, RunLock};
 use crate::model::NoteModel;
+use crate::note::parse_note;
 use crate::prompt::civil_from_days;
 use crate::runs::{ErrorKind, Outcome, RunSummary, Runs, RunsError};
 use crate::state::{StateError, read_last_seq};
-use crate::supersede::{SupersedeError, apply_supersessions, supersede_text};
+use crate::supersede::{SupersedeError, plan_disk_supersessions, supersede_text};
 use crate::tools::SkipReason;
 use crate::validate::{Violation, facts_of};
-use crate::write::{WriteError, write_notes};
+use crate::write::{Pending, WriteError, check_notes};
 
 /// Default number of change records read in one run.
 pub const DEFAULT_INPUT_LIMIT: usize = 500;
@@ -196,19 +197,53 @@ async fn execute<S: ChangeSource, M: NoteModel>(
 
     let mut generate_cfg = cfg.generate.clone();
     generate_cfg.index_limit = cfg.index_limit;
-    // Order: generate every group, write the notes, apply deletions, supersessions and edit
-    // marks, then commit. `generate_all` returns an error before any write when a group fails.
-    let (mut notes, skips) = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
+    // Order: generate every group, plan the notes, deletions, supersessions and edit marks, write
+    // all planned files, then commit. Every planning step runs before the first file is written,
+    // so a failing step leaves the wiki folder as it was.
+    let Generated {
+        mut notes,
+        skips,
+        writers,
+    } = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
     let (superseded_in_batch, disk_pairs) = plan_supersessions(&mut notes, &index, &cfg.today)?;
 
-    let written = write_notes(&cfg.wiki_root, &notes)?;
-    let deletion = apply_deletions(&cfg.wiki_root, &index, &batch.deletions, &cfg.today)?;
-    let supersession = apply_supersessions(&cfg.wiki_root, &disk_pairs, &cfg.today)?;
+    let written = check_notes(&cfg.wiki_root, &notes)?;
+    let mut pending = Pending::default();
+    for (note, rel) in notes.iter().zip(&written) {
+        pending.insert(rel.clone(), note.content.clone());
+    }
+    let deletion = plan_deletions(
+        &cfg.wiki_root,
+        &index,
+        &batch.deletions,
+        &cfg.today,
+        &mut pending,
+    )?;
+    let supersession =
+        plan_disk_supersessions(&cfg.wiki_root, &disk_pairs, &cfg.today, &mut pending)?;
     let superseded = superseded_in_batch + supersession.edited.len() as u64;
-    // The model saw the edited messages when it wrote a note now. Those notes are not flagged.
-    let written_paths: BTreeSet<PathBuf> = written.iter().cloned().collect();
-    let edit_index = index_without_paths(&index, &written_paths);
-    let edits = apply_edits(&cfg.wiki_root, &edit_index, &edited, &cfg.today)?;
+    // The writer of a note saw the edited messages of its own group. The edit step marks the rest.
+    let written_notes: Vec<WrittenNote> = notes
+        .iter()
+        .zip(&written)
+        .map(|(note, rel)| WrittenNote {
+            path: rel.clone(),
+            text: pending.get(rel).unwrap_or_default().to_owned(),
+            seen: writers.get(&note.path).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let edit_index = index_for_edits(&index, &written_notes);
+    let edits = plan_edits(
+        &cfg.wiki_root,
+        &edit_index,
+        &edited,
+        &cfg.today,
+        &mut pending,
+    )?;
+    pending.write_all(&cfg.wiki_root, |path, source| WriteError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let flagged = flagged_paths(&deletion.partial, &edits.flagged);
 
     let paths = collect_commit_paths(
@@ -344,7 +379,7 @@ async fn generate_all<M: NoteModel>(
     batch: &Batch,
     index: &WikiIndex,
     generate_cfg: &GenerateConfig,
-) -> Result<(Vec<ProposedNote>, Vec<(String, SkipReason)>), RunError> {
+) -> Result<Generated, RunError> {
     let mut ctx = RunContext::default();
     let deleted: HashSet<SourceId> = batch.deletions.iter().cloned().collect();
     let scope = GroupScope {
@@ -354,18 +389,21 @@ async fn generate_all<M: NoteModel>(
     };
     let mut notes: Vec<ProposedNote> = Vec::new();
     let mut skips: Vec<(String, SkipReason)> = Vec::new();
+    let mut writers: HashMap<String, HashSet<SourceId>> = HashMap::new();
     for group in &batch.groups {
         let key = group_key(group);
         match generate_group(model, &cfg.claude_md, group, &scope, &ctx, generate_cfg).await {
             Ok(GroupOutcome::Notes(found)) => {
+                let group_edited: HashSet<SourceId> =
+                    edited_source_ids(&group.records).into_iter().collect();
                 for note in found {
-                    // A later group that proposes the same path replaces the earlier note.
+                    // Check 1 refuses a later proposal to this path, so no note is replaced here.
                     ctx.extra_stems
                         .insert(stem_of(&note.path), note.path.clone());
                     if let Some(facts) = facts_of(&note.content) {
                         ctx.extra_facts.insert(stem_of(&note.path), facts);
                     }
-                    notes.retain(|n| n.path != note.path);
+                    writers.insert(note.path.clone(), group_edited.clone());
                     notes.push(note);
                 }
             }
@@ -384,7 +422,50 @@ async fn generate_all<M: NoteModel>(
             }
         }
     }
-    Ok((notes, skips))
+    Ok(Generated {
+        notes,
+        skips,
+        writers,
+    })
+}
+
+/// What [`generate_all`] returns.
+struct Generated {
+    notes: Vec<ProposedNote>,
+    skips: Vec<(String, SkipReason)>,
+    /// For each note path: the edited source ids that the group which wrote the note held.
+    writers: HashMap<String, HashSet<SourceId>>,
+}
+
+/// A note that this run writes: its path, its text after every planning step, and the edited
+/// source ids its writer group held.
+struct WrittenNote {
+    path: PathBuf,
+    text: String,
+    seen: HashSet<SourceId>,
+}
+
+/// The index that the edit step reads. Notes that this run writes are read from their final text.
+/// Only the edited sources that their writer did not see stay as their sources, so the edit mark
+/// is still added when a note cites an edit its writer never saw. Other notes come from `index`.
+fn index_for_edits(index: &WikiIndex, written: &[WrittenNote]) -> WikiIndex {
+    let paths: BTreeSet<PathBuf> = written.iter().map(|note| note.path.clone()).collect();
+    let mut out = index_without_paths(index, &paths);
+    for note in written {
+        let Ok(parsed) = parse_note(&note.text) else {
+            continue;
+        };
+        let rel = note.path.to_string_lossy().replace('\\', "/");
+        let stem = note
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut meta = note_meta(rel, stem, &parsed);
+        meta.sources.retain(|id| !note.seen.contains(id));
+        out.notes.push(meta);
+    }
+    out
 }
 
 /// `<source>:<channel_id>:<first seq>`. The first seq is the smallest `seq` in the group.
@@ -492,6 +573,7 @@ mod tests {
 
     use super::*;
     // GroupKey is not imported in the parent module, so import it here.
+    use crate::deletions::SourceNotes;
     use crate::group::GroupKey;
 
     // Path helper for the pure path tests.
@@ -529,6 +611,54 @@ mod tests {
             today: "2026-12-02".to_owned(),
             clock: || "2026-12-02T00:00:00Z".to_owned(),
         }
+    }
+
+    /// A note text that cites `discord:2`, with `status: active`.
+    const CITES_2: &str = "---\ntitle: a\ntype: topic\nstatus: active\nsource: [discord:2]\nupdated: 2026-03-01\n---\n# 본문\n";
+
+    fn written_note(seen: &[&str]) -> WrittenNote {
+        WrittenNote {
+            path: p("notes/topic/2026-03-01-a.md"),
+            text: CITES_2.to_owned(),
+            seen: seen
+                .iter()
+                .map(|raw| SourceId::parse(raw).expect("id"))
+                .collect(),
+        }
+    }
+
+    fn index_with_old_note() -> WikiIndex {
+        let parsed = parse_note(CITES_2).expect("parse");
+        WikiIndex {
+            notes: vec![note_meta(
+                "notes/topic/2026-03-01-a.md".to_owned(),
+                "2026-03-01-a".to_owned(),
+                &parsed,
+            )],
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn note_written_by_a_group_that_did_not_see_the_edit_is_still_marked() {
+        // The writer group did not hold the edited discord:2, so the note keeps it as a source.
+        let out = index_for_edits(&index_with_old_note(), &[written_note(&[])]);
+        let cited = SourceNotes::from_index(&out);
+        assert_eq!(
+            cited.paths_for(&SourceId::parse("discord:2").expect("id")),
+            ["notes/topic/2026-03-01-a.md".to_owned()]
+        );
+    }
+
+    #[test]
+    fn note_written_by_a_group_that_saw_the_edit_is_not_marked() {
+        let out = index_for_edits(&index_with_old_note(), &[written_note(&["discord:2"])]);
+        let cited = SourceNotes::from_index(&out);
+        assert!(
+            cited
+                .paths_for(&SourceId::parse("discord:2").expect("id"))
+                .is_empty()
+        );
     }
 
     #[test]

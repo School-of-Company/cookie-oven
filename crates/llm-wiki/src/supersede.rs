@@ -15,7 +15,7 @@ use serde_yaml_ng::{Mapping, Value};
 use crate::deletions::is_date;
 use crate::frontmatter_edit::{closing_index, set_top_key};
 use crate::note::{NoteParseError, parse_note};
-use crate::write::write_atomic;
+use crate::write::Pending;
 
 const KEY_STATUS: &str = "status";
 const KEY_SUPERSEDED_BY: &str = "superseded_by";
@@ -88,6 +88,24 @@ pub fn apply_supersessions(
     pairs: &[(PathBuf, String)],
     today: &str,
 ) -> Result<SupersedeReport, SupersedeError> {
+    let mut pending = Pending::default();
+    let report = plan_disk_supersessions(wiki_root, pairs, today, &mut pending)?;
+    pending.write_all(wiki_root, |path, source| SupersedeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(report)
+}
+
+/// Plans the supersessions of old notes on disk. Writes nothing: the new texts go to `pending`.
+///
+/// Each old note is read from `pending` when an earlier step planned it, and from disk otherwise.
+pub(crate) fn plan_disk_supersessions(
+    wiki_root: &Path,
+    pairs: &[(PathBuf, String)],
+    today: &str,
+    pending: &mut Pending,
+) -> Result<SupersedeReport, SupersedeError> {
     if !is_date(today) {
         return Err(SupersedeError::InvalidDate);
     }
@@ -102,8 +120,9 @@ pub fn apply_supersessions(
 
     let mut planned: Vec<(PathBuf, String)> = Vec::new();
     for (rel, new_stem) in wanted {
-        let text =
-            std::fs::read_to_string(wiki_root.join(rel)).map_err(|source| SupersedeError::Io {
+        let text = pending
+            .read(wiki_root, rel)
+            .map_err(|source| SupersedeError::Io {
                 path: rel.to_path_buf(),
                 source,
             })?;
@@ -116,12 +135,7 @@ pub fn apply_supersessions(
 
     let mut report = SupersedeReport::default();
     for (rel, text) in planned {
-        write_atomic(&wiki_root.join(&rel), text.as_bytes()).map_err(|source| {
-            SupersedeError::Io {
-                path: rel.clone(),
-                source,
-            }
-        })?;
+        pending.insert(rel.clone(), text);
         report.edited.push(rel);
     }
     Ok(report)

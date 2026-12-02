@@ -23,7 +23,7 @@ use crate::frontmatter_edit::{
 };
 use crate::index::WikiIndex;
 use crate::note::{NoteParseError, parse_note};
-use crate::write::write_atomic;
+use crate::write::Pending;
 
 const KEY_SOURCE: &str = "source";
 pub(crate) const KEY_STATUS: &str = "status";
@@ -112,6 +112,26 @@ pub fn apply_deletions(
     deleted: &[SourceId],
     today: &str,
 ) -> Result<DeletionReport, DeletionError> {
+    let mut pending = Pending::default();
+    let report = plan_deletions(wiki_root, index, deleted, today, &mut pending)?;
+    pending.write_all(wiki_root, |path, source| DeletionError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(report)
+}
+
+/// Plans the removal of every id in `deleted`. Writes nothing: the new texts go to `pending`.
+///
+/// Every note is read (from `pending` when an earlier step planned it) and edited in memory. A
+/// failing note returns its error before `pending` changes. The caller writes `pending` later.
+pub(crate) fn plan_deletions(
+    wiki_root: &Path,
+    index: &WikiIndex,
+    deleted: &[SourceId],
+    today: &str,
+    pending: &mut Pending,
+) -> Result<DeletionReport, DeletionError> {
     if !is_date(today) {
         return Err(DeletionError::InvalidDate);
     }
@@ -126,8 +146,9 @@ pub fn apply_deletions(
     let mut planned = Vec::with_capacity(targets.len());
     for (rel, removed) in &targets {
         let rel = PathBuf::from(rel);
-        let text =
-            std::fs::read_to_string(wiki_root.join(&rel)).map_err(|source| DeletionError::Io {
+        let text = pending
+            .read(wiki_root, &rel)
+            .map_err(|source| DeletionError::Io {
                 path: rel.clone(),
                 source,
             })?;
@@ -138,12 +159,7 @@ pub fn apply_deletions(
     let mut report = DeletionReport::default();
     for (rel, edit) in planned {
         if let Some(text) = edit.text {
-            write_atomic(&wiki_root.join(&rel), text.as_bytes()).map_err(|source| {
-                DeletionError::Io {
-                    path: rel.clone(),
-                    source,
-                }
-            })?;
+            pending.insert(rel.clone(), text);
             report.edited.push(rel.clone());
         }
         if edit.orphaned {
@@ -408,6 +424,28 @@ mod tests {
     }
 
     const BLOCK: &str = "---\ntitle: a\ntype: topic\nstatus: active\nsource:\n  - discord:1\n  - discord:2\nupdated: 2026-03-01\n---\n# 본문\n";
+
+    #[test]
+    fn layout_error_in_one_note_plans_nothing() {
+        // Both notes cite discord:1. Note B then gets a flow list with a comment after `]`, which
+        // this module does not edit. The plan fails, and note A is not planned into `pending`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        const PATH_B: &str = "notes/topic/2026-03-02-b.md";
+        write(dir.path(), PATH, BLOCK);
+        write(dir.path(), PATH_B, BLOCK);
+        let index = WikiIndex::scan(dir.path()).expect("scan");
+        write(
+            dir.path(),
+            PATH_B,
+            "---\ntitle: b\ntype: topic\nstatus: active\nsource: [discord:1] # 메모\nupdated: 2026-03-01\n---\n# 본문\n",
+        );
+        let mut pending = Pending::default();
+        let err = plan_deletions(dir.path(), &index, &[id("discord:1")], TODAY, &mut pending)
+            .unwrap_err();
+        assert!(matches!(err, DeletionError::Layout { .. }), "{err:?}");
+        assert!(pending.get(Path::new(PATH)).is_none());
+        assert_eq!(read(&dir), BLOCK);
+    }
 
     #[test]
     fn block_item_is_removed_and_note_becomes_draft_with_partial_line() {

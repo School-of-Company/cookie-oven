@@ -21,7 +21,7 @@ use crate::deletions::{
 use crate::frontmatter_edit::{carries_line, closing_index, set_top_key};
 use crate::index::WikiIndex;
 use crate::note::{NoteParseError, parse_note};
-use crate::write::write_atomic;
+use crate::write::Pending;
 
 /// Marker line added once to the body of a note that cites an edited source.
 pub const EDITED_LINE: &str = "> 출처 일부가 수정되어 재검토가 필요합니다.";
@@ -93,6 +93,24 @@ pub fn apply_edits(
     edited: &[SourceId],
     today: &str,
 ) -> Result<EditReport, EditError> {
+    let mut pending = Pending::default();
+    let report = plan_edits(wiki_root, index, edited, today, &mut pending)?;
+    pending.write_all(wiki_root, |path, source| EditError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(report)
+}
+
+/// Plans the edit marks for every note in `index` that cites one of `edited`. Writes nothing: the
+/// new texts go to `pending`. Each note is read from `pending` when an earlier step planned it.
+pub(crate) fn plan_edits(
+    wiki_root: &Path,
+    index: &WikiIndex,
+    edited: &[SourceId],
+    today: &str,
+    pending: &mut Pending,
+) -> Result<EditReport, EditError> {
     if !is_date(today) {
         return Err(EditError::InvalidDate);
     }
@@ -107,8 +125,9 @@ pub fn apply_edits(
     let mut planned = Vec::with_capacity(targets.len());
     for (rel, ids) in &targets {
         let rel = PathBuf::from(rel);
-        let text =
-            std::fs::read_to_string(wiki_root.join(&rel)).map_err(|source| EditError::Io {
+        let text = pending
+            .read(wiki_root, &rel)
+            .map_err(|source| EditError::Io {
                 path: rel.clone(),
                 source,
             })?;
@@ -127,14 +146,7 @@ pub fn apply_edits(
         match plan {
             Planned::Skip => continue,
             Planned::Marked => {}
-            Planned::Write(text) => {
-                write_atomic(&wiki_root.join(&rel), text.as_bytes()).map_err(|source| {
-                    EditError::Io {
-                        path: rel.clone(),
-                        source,
-                    }
-                })?;
-            }
+            Planned::Write(text) => pending.insert(rel.clone(), text),
         }
         report.flagged.push(rel);
     }

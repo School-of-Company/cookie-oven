@@ -267,7 +267,7 @@ fn mark_duplicate_stems(index: &mut WikiIndex) {
     }
 }
 
-fn note_meta(path: String, file_stem: String, parsed: &ParsedNote) -> NoteMeta {
+pub(crate) fn note_meta(path: String, file_stem: String, parsed: &ParsedNote) -> NoteMeta {
     let fm = &parsed.frontmatter;
     NoteMeta {
         path,
