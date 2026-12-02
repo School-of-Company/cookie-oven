@@ -9,6 +9,7 @@
 
 pub mod deletions;
 pub mod generate;
+pub mod gitops;
 pub mod group;
 pub mod index;
 pub mod input;
@@ -21,6 +22,7 @@ pub mod validate;
 pub mod write;
 
 pub use deletions::{DeletionError, DeletionReport, SourceNotes, apply_deletions};
+pub use gitops::{CommitInfo, GitError, commit_wiki};
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
 pub use index::{NoteMeta, ScanError, ScanErrorKind, SourceSet, StemMap, WikiIndex};
 pub use input::{ChangeRecord, ChangeSource, InputError, JsonlFileSource};
