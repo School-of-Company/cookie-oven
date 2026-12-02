@@ -5,6 +5,7 @@ type: meeting
 status: active
 source:
   - notion:00000000-0000-4000-8000-000000000003
+  - notion:00000000-0000-4000-8000-000000000001   # 대체한 이전 회의(5.2절). 본문의 "이전 결정을 대체함" 에 쓴 출처 ID 이다
 code_paths: []
 tags: []
 visibility: team
