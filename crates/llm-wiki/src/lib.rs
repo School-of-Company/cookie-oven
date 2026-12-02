@@ -8,6 +8,7 @@
 //! a new note against the rules in `CLAUDE.md` ([`validate`]).
 
 pub mod deletions;
+pub mod frontmatter_edit;
 pub mod generate;
 pub mod gitops;
 pub mod group;

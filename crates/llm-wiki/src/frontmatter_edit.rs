@@ -1,0 +1,60 @@
+//! Line-based edits of a note's frontmatter, shared by the deletion and supersession steps.
+//!
+//! These helpers change single `key: value` lines. They never parse and write the whole YAML
+//! again, so every other byte of the note stays as it was.
+
+/// Index of the line that closes the frontmatter, or `None`.
+pub(crate) fn closing_index(lines: &[String]) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| matches!(line.trim_end(), "---" | "..."))
+        .map(|(i, _)| i)
+}
+
+/// Index of a top-level `key:` line before `close`. Indented lines are not top-level.
+pub(crate) fn top_key_index(lines: &[String], close: usize, key: &str) -> Option<usize> {
+    (1..close).find(|&i| {
+        lines[i]
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+/// Sets a top-level key to `value`, replacing its line or adding one before the closing line.
+/// Returns the new index of the closing line.
+pub(crate) fn set_top_key(
+    lines: &mut Vec<String>,
+    close: usize,
+    key: &str,
+    value: &str,
+    eol: &str,
+) -> usize {
+    match top_key_index(lines, close, key) {
+        Some(at) => {
+            let ending = line_ending(&lines[at], eol).to_owned();
+            lines[at] = format!("{key}: {value}{ending}");
+            close
+        }
+        None => {
+            lines.insert(close, format!("{key}: {value}{eol}"));
+            close + 1
+        }
+    }
+}
+
+/// The line ending of `line`, or `fallback` when the line has none.
+pub(crate) fn line_ending<'a>(line: &str, fallback: &'a str) -> &'a str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn strip_eol(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use llm_verify::SourceId;
 use serde_yaml_ng::{Mapping, Value};
 
+use crate::frontmatter_edit::{closing_index, line_ending, set_top_key, strip_eol, top_key_index};
 use crate::index::WikiIndex;
 use crate::note::{NoteParseError, parse_note};
 use crate::write::write_atomic;
@@ -264,22 +265,6 @@ fn rewrite_source(
     Ok(())
 }
 
-/// Sets a top-level key to `value`, replacing its line or adding one before the closing line.
-/// Returns the new index of the closing line.
-fn set_top_key(lines: &mut Vec<String>, close: usize, key: &str, value: &str, eol: &str) -> usize {
-    match top_key_index(lines, close, key) {
-        Some(at) => {
-            let ending = line_ending(&lines[at], eol).to_owned();
-            lines[at] = format!("{key}: {value}{ending}");
-            close
-        }
-        None => {
-            lines.insert(close, format!("{key}: {value}{eol}"));
-            close + 1
-        }
-    }
-}
-
 /// Adds [`ORPHAN_LINE`] once at the end of the body. Earlier lines are not changed.
 fn append_orphan_line(lines: &mut Vec<String>, close: usize, eol: &str) {
     let body_start = close + 1;
@@ -296,25 +281,6 @@ fn append_orphan_line(lines: &mut Vec<String>, close: usize, eol: &str) {
         lines.push(eol.to_owned());
     }
     lines.push(format!("{ORPHAN_LINE}{eol}"));
-}
-
-/// Index of the line that closes the frontmatter, or `None`.
-fn closing_index(lines: &[String]) -> Option<usize> {
-    lines
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, line)| matches!(line.trim_end(), "---" | "..."))
-        .map(|(i, _)| i)
-}
-
-/// Index of a top-level `key:` line before `close`. Indented lines are not top-level.
-fn top_key_index(lines: &[String], close: usize, key: &str) -> Option<usize> {
-    (1..close).find(|&i| {
-        lines[i]
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with(':'))
-    })
 }
 
 fn is_item_line(line: &str) -> bool {
@@ -339,21 +305,6 @@ fn unquote(raw: &str) -> &str {
 
 fn is_removed(raw: &str, removed: &HashSet<SourceId>) -> bool {
     SourceId::parse(unquote(raw.trim())).is_some_and(|id| removed.contains(&id))
-}
-
-fn strip_eol(line: &str) -> &str {
-    line.trim_end_matches(['\r', '\n'])
-}
-
-/// The line ending of `line`, or `fallback` when the line has none.
-fn line_ending<'a>(line: &str, fallback: &'a str) -> &'a str {
-    if line.ends_with("\r\n") {
-        "\r\n"
-    } else if line.ends_with('\n') {
-        "\n"
-    } else {
-        fallback
-    }
 }
 
 fn source_ids(fm: &Mapping) -> Vec<SourceId> {
