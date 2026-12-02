@@ -750,7 +750,11 @@ mod tests {
     async fn skip_only_batch_commits_last_seq_alone() {
         let repo = new_repo();
         let runs_dir = tempfile::tempdir().expect("tempdir");
-        let skip = calls_reply(&[("c1", "skip_group", json!({"reason": "잡담"}).to_string())]);
+        let skip = calls_reply(&[(
+            "c1",
+            "skip_group",
+            json!({"reason": "chitchat"}).to_string(),
+        )]);
         let deps = open_deps(sample_records(), vec![skip], runs_dir.path());
 
         let report = run_once(&deps, &config(repo.path()))

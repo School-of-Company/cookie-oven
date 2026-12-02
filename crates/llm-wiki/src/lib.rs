@@ -45,4 +45,4 @@ pub use prompt::{build_system_prompt, render_group, render_index};
 pub use run::{
     DEFAULT_INPUT_LIMIT, RunConfig, RunDeps, RunError, RunReport, run_once, utc_date, utc_timestamp,
 };
-pub use tools::{Proposal, ProposalError, parse_proposal, tool_definitions};
+pub use tools::{Proposal, ProposalError, SkipReason, parse_proposal, tool_definitions};

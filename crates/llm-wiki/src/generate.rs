@@ -13,7 +13,7 @@ use crate::group::Group;
 use crate::index::{SourceSet, StemMap, WikiIndex};
 use crate::model::{ModelError, NoteModel};
 use crate::prompt::{DEFAULT_INDEX_LIMIT, build_system_prompt, render_group, render_index};
-use crate::tools::{Proposal, parse_proposal, tool_definitions};
+use crate::tools::{Proposal, SkipReason, parse_proposal, tool_definitions};
 use crate::validate::{ValidationContext, Violation, validate_note};
 
 /// Check number for rules that are about the response, not the note checklist in `CLAUDE.md`.
@@ -69,8 +69,8 @@ pub struct ProposedNote {
 pub enum GroupOutcome {
     /// Notes that passed every check. Never empty.
     Notes(Vec<ProposedNote>),
-    /// The model judged that nothing is worth a note. `reason` is at most 60 characters.
-    Skipped { reason: String },
+    /// The model judged that no note is written for this group. `reason` is one fixed value.
+    Skipped { reason: SkipReason },
 }
 
 /// Why generation for one group failed.
@@ -601,12 +601,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skip_group_returns_skipped_with_reason_cut_to_60_chars() {
-        let long = "가".repeat(70);
+    async fn skip_group_returns_skipped_with_its_reason() {
         let model = FakeModel::new(vec![calls_reply(&[(
             "c1",
             "skip_group",
-            json!({"reason": long}).to_string(),
+            json!({"reason": "chitchat"}).to_string(),
         )])]);
         let out = run(&model, &sample_group(), &GenerateConfig::default())
             .await
@@ -614,15 +613,53 @@ mod tests {
         assert_eq!(
             out,
             GroupOutcome::Skipped {
-                reason: "가".repeat(60)
+                reason: SkipReason::Chitchat
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_with_value_outside_the_list_is_rejected_then_retried() {
+        let free_text = calls_reply(&[(
+            "c1",
+            "skip_group",
+            json!({"reason": "잡담입니다"}).to_string(),
+        )]);
+        let model = FakeModel::new(vec![
+            free_text,
+            calls_reply(&[(
+                "c1",
+                "skip_group",
+                json!({"reason": "no_durable_info"}).to_string(),
+            )]),
+        ]);
+        let out = run(&model, &sample_group(), &GenerateConfig::default())
+            .await
+            .expect("second attempt passes");
+        assert_eq!(
+            out,
+            GroupOutcome::Skipped {
+                reason: SkipReason::NoDurableInfo
+            }
+        );
+        let reqs = model.requests();
+        assert_eq!(reqs.len(), 2);
+        let texts = tool_texts(&reqs[1]);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("점검 0") && !t.contains("잡담입니다"))
         );
     }
 
     #[tokio::test]
     async fn skip_mixed_with_write_is_rejected() {
         let mixed = calls_reply(&[
-            ("c1", "skip_group", json!({"reason": "잡담"}).to_string()),
+            (
+                "c1",
+                "skip_group",
+                json!({"reason": "chitchat"}).to_string(),
+            ),
             ("c2", "write_note", write_args(SAMPLE_PATH, SAMPLE_NOTE)),
         ]);
         let model = FakeModel::new(vec![mixed]);
