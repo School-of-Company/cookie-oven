@@ -12,10 +12,17 @@
 //!
 //! # Failure during step 5
 //!
-//! A write or the commit can fail after some files were already written. The run does not undo
-//! them: it runs no `git reset` and deletes no file. `last_seq` is not moved, so the next run
-//! reads the same input again. It rewrites the same note paths when the model proposes them,
-//! which replaces the partial files.
+//! - A write of planned files puts back the files it wrote in that call when a later file of the
+//!   same call fails. An old file gets its old text back, and a new file is removed. A file that
+//!   cannot be put back is named in the error. A write call that finished before the failure
+//!   stays written.
+//! - When the commit fails, the run unstages only the paths it staged in this run, with
+//!   `git reset -q -- <paths>`. It puts the old `last_seq` back. Nothing else is reset, and no
+//!   file is deleted for this.
+//! - When the commit was made before the failure (`HEAD` moved), nothing is undone. `last_seq`
+//!   keeps its new value.
+//!
+//! `last_seq` is not moved when the commit fails, so the next run reads the same input again.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
