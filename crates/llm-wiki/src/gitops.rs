@@ -1,20 +1,30 @@
 //! Commits written notes and the `last_seq` file in one git commit.
 //!
 //! Git is run with `std::process::Command` and an argument list. No shell is used.
-//! Only the subcommands in [`ALLOWED_GIT`] can run: `rev-parse`, `add`, `commit`, `status`.
-//! There is no `push`, `fetch`, `remote` or `reset` here, and nothing in this module sends data
-//! to another repository.
+//! Only the subcommands in [`ALLOWED_GIT`] can run: `rev-parse`, `add`, `commit`, `status` and
+//! `reset`. `reset` runs only in the form `reset -q -- <paths>` (see [`is_allowed_reset`]). It
+//! undoes the staging of one run after a failed commit. There is no `push`, `fetch` or `remote`
+//! here, and nothing in this module sends data to another repository.
+//! Every git run has a time limit ([`GIT_TIMEOUT`]).
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::state::{StateError, write_last_seq};
 use crate::write::write_atomic;
 
 /// The only git subcommands this module may run.
-pub const ALLOWED_GIT: [&str; 4] = ["rev-parse", "add", "commit", "status"];
+pub const ALLOWED_GIT: [&str; 5] = ["rev-parse", "add", "commit", "status", "reset"];
+
+/// Time limit for one git run. A run that has not ended by then is killed.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the caller checks whether a git run has ended.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// `last_seq` path relative to the wiki folder. Git paths use `/`.
 const STATE_FILE_REL: &str = ".llm-wiki/last_seq";
@@ -22,8 +32,9 @@ const STATE_FILE_REL: &str = ".llm-wiki/last_seq";
 /// Result of [`commit_wiki`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitInfo {
-    /// A commit was made. `hash` is the full commit id.
-    Committed { hash: String },
+    /// A commit was made. `hash` is the full commit id. It is `None` when git could not give the
+    /// id after the commit. The commit still stands.
+    Committed { hash: Option<String> },
     /// Nothing changed in the notes or in `last_seq`. No commit was made.
     Unchanged,
 }
@@ -34,7 +45,7 @@ pub enum GitError {
     /// The wiki folder is not the top of a git repository.
     #[error("wiki folder is not the root of a git repository")]
     NotARepo,
-    /// The first argument is not in [`ALLOWED_GIT`]. Nothing was run.
+    /// The git arguments are not allowed. Nothing was run.
     #[error("git subcommand is not allowed: {command}")]
     CommandNotAllowed { command: String },
     /// Git has no author name or email. Set them in the repository or in the user config.
@@ -52,6 +63,9 @@ pub enum GitError {
         command: &'static str,
         code: Option<i32>,
     },
+    /// A git command did not end within [`GIT_TIMEOUT`]. It was killed.
+    #[error("git {command} did not finish in time")]
+    Timeout { command: String },
     /// The `last_seq` file could not be written.
     #[error(transparent)]
     State(#[from] StateError),
@@ -62,6 +76,10 @@ pub enum GitError {
         #[source]
         source: io::Error,
     },
+    /// The paths of this run could not be unstaged after a failed commit. Check the git index
+    /// by hand before the next run.
+    #[error("staged paths could not be unstaged after a failed commit (exit code {code:?})")]
+    UnstageFailed { code: Option<i32> },
     /// git could not be started, or a file could not be read.
     #[error("cannot run git: {0}")]
     Io(#[from] io::Error),
@@ -70,8 +88,8 @@ pub enum GitError {
 /// Writes `last_seq`, stages `paths` and `last_seq`, and commits them with `message`.
 ///
 /// `paths` are relative to `wiki_root`. The commit is made only when the staged set changed.
-/// If the commit fails, the old `last_seq` value is put back. This keeps the file in step with
-/// the commits. Nothing is pushed.
+/// If the commit fails, this run unstages its paths and the old `last_seq` value is put back.
+/// Once the commit is made, nothing is undone. Nothing is pushed.
 pub fn commit_wiki(
     wiki_root: &Path,
     paths: &[PathBuf],
@@ -85,33 +103,95 @@ pub fn commit_wiki(
     if has_staged(wiki_root)? {
         return Err(GitError::StagedChanges);
     }
+    let staged = staged_paths(paths);
     let previous = read_previous_state(wiki_root)?;
     write_last_seq(wiki_root, last_seq)?;
-    match stage_and_commit(wiki_root, paths, message) {
+    match stage_and_commit(wiki_root, &staged, message) {
         Ok(info) => Ok(info),
-        Err(err) => {
-            restore_state(wiki_root, previous)?;
-            Err(err)
-        }
+        Err(err) => Err(roll_back(wiki_root, &staged, previous, err)),
     }
 }
 
-/// Runs `git <args>` in `wiki_root`. `args[0]` must be in [`ALLOWED_GIT`].
+/// The paths this run stages: the notes and `last_seq`, in git's `/` form.
+fn staged_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .chain(std::iter::once(STATE_FILE_REL.to_owned()))
+        .collect()
+}
+
+/// True for the one `reset` form this module runs: `reset -q -- <path>...` with at least one
+/// non-empty path. Pure: no git is run.
+pub fn is_allowed_reset(args: &[&str]) -> bool {
+    match args {
+        ["reset", "-q", "--", paths @ ..] => {
+            !paths.is_empty() && paths.iter().all(|path| !path.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Runs `git <args>` in `wiki_root`. `args[0]` must be in [`ALLOWED_GIT`]. `reset` must have the
+/// form checked by [`is_allowed_reset`].
 fn run_git(wiki_root: &Path, args: &[&str]) -> Result<Output, GitError> {
     let command = args.first().copied().unwrap_or("");
-    if !ALLOWED_GIT.contains(&command) {
+    let allowed = ALLOWED_GIT.contains(&command) && (command != "reset" || is_allowed_reset(args));
+    if !allowed {
         return Err(GitError::CommandNotAllowed {
             command: command.to_owned(),
         });
     }
-    let output = Command::new("git")
+    let mut process = Command::new("git");
+    process
         .args(args)
         .current_dir(wiki_root)
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .output()?;
-    Ok(output)
+        .env("GIT_LITERAL_PATHSPECS", "1");
+    run_limited(&mut process, GIT_TIMEOUT)?.ok_or_else(|| GitError::Timeout {
+        command: command.to_owned(),
+    })
+}
+
+/// Runs `command` with piped output. Returns `Ok(None)` when it has not ended within `limit`.
+/// The process is killed then, and its output is dropped.
+fn run_limited(command: &mut Command, limit: Duration) -> io::Result<Option<Output>> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            }));
+        }
+        if Instant::now() >= deadline {
+            // Killing the process closes its pipes, so the reader threads end on their own.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Reads a pipe to its end on another thread, so a full pipe cannot block the child.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
 }
 
 fn check_repo_root(wiki_root: &Path) -> Result<(), GitError> {
@@ -150,22 +230,23 @@ fn has_staged(wiki_root: &Path) -> Result<bool, GitError> {
     }))
 }
 
+/// Stages `staged` and commits. Errors before the commit are returned as they are. Nothing in
+/// here fails after the commit: a missing hash only leaves [`CommitInfo::Committed`] without one.
 fn stage_and_commit(
     wiki_root: &Path,
-    paths: &[PathBuf],
+    staged: &[String],
     message: &str,
 ) -> Result<CommitInfo, GitError> {
-    let mut add: Vec<String> = vec!["add".to_owned(), "--".to_owned()];
-    add.extend(paths.iter().map(|p| p.to_string_lossy().replace('\\', "/")));
-    add.push(STATE_FILE_REL.to_owned());
-    let add_refs: Vec<&str> = add.iter().map(String::as_str).collect();
-    let output = run_git(wiki_root, &add_refs)?;
+    let mut add: Vec<&str> = vec!["add", "--"];
+    add.extend(staged.iter().map(String::as_str));
+    let output = run_git(wiki_root, &add)?;
     check_success(&output, "add")?;
 
     if !has_staged(wiki_root)? {
         return Ok(CommitInfo::Unchanged);
     }
-    let output = run_git(wiki_root, &["commit", "-m", message])?;
+    // `--no-verify`: the hooks of the wiki repository do not run for this commit.
+    let output = run_git(wiki_root, &["commit", "--no-verify", "-m", message])?;
     if !output.status.success() {
         if is_identity_error(&output.stderr) {
             return Err(GitError::NoIdentity);
@@ -175,10 +256,50 @@ fn stage_and_commit(
             code: output.status.code(),
         });
     }
-    let output = run_git(wiki_root, &["rev-parse", "HEAD"])?;
-    check_success(&output, "rev-parse")?;
+    Ok(CommitInfo::Committed {
+        hash: head_hash(wiki_root),
+    })
+}
+
+/// The full id of `HEAD`, or `None` when git cannot give it.
+fn head_hash(wiki_root: &Path) -> Option<String> {
+    let output = run_git(wiki_root, &["rev-parse", "HEAD"]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    Ok(CommitInfo::Committed { hash })
+    (!hash.is_empty()).then_some(hash)
+}
+
+/// Undoes what this run did before a failed commit: unstages its paths and puts the old
+/// `last_seq` back. A failed undo is returned in place of `err`, because the repository or the
+/// state would then need a manual check.
+fn roll_back(
+    wiki_root: &Path,
+    staged: &[String],
+    previous: Option<Vec<u8>>,
+    err: GitError,
+) -> GitError {
+    let unstaged = unstage(wiki_root, staged);
+    let restored = restore_state(wiki_root, previous);
+    match (unstaged, restored) {
+        (Err(undo), _) | (Ok(()), Err(undo)) => undo,
+        (Ok(()), Ok(())) => err,
+    }
+}
+
+/// Runs `git reset -q -- <staged>`. Only the paths of this run are unstaged.
+fn unstage(wiki_root: &Path, staged: &[String]) -> Result<(), GitError> {
+    let mut reset: Vec<&str> = vec!["reset", "-q", "--"];
+    reset.extend(staged.iter().map(String::as_str));
+    let output = run_git(wiki_root, &reset)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::UnstageFailed {
+            code: output.status.code(),
+        })
+    }
 }
 
 fn check_success(output: &Output, command: &'static str) -> Result<(), GitError> {
@@ -276,7 +397,7 @@ mod tests {
         let paths = [PathBuf::from("notes/topic/2026-03-01-a.md")];
         let info = commit_wiki(dir.path(), &paths, 7, "feat: 테스트 커밋").expect("commit");
         let head = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
-        assert_eq!(info, CommitInfo::Committed { hash: head });
+        assert_eq!(info, CommitInfo::Committed { hash: Some(head) });
         assert_eq!(commit_count(dir.path()), 1);
         let files = git(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
         assert!(files.contains("notes/topic/2026-03-01-a.md"), "{files}");
@@ -369,17 +490,26 @@ mod tests {
         assert!(!dir.path().join(".llm-wiki").exists());
     }
 
-    #[cfg(unix)]
+    /// Makes every commit in `dir` fail: git must sign it with a program that does not exist.
+    fn make_commits_fail(dir: &Path) {
+        git(dir, &["config", "commit.gpgsign", "true"]);
+        git(
+            dir,
+            &["config", "gpg.program", "/nonexistent/llm-wiki-test-gpg"],
+        );
+    }
+
     #[test]
-    fn failed_commit_puts_old_last_seq_back() {
+    fn failed_commit_puts_old_last_seq_back_and_unstages_notes() {
         let dir = repo();
-        write_note(dir.path(), "notes/topic/a.md", "x\n");
+        write_note(
+            dir.path(),
+            "notes/topic/a.md",
+            "x
+",
+        );
         write_last_seq(dir.path(), 3).expect("seed");
-        let hook = dir.path().join(".git/hooks/pre-commit");
-        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("hook");
-        let mut perms = fs::metadata(&hook).expect("meta").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        fs::set_permissions(&hook, perms).expect("chmod");
+        make_commits_fail(dir.path());
         let paths = [PathBuf::from("notes/topic/a.md")];
         let err = commit_wiki(dir.path(), &paths, 9, "msg").unwrap_err();
         assert!(matches!(
@@ -391,6 +521,96 @@ mod tests {
         ));
         assert_eq!(read_last_seq(dir.path()).expect("read"), 3);
         assert_eq!(commit_count_or_zero(dir.path()), 0);
+        let staged = git(dir.path(), &["diff", "--cached", "--name-only"]);
+        assert!(staged.trim().is_empty(), "staged after failure: {staged}");
+    }
+
+    #[test]
+    fn head_hash_is_none_without_commits() {
+        let dir = repo();
+        assert_eq!(head_hash(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_does_not_run_the_pre_commit_hook() {
+        let dir = repo();
+        write_note(
+            dir.path(),
+            "notes/topic/a.md",
+            "x
+",
+        );
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh
+exit 1
+",
+        )
+        .expect("hook");
+        let mut perms = fs::metadata(&hook).expect("meta").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&hook, perms).expect("chmod");
+        let paths = [PathBuf::from("notes/topic/a.md")];
+        let info = commit_wiki(dir.path(), &paths, 4, "msg").expect("commit with hook present");
+        assert!(matches!(info, CommitInfo::Committed { hash: Some(_) }));
+        assert_eq!(commit_count(dir.path()), 1);
+    }
+
+    #[test]
+    fn reset_is_allowed_only_in_the_quiet_paths_form() {
+        assert!(is_allowed_reset(&["reset", "-q", "--", "notes/topic/a.md"]));
+        assert!(is_allowed_reset(&[
+            "reset",
+            "-q",
+            "--",
+            ".llm-wiki/last_seq",
+            "notes/topic/a.md",
+        ]));
+        for args in [
+            vec!["reset", "--hard"],
+            vec!["reset", "--mixed", "--", "a.md"],
+            vec!["reset", "-q"],
+            vec!["reset", "-q", "--"],
+            vec!["reset", "-q", "--", ""],
+            vec!["reset", "--", "a.md"],
+            vec!["reset", "-q", "a.md"],
+            vec!["reset", "--soft", "--", "a.md"],
+        ] {
+            assert!(!is_allowed_reset(&args), "{args:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn reset_with_other_shape_is_refused_by_run_git() {
+        let dir = repo();
+        let err = run_git(dir.path(), &["reset", "--hard"]).unwrap_err();
+        assert!(matches!(err, GitError::CommandNotAllowed { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_that_runs_too_long_is_killed() {
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let out = run_limited(&mut slow, Duration::from_millis(100)).expect("spawn");
+        assert!(out.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_that_ends_in_time_returns_its_output() {
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo hi"]);
+        let out = run_limited(&mut quick, Duration::from_secs(10))
+            .expect("spawn")
+            .expect("in time");
+        assert_eq!(
+            out.stdout,
+            b"hi
+"
+        );
     }
 
     #[cfg(unix)]
