@@ -329,3 +329,278 @@ pub fn utc_timestamp(unix_secs: i64) -> String {
         secs % 60
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    use llm_client::{ChatOutcome, ChatRequest, ChatResponse};
+    use serde_json::json;
+
+    use super::*;
+    use crate::input::ChangeRecord;
+    use crate::model::ModelError;
+
+    const SAMPLE_NOTE: &str = include_str!("../testdata/2026-11-02-source-id-format.md");
+    const SAMPLE_PATH: &str = "notes/decision/2026-11-02-source-id-format.md";
+    const SOURCES: [&str; 3] = [
+        "discord:900000000000000101",
+        "discord:900000000000000102",
+        "discord:900000000000000103",
+    ];
+
+    /// Returns the records it was given, filtered like the real source.
+    struct FakeSource(Vec<ChangeRecord>);
+
+    impl ChangeSource for FakeSource {
+        fn fetch(&self, after_seq: u64, limit: usize) -> Result<Vec<ChangeRecord>, InputError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|r| r.seq > after_seq)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+    }
+
+    /// Replies are scripted in order. A call with no reply left panics.
+    struct FakeModel {
+        replies: Mutex<VecDeque<Result<ChatOutcome, ModelError>>>,
+    }
+
+    impl FakeModel {
+        fn new(replies: Vec<Result<ChatOutcome, ModelError>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+            }
+        }
+    }
+
+    impl NoteModel for FakeModel {
+        fn propose(
+            &self,
+            _req: &ChatRequest,
+        ) -> impl Future<Output = Result<ChatOutcome, ModelError>> + Send {
+            let next = self
+                .replies
+                .lock()
+                .expect("replies lock")
+                .pop_front()
+                .expect("a scripted reply for each call");
+            std::future::ready(next)
+        }
+    }
+
+    /// A response whose tool calls are `(id, name, arguments)`.
+    fn calls_reply(calls: &[(&str, &str, String)]) -> Result<ChatOutcome, ModelError> {
+        let tool_calls: Vec<_> = calls
+            .iter()
+            .map(|(id, name, args)| {
+                json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})
+            })
+            .collect();
+        let response: ChatResponse = serde_json::from_value(json!({
+            "choices": [{
+                "message": {"content": null, "tool_calls": tool_calls},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        }))
+        .expect("test response JSON is valid");
+        Ok(ChatOutcome {
+            response,
+            remaining_credits: None,
+            attempts: 1,
+        })
+    }
+
+    /// A response with text only and no tool call. Fails check 0.
+    fn text_reply() -> Result<ChatOutcome, ModelError> {
+        let response: ChatResponse = serde_json::from_value(json!({
+            "choices": [{
+                "message": {"content": "잡담입니다", "tool_calls": null},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        }))
+        .expect("test response JSON is valid");
+        Ok(ChatOutcome {
+            response,
+            remaining_credits: None,
+            attempts: 1,
+        })
+    }
+
+    fn write_reply(path: &str, content: &str) -> Result<ChatOutcome, ModelError> {
+        let args = json!({"path": path, "content": content}).to_string();
+        calls_reply(&[("c1", "write_note", args)])
+    }
+
+    fn record(seq: u64, source_id: &str) -> ChangeRecord {
+        ChangeRecord {
+            seq,
+            source_id: source_id.to_owned(),
+            channel_id: "c1".to_owned(),
+            channel_name: "general".to_owned(),
+            parent_channel_id: None,
+            author_name: "홍".to_owned(),
+            ts: 1_700_000_000 + seq as i64,
+            text: "결정 내용".to_owned(),
+            url: String::new(),
+            edited_at: None,
+            deleted: false,
+            batch_id: None,
+        }
+    }
+
+    /// Three messages, one per source id that the sample note cites. One group.
+    fn sample_records() -> Vec<ChangeRecord> {
+        SOURCES
+            .iter()
+            .enumerate()
+            .map(|(i, id)| record(i as u64 + 1, id))
+            .collect()
+    }
+
+    /// Puts the note that the sample note links to into the wiki folder. Not committed.
+    fn seed_linked_note(repo: &Path) {
+        let dir = repo.join("notes/topic");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let text = include_str!("../testdata/2026-11-03-wiki-rules-sync.md");
+        std::fs::write(dir.join("2026-11-03-wiki-rules-sync.md"), text).expect("write");
+    }
+
+    fn fixed_clock() -> String {
+        "2026-12-02T00:00:00Z".to_owned()
+    }
+
+    fn config(wiki: &Path) -> RunConfig {
+        RunConfig {
+            wiki_root: wiki.to_path_buf(),
+            claude_md: "# 규칙".to_owned(),
+            input_limit: DEFAULT_INPUT_LIMIT,
+            group: GroupConfig::default(),
+            generate: GenerateConfig {
+                max_attempts: 1,
+                ..GenerateConfig::default()
+            },
+            index_limit: 200,
+            today: "2026-12-02".to_owned(),
+            clock: fixed_clock,
+        }
+    }
+
+    /// A new git repository with a local user identity. Returns its folder.
+    fn new_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "user.name", "tester"]);
+        git(
+            dir.path(),
+            &["config", "user.email", "tester@example.invalid"],
+        );
+        dir
+    }
+
+    /// Runs `git` in `dir` and returns stdout. Panics when git fails.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn open_deps(
+        records: Vec<ChangeRecord>,
+        replies: Vec<Result<ChatOutcome, ModelError>>,
+        runs_dir: &Path,
+    ) -> RunDeps<FakeSource, FakeModel> {
+        RunDeps {
+            source: FakeSource(records),
+            model: FakeModel::new(replies),
+            runs: Runs::open(&runs_dir.join("runs.sqlite")).expect("run log opens"),
+        }
+    }
+
+    /// Outcome, failure group key and failure checks of the newest run row.
+    fn last_run(runs_dir: &Path) -> (String, Option<String>, Option<String>) {
+        let conn = rusqlite::Connection::open(runs_dir.join("runs.sqlite")).expect("open");
+        conn.query_row(
+            "SELECT outcome, failure_group_key, failure_checks FROM runs ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("one run row")
+    }
+
+    #[tokio::test]
+    async fn success_commits_notes_and_last_seq_in_one_commit() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(
+            sample_records(),
+            vec![write_reply(SAMPLE_PATH, SAMPLE_NOTE)],
+            runs_dir.path(),
+        );
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("run succeeds");
+
+        assert_eq!(report.groups, 1);
+        assert_eq!(report.notes_written, 1);
+        assert_eq!((report.from_seq, report.to_seq), (Some(1), Some(3)));
+        assert!(repo.path().join(SAMPLE_PATH).is_file());
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 3);
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "1"
+        );
+        let files = git(repo.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            files.contains(SAMPLE_PATH),
+            "commit holds the note: {files}"
+        );
+        assert!(
+            files.contains(".llm-wiki/last_seq"),
+            "commit holds last_seq: {files}"
+        );
+        assert_eq!(last_run(runs_dir.path()).0, "ok");
+    }
+
+    #[tokio::test]
+    async fn failed_group_writes_nothing_and_keeps_last_seq() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(sample_records(), vec![text_reply()], runs_dir.path());
+
+        let err = run_once(&deps, &config(repo.path())).await.unwrap_err();
+
+        match err {
+            RunError::ValidationFailed { group_key, checks } => {
+                assert_eq!(group_key, "discord:c1:1");
+                assert_eq!(checks, vec![0]);
+            }
+            other => panic!("expected ValidationFailed, got {other:?}"),
+        }
+        assert!(!repo.path().join("notes").exists());
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 0);
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--all", "--count"]).trim(),
+            "0"
+        );
+        let (outcome, key, checks) = last_run(runs_dir.path());
+        assert_eq!(outcome, "failed");
+        assert_eq!(key.as_deref(), Some("discord:c1:1"));
+        assert_eq!(checks.as_deref(), Some("0"));
+    }
+}
