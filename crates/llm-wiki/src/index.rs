@@ -53,6 +53,8 @@ pub struct NoteMeta {
     pub status: String,
     /// The frontmatter `title` value. Empty when missing.
     pub title: String,
+    /// The frontmatter `updated` value. Empty when missing.
+    pub updated: String,
     /// Well-formed ids from the frontmatter `source` list.
     pub sources: Vec<SourceId>,
     /// File stems named in `supersedes`.
@@ -259,6 +261,7 @@ fn note_meta(path: String, file_stem: String, parsed: &ParsedNote) -> NoteMeta {
         note_type: str_value(fm, "type"),
         status: str_value(fm, "status"),
         title: str_value(fm, "title"),
+        updated: str_value(fm, "updated"),
         sources: str_list(fm, "source")
             .iter()
             .filter_map(|s| SourceId::parse(s))

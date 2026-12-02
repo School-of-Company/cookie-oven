@@ -6,18 +6,27 @@
 //! so the caller must not move `last_seq` past it.
 //! Feedback sent back to the model names check numbers and messages only, never note text.
 
+use std::path::Path;
+
 use llm_client::{ChatOutcome, ChatRequest, DEFAULT_CHAT_MODEL, Message, ToolCall};
 use llm_verify::{MessageIndex, SourceId};
 
 use crate::group::Group;
 use crate::index::{SourceSet, StemMap, WikiIndex};
 use crate::model::{ModelError, NoteModel};
-use crate::prompt::{DEFAULT_INDEX_LIMIT, build_system_prompt, render_group, render_index};
+use crate::note::normalize_newlines;
+use crate::prompt::{
+    DEFAULT_INDEX_LIMIT, DEFAULT_RELATED_LIMIT, RelatedNote, build_system_prompt, render_group,
+    render_index, render_related, select_related,
+};
 use crate::tools::{Proposal, SkipReason, parse_proposal, tool_definitions};
 use crate::validate::{FactMap, ValidationContext, Violation, facts_of, validate_note};
 
 /// Check number for rules that are about the response, not the note checklist in `CLAUDE.md`.
 pub const CHECK_RESPONSE: u8 = 0;
+
+/// Default longest note, in characters, whose full text is shown to the model.
+pub const DEFAULT_MAX_NOTE_CHARS: usize = 6000;
 
 /// Limits for one generation call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +41,9 @@ pub struct GenerateConfig {
     pub max_notes_per_group: usize,
     /// Most existing notes listed in the prompt.
     pub index_limit: usize,
+    /// Longest existing note, in characters, whose full text is shown to the model. A longer note
+    /// is listed as not updatable.
+    pub max_note_chars: usize,
 }
 
 impl Default for GenerateConfig {
@@ -42,8 +54,18 @@ impl Default for GenerateConfig {
             max_attempts: 3,
             max_notes_per_group: 5,
             index_limit: DEFAULT_INDEX_LIMIT,
+            max_note_chars: DEFAULT_MAX_NOTE_CHARS,
         }
     }
+}
+
+/// What one group is checked against: the notes already in the wiki and the wiki folder they are
+/// read from.
+pub struct GroupScope<'a> {
+    /// The notes already in the wiki.
+    pub index: &'a WikiIndex,
+    /// The wiki folder. Related notes are read from here.
+    pub wiki_root: &'a Path,
 }
 
 /// Facts the caller adds to the index scan. Used for notes written earlier in the same run.
@@ -92,34 +114,43 @@ pub enum GenerateError {
 
 /// Generates notes for `group`, or a skip, or a failure.
 ///
-/// `claude_md` is the wiki's `CLAUDE.md` text. `index` lists the existing notes. `ctx` adds what
+/// `claude_md` is the wiki's `CLAUDE.md` text. `scope` holds the existing notes. `ctx` adds what
 /// earlier groups in this run wrote.
 pub async fn generate_group<M: NoteModel>(
     model: &M,
     claude_md: &str,
     group: &Group,
-    index: &WikiIndex,
+    scope: &GroupScope<'_>,
     ctx: &RunContext,
     config: &GenerateConfig,
 ) -> Result<GroupOutcome, GenerateError> {
     let max_attempts = config.max_attempts.max(1);
+    let index = scope.index;
     let wiki_sources = index.known_source_ids();
-    let group_sources: SourceSet = group
+    let group_ids: Vec<SourceId> = group
         .records
         .iter()
         .filter_map(|r| SourceId::parse(&r.source_id))
         .collect();
+    let group_sources: SourceSet = group_ids.iter().cloned().collect();
     let allowed = AllowedSources(vec![&group_sources, &wiki_sources, &ctx.extra_sources]);
     let mut existing_stems = index.file_stems();
     existing_stems.extend(ctx.extra_stems.clone());
     let mut existing_facts = index.note_facts();
     existing_facts.extend(ctx.extra_facts.clone());
 
-    let user_text = format!(
-        "## 기존 노트 목록\n{}\n\n## 정리할 메시지\n{}\n\n위 메시지를 정리해 노트를 제안하라.",
-        render_index(index, config.index_limit),
-        render_group(group),
+    let related = related_notes(scope, &group_ids);
+    let mut user_text = format!(
+        "## 기존 노트 목록\n{}\n\n",
+        render_index(index, config.index_limit)
     );
+    if let Some(shown) = render_related(&related, config.max_note_chars) {
+        user_text.push_str(&format!("## 관련 기존 노트\n{shown}\n\n"));
+    }
+    user_text.push_str(&format!(
+        "## 정리할 메시지\n{}\n\n위 메시지를 정리해 노트를 제안하라.",
+        render_group(group),
+    ));
     let mut messages = vec![
         Message::system(build_system_prompt(claude_md)),
         Message::user(user_text),
@@ -154,6 +185,24 @@ pub async fn generate_group<M: NoteModel>(
         attempts: max_attempts,
         violations: last_violations,
     })
+}
+
+/// The existing notes that share a source with the group, with their text read from the wiki
+/// folder. A note that cannot be read has `text: None`.
+fn related_notes(scope: &GroupScope<'_>, group_ids: &[SourceId]) -> Vec<RelatedNote> {
+    select_related(scope.index, group_ids, DEFAULT_RELATED_LIMIT)
+        .into_iter()
+        .map(|note| RelatedNote {
+            path: note.path.clone(),
+            text: read_note_text(scope.wiki_root, &note.path),
+        })
+        .collect()
+}
+
+/// The text of one note in the wiki folder, with `\n` line ends. `None` when it cannot be read.
+fn read_note_text(wiki_root: &Path, rel_path: &str) -> Option<String> {
+    let text = std::fs::read_to_string(wiki_root.join(rel_path)).ok()?;
+    Some(normalize_newlines(&text).into_owned())
 }
 
 /// The tool calls of the first choice. Empty when there is no choice.
@@ -477,11 +526,16 @@ mod tests {
         group: &Group,
         config: &GenerateConfig,
     ) -> Result<GroupOutcome, GenerateError> {
+        let index = WikiIndex::default();
+        let scope = GroupScope {
+            index: &index,
+            wiki_root: Path::new("."),
+        };
         generate_group(
             model,
             "# 규칙",
             group,
-            &WikiIndex::default(),
+            &scope,
             &RunContext {
                 extra_stems: StemMap::from([(
                     "2026-11-03-wiki-rules-sync".to_owned(),
@@ -724,6 +778,7 @@ mod tests {
             note_type: note_type.to_owned(),
             status: status.to_owned(),
             title: String::new(),
+            updated: String::new(),
             sources: Vec::new(),
             supersedes: Vec::new(),
             superseded_by: superseded_by.map(str::to_owned),
@@ -765,11 +820,15 @@ mod tests {
         )]);
         let model = FakeModel::new(vec![bad, good]);
 
+        let scope = GroupScope {
+            index: &index,
+            wiki_root: Path::new("."),
+        };
         let out = generate_group(
             &model,
             "# 규칙",
             &sample_group(),
-            &index,
+            &scope,
             &RunContext::default(),
             &GenerateConfig::default(),
         )

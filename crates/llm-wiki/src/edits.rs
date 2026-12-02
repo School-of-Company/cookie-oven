@@ -318,6 +318,7 @@ mod tests {
             note_type: "topic".to_owned(),
             status: "active".to_owned(),
             title: "title".to_owned(),
+            updated: String::new(),
             sources: vec![id("discord:2")],
             supersedes: Vec::new(),
             superseded_by: None,

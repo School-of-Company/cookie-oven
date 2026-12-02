@@ -26,7 +26,8 @@ use llm_verify::SourceId;
 use crate::deletions::{DeletionError, apply_deletions};
 use crate::edits::{EditError, apply_edits, index_without_paths};
 use crate::generate::{
-    GenerateConfig, GenerateError, GroupOutcome, ProposedNote, RunContext, generate_group, stem_of,
+    GenerateConfig, GenerateError, GroupOutcome, GroupScope, ProposedNote, RunContext,
+    generate_group, stem_of,
 };
 use crate::gitops::{GitError, commit_wiki};
 use crate::group::{Batch, Group, GroupConfig, group};
@@ -332,11 +333,15 @@ async fn generate_all<M: NoteModel>(
     generate_cfg: &GenerateConfig,
 ) -> Result<(Vec<ProposedNote>, Vec<(String, SkipReason)>), RunError> {
     let mut ctx = RunContext::default();
+    let scope = GroupScope {
+        index,
+        wiki_root: &cfg.wiki_root,
+    };
     let mut notes: Vec<ProposedNote> = Vec::new();
     let mut skips: Vec<(String, SkipReason)> = Vec::new();
     for group in &batch.groups {
         let key = group_key(group);
-        match generate_group(model, &cfg.claude_md, group, index, &ctx, generate_cfg).await {
+        match generate_group(model, &cfg.claude_md, group, &scope, &ctx, generate_cfg).await {
             Ok(GroupOutcome::Notes(found)) => {
                 for note in found {
                     // A later group that proposes the same path replaces the earlier note.
