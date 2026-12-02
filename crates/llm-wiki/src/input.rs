@@ -81,7 +81,7 @@ impl JsonlFileSource {
 impl ChangeSource for JsonlFileSource {
     fn fetch(&self, after_seq: u64, limit: usize) -> Result<Vec<ChangeRecord>, InputError> {
         let text = std::fs::read_to_string(&self.path)?;
-        let mut records = parse_jsonl(&text)?;
+        let mut records = parse_jsonl(&text, after_seq)?;
         records.sort_by_key(|r| r.seq);
         Ok(records
             .into_iter()
@@ -91,8 +91,13 @@ impl ChangeSource for JsonlFileSource {
     }
 }
 
-/// Parses the whole export text. Checks every line and checks `seq` uniqueness over all lines.
-fn parse_jsonl(text: &str) -> Result<Vec<ChangeRecord>, InputError> {
+/// Parses the whole export text. Checks every line.
+///
+/// A leading byte order mark is skipped. A `seq` of 0 is refused, because the export counts from
+/// 1. `seq` uniqueness is checked only for records after `after_seq`: records at or below it are
+/// never read again, so a repeat there must not block every later run.
+fn parse_jsonl(text: &str, after_seq: u64) -> Result<Vec<ChangeRecord>, InputError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut seen = HashSet::new();
     let mut records = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -102,10 +107,10 @@ fn parse_jsonl(text: &str) -> Result<Vec<ChangeRecord>, InputError> {
         }
         let record: ChangeRecord =
             serde_json::from_str(line).map_err(|_| InputError::BadLine { line: line_no })?;
-        if SourceId::parse(&record.source_id).is_none() {
+        if SourceId::parse(&record.source_id).is_none() || record.seq == 0 {
             return Err(InputError::BadLine { line: line_no });
         }
-        if !seen.insert(record.seq) {
+        if record.seq > after_seq && !seen.insert(record.seq) {
             return Err(InputError::DuplicateSeq { seq: record.seq });
         }
         records.push(record);
@@ -222,6 +227,40 @@ mod tests {
     fn blank_lines_are_skipped() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_export(&dir, &[line(1), "   ".to_owned(), line(2)]);
+        let records = JsonlFileSource::new(path).fetch(0, 10).expect("fetch");
+        assert_eq!(seqs(&records), vec![1, 2]);
+    }
+
+    #[test]
+    fn repeated_seq_at_or_below_after_seq_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_export(&dir, &[line(1), line(1), line(2)]);
+        let records = JsonlFileSource::new(path).fetch(1, 10).expect("fetch");
+        assert_eq!(seqs(&records), vec![2]);
+    }
+
+    #[test]
+    fn repeated_seq_after_after_seq_is_still_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_export(&dir, &[line(1), line(5), line(5)]);
+        let err = JsonlFileSource::new(path).fetch(1, 10).unwrap_err();
+        assert!(matches!(err, InputError::DuplicateSeq { seq: 5 }));
+    }
+
+    #[test]
+    fn seq_zero_is_refused_not_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_export(&dir, &[line(1), line(0)]);
+        let err = JsonlFileSource::new(path).fetch(0, 10).unwrap_err();
+        assert!(matches!(err, InputError::BadLine { line: 2 }));
+    }
+
+    #[test]
+    fn byte_order_mark_before_first_line_is_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = format!("\u{feff}{}\n{}", line(1), line(2));
+        let path = dir.path().join("export.jsonl");
+        std::fs::write(&path, text).expect("write test export");
         let records = JsonlFileSource::new(path).fetch(0, 10).expect("fetch");
         assert_eq!(seqs(&records), vec![1, 2]);
     }
