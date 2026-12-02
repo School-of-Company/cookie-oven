@@ -240,14 +240,16 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// Clears the body, flags the message as deleted and resets `processed_at` so later
-    /// stages see the deletion. An unknown id leaves a tombstone, so a late delivery stays empty.
+    /// Clears the body, flags the message as deleted and gives it a new `seq`, so the wiki
+    /// generator sees the deletion. An unknown id leaves a tombstone, so a late delivery stays
+    /// empty. Deletes the message's attachment rows and returns their image paths for the caller
+    /// to remove from disk.
     pub fn mark_deleted(
         &mut self,
         source: &str,
         channel_id: &str,
         external_id: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let tx = self.conn.transaction()?;
         let seq = next_seq(&tx)?;
         tx.execute(
@@ -259,8 +261,43 @@ impl Db {
              WHERE messages.deleted = 0",
             params![source, channel_id, external_id, seq],
         )?;
+        let local_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT local_path FROM attachments
+                 WHERE source = ?1 AND message_external_id = ?2 AND local_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![source, external_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        tx.execute(
+            "DELETE FROM attachments WHERE source = ?1 AND message_external_id = ?2",
+            params![source, external_id],
+        )?;
         tx.commit()?;
+        Ok(local_paths)
+    }
+
+    /// Moves a channel's cursor forward to `message_id` (numeric order). Never moves it back.
+    /// Only touches an existing `channels` row.
+    pub fn advance_cursor(&self, source: &str, channel_id: &str, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE channels SET cursor = ?3
+             WHERE source = ?1 AND channel_id = ?2
+               AND (cursor IS NULL OR CAST(cursor AS INTEGER) < CAST(?3 AS INTEGER))",
+            params![source, channel_id, message_id],
+        )?;
         Ok(())
+    }
+
+    /// `(channel_id, cursor)` of every collecting channel that has a cursor.
+    pub fn collecting_cursors(&self, source: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_id, cursor FROM channels
+             WHERE source = ?1 AND status = 'allowed' AND purpose = 'collect' AND cursor IS NOT NULL
+             ORDER BY channel_id",
+        )?;
+        let rows = stmt.query_map([source], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Sets a channel's status. `by` is the admin who decided; `at` is unix seconds.
@@ -762,6 +799,46 @@ mod tests {
                 [channel],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn cursor_only_moves_forward_in_numeric_order() {
+        let db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "c", "7", 1).unwrap();
+        db.allow_channel("discord", "200", "c", "7", 1).unwrap();
+        db.advance_cursor("discord", "100", "99").unwrap();
+        db.advance_cursor("discord", "100", "1000").unwrap();
+        db.advance_cursor("discord", "100", "999").unwrap(); // older; ignored
+        db.advance_cursor("discord", "999", "5").unwrap(); // unknown channel; no row created
+        db.block_channel("discord", "200").unwrap();
+        db.advance_cursor("discord", "200", "5").unwrap();
+        assert_eq!(
+            db.collecting_cursors("discord").unwrap(),
+            vec![("100".to_owned(), "1000".to_owned())]
+        );
+        assert_eq!(db.channel_state("discord", "999").unwrap(), None);
+    }
+
+    #[test]
+    fn deleting_a_message_removes_its_attachments() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_message(&in_channel("1", "100")).unwrap();
+        db.insert_attachment(&Attachment {
+            source: "discord".into(),
+            attachment_id: "a1".into(),
+            message_external_id: "1".into(),
+            filename: "a.png".into(),
+            content_type: Some("image/png".into()),
+            size: 1,
+            local_path: Some("data/attachments/1/a1.png".into()),
+            text: None,
+        })
+        .unwrap();
+        assert_eq!(
+            db.mark_deleted("discord", "100", "1").unwrap(),
+            vec!["data/attachments/1/a1.png".to_owned()]
+        );
+        assert!(db.mark_deleted("discord", "100", "1").unwrap().is_empty());
     }
 
     #[test]

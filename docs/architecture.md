@@ -113,7 +113,8 @@ Columns: see `SCHEMA` in `db.rs`.
 | API | Behavior |
 |---|---|
 | `upsert_message` | New -> `Inserted`. `text` or `edited_at` changed -> update `text`, clear `processed_at`, `Updated`. Same, or row deleted -> `Unchanged`. One transaction. |
-| `mark_deleted(source, channel_id, external_id)` | `text=''`, `deleted=1`, new `seq`. Unknown id -> inserts a tombstone. Already deleted -> no change. |
+| `mark_deleted(source, channel_id, external_id)` | `text=''`, `deleted=1`, new `seq`. Unknown id -> inserts a tombstone. Already deleted -> no change. Deletes the message's attachment rows and returns image paths for the caller to remove. |
+| `advance_cursor` / `collecting_cursors` | `channels.cursor` = newest message id seen in a collecting channel (numeric order, never moves back). Restart catch-up reads it. |
 | `set_channel_status` / `channel_status` | Upsert / read a channel's `ChannelStatus`. |
 | `allowed_channel_counts(source)` | `(channel_id, non-deleted count)` per allowed channel. |
 
@@ -170,6 +171,17 @@ process env (servers have no `.env`). `Config::from_lookup` is the pure parser u
 - `client.start()` races the shutdown signal in `tokio::select!`, because `shutdown_all()` is a
   no-op before any shard exists and `start()` would never return.
 - Reconnects are serenity's. `shard_stage_update` logs only `Connected` / `Disconnected`.
+- Every message path goes through `Data::ingest` with an `IngestMode`: `Live` (gateway
+  create; attachments and upload reply), `History` (backfill, catch-up; attachments only for
+  new rows, no reply), `Edit` (text only). The same allow rules apply in every mode.
+- `message_update` with an edit time fetches the message again and ingests it as `Edit`.
+  Embed-only updates are ignored.
+- `message_delete` and `message_delete_bulk` tombstone the messages and remove their image
+  files, only when `store::decide_channel` allows the channel (parent for threads). Other
+  channels get no write.
+- On `ready` a spawned task runs restart catch-up: per collecting channel, messages after
+  `channels.cursor`, 100 per request, at most 5000 per channel per run. Threads have no
+  cursor, so catch-up covers channel messages only.
 - A store or lookup error is logged as a warning; the bot keeps running.
 - Shutdown is unix-only (SIGTERM).
 
@@ -264,6 +276,7 @@ A registration failure is logged and collection keeps running.
 | `시작 [채널]` | `check_start`: already collecting -> no-op; `purpose='talk'` -> refused. Then the notice "이 채널은 쿠키 위키 정리를 위해 수집됩니다." is posted; if that fails nothing is recorded. Then `allow_channel` (`allowed_by`, `allowed_at`). A blocked channel can be allowed again. |
 | `중단 [채널]` | `block_channel` -> `status='blocked'`; messages stay. Never-allowed -> message only. |
 | `상태` | `channel_overview`: collecting and stopped channels, counts incl. threads, who/when. No message text. |
+| `과거 [건수] [채널]` | Only a collecting channel. Newest first, 100 per request, default 1000, max 50000 (`store::backfill_count`). Each message goes through `ingest` as `History`; a re-run adds nothing. Replies with checked and new counts. Threads of the channel are not fetched. |
 | `삭제 [채널]` | `check_delete`: only a blocked channel. Confirm button, invoker only, 30 s timeout. `delete_blocked_channel` turns messages of the channel and its threads (all sources, incl. `kakao`) into tombstones (body and author cleared, new `seq`) and deletes their attachment rows; the caller deletes the image files under the attachments dir. The `channels` row stays blocked. |
 
 The channel option defaults to the current channel. A thread resolves to its parent. Only text
@@ -276,8 +289,9 @@ stored before `parent_channel_id` existed have no parent and are not removed by 
 
 ## Not built yet
 
-Image OCR or masking, files other than images and `.txt`/`.csv`, talk channels, forum channels, project split of channels and the feed, backfill, edit and delete events (`mark_deleted` exists but is not
-wired), restart catch-up via `channels.cursor`, wiki and Notion export, Dockerfile, CI/CD.
+Image OCR or masking, files other than images and `.txt`/`.csv`, talk channels, forum channels,
+project split of channels and the feed, thread backfill and thread catch-up, wiki and Notion
+export, Dockerfile, CI/CD.
 
 ## Verify a change
 
