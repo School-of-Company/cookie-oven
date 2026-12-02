@@ -6,17 +6,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{
     ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, StartCheck, StopOutcome,
+    UpsertOutcome,
 };
 use poise::CreateReply;
 use poise::serenity_prelude::{
     self as serenity, ButtonStyle, ChannelType, ComponentInteractionCollector, CreateActionRow,
     CreateAllowedMentions, CreateButton, CreateInteractionResponse,
-    CreateInteractionResponseMessage, GuildChannel,
+    CreateInteractionResponseMessage, GetMessages, GuildChannel, MessageId,
 };
 use tracing::{info, warn};
 
-use crate::store::{SOURCE, lock};
+use crate::IngestMode;
+use crate::store::{self, SOURCE, lock};
 
+#[derive(Clone)]
 pub struct Data {
     pub db: Arc<Mutex<Db>>,
     pub attachments_dir: std::path::PathBuf,
@@ -37,7 +40,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
     slash_command,
     rename = "읽기",
     guild_only,
-    subcommands("start", "stop", "status", "delete"),
+    subcommands("start", "stop", "status", "delete", "backfill"),
     subcommand_required
 )]
 async fn read(_: Ctx<'_>) -> Result<(), Error> {
@@ -223,6 +226,66 @@ async fn delete(
     Ok(())
 }
 
+/// 채널의 과거 메시지를 가져와 저장해요
+#[poise::command(slash_command, rename = "과거", guild_only, ephemeral)]
+async fn backfill(
+    ctx: Ctx<'_>,
+    #[rename = "건수"]
+    #[description = "가져올 메시지 수 (기본 1000, 최대 50000)"]
+    #[min = 1]
+    #[max = 50000]
+    count: Option<u32>,
+    #[rename = "채널"]
+    #[description = "대상 채널 (생략하면 지금 채널)"]
+    #[channel_types("Text", "PublicThread", "PrivateThread")]
+    channel: Option<GuildChannel>,
+) -> Result<(), Error> {
+    let Some(target) = target_channel(ctx, channel).await? else {
+        return Ok(());
+    };
+    let id = target.id.to_string();
+    if !store::is_allowed(&ctx.data().db, &id) {
+        return reply(
+            ctx,
+            format!("<#{id}>은 수집 중이 아니에요. 먼저 `/읽기 시작`을 하세요."),
+        )
+        .await;
+    }
+    ctx.defer_ephemeral().await?;
+    let limit = store::backfill_count(count) as usize;
+    let (mut seen, mut new, mut before) = (0usize, 0usize, None::<MessageId>);
+    // Newest first, 100 per page; upsert makes a re-run add nothing.
+    while seen < limit {
+        let page = (limit - seen).min(100) as u8;
+        let mut req = GetMessages::new().limit(page);
+        if let Some(b) = before {
+            req = req.before(b);
+        }
+        let batch = target.id.messages(ctx, req).await?;
+        for m in &batch {
+            if ctx
+                .data()
+                .ingest(ctx.serenity_context(), m, IngestMode::History)
+                .await
+                == Some(UpsertOutcome::Inserted)
+            {
+                new += 1;
+            }
+        }
+        seen += batch.len();
+        before = batch.iter().map(|m| m.id).min();
+        if batch.len() < usize::from(page) {
+            break;
+        }
+    }
+    info!(channel_id = id, seen, new, "backfill done");
+    reply(
+        ctx,
+        format!("<#{id}> 과거 메시지 {seen}건을 확인하고 {new}건을 새로 저장했어요"),
+    )
+    .await
+}
+
 /// The channel a command acts on: the option, else the current channel. A thread resolves
 /// to its parent, because threads are collected through their parent. Only text channels.
 async fn target_channel(
@@ -271,7 +334,7 @@ async fn reply(ctx: Ctx<'_>, text: impl Into<String>) -> Result<(), Error> {
 }
 
 /// Removes image files, only under `dir`. Returns how many were removed.
-fn remove_files(dir: &Path, paths: &[String]) -> usize {
+pub(crate) fn remove_files(dir: &Path, paths: &[String]) -> usize {
     let mut removed = 0;
     for p in paths.iter().map(Path::new) {
         if !p.starts_with(dir) {

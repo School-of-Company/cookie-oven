@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS messages (
     batch_id     TEXT,
     processed_at INTEGER,
     parent_channel_id TEXT,
+    seq          INTEGER,
     UNIQUE(source, external_id)
 );
 CREATE TABLE IF NOT EXISTS channels (
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 /// Columns added after the first release. `init` adds any that an older database lacks.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("messages", "parent_channel_id", "TEXT"),
+    ("messages", "seq", "INTEGER"),
     (
         "channels",
         "purpose",
@@ -115,7 +117,7 @@ impl ChannelStatus {
 }
 
 pub struct Db {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Db {
@@ -127,7 +129,16 @@ impl Db {
         }
         let conn =
             Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
+        // WAL: an export can read while the collector writes.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
+    }
+
+    /// Opens an existing database for reading only (`cookie-export`). No schema changes.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open database read-only {}", path.display()))?;
+        Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -147,6 +158,11 @@ impl Db {
                     .with_context(|| format!("add column {table}.{column}"))?;
             }
         }
+        // Rows from before `seq` existed get one; ids are unique and below any new seq.
+        conn.execute_batch(
+            "UPDATE messages SET seq = id WHERE seq IS NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS messages_seq ON messages(seq);",
+        )?;
         Ok(Self { conn })
     }
 
@@ -166,8 +182,8 @@ impl Db {
                 tx.execute(
                     "INSERT INTO messages (source, channel_id, channel_name, author_id, author_name,
                                            ts, text, url, external_id, edited_at, batch_id,
-                                           parent_channel_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                           parent_channel_id, seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         m.source,
                         m.channel_id,
@@ -180,7 +196,8 @@ impl Db {
                         m.external_id,
                         m.edited_at,
                         m.batch_id,
-                        m.parent_channel_id
+                        m.parent_channel_id,
+                        next_seq(&tx)?
                     ],
                 )?;
                 UpsertOutcome::Inserted
@@ -191,9 +208,9 @@ impl Db {
             }
             Some(_) => {
                 tx.execute(
-                    "UPDATE messages SET text = ?1, edited_at = ?2, processed_at = NULL
+                    "UPDATE messages SET text = ?1, edited_at = ?2, processed_at = NULL, seq = ?5
                      WHERE source = ?3 AND external_id = ?4",
-                    params![m.text, m.edited_at, m.source, m.external_id],
+                    params![m.text, m.edited_at, m.source, m.external_id, next_seq(&tx)?],
                 )?;
                 UpsertOutcome::Updated
             }
@@ -223,18 +240,64 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// Clears the body, flags the message as deleted and resets `processed_at` so later
-    /// stages see the deletion. An unknown id leaves a tombstone, so a late delivery stays empty.
-    pub fn mark_deleted(&self, source: &str, channel_id: &str, external_id: &str) -> Result<()> {
-        self.conn.execute(
+    /// Clears the body, flags the message as deleted and gives it a new `seq`, so the wiki
+    /// generator sees the deletion. An unknown id leaves a tombstone, so a late delivery stays
+    /// empty. Deletes the message's attachment rows and returns their image paths for the caller
+    /// to remove from disk.
+    pub fn mark_deleted(
+        &mut self,
+        source: &str,
+        channel_id: &str,
+        external_id: &str,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let seq = next_seq(&tx)?;
+        tx.execute(
             "INSERT INTO messages (source, channel_id, channel_name, author_id, author_name,
-                                   ts, text, url, external_id, deleted)
-             VALUES (?1, ?2, '', '', '', 0, '', '', ?3, 1)
+                                   ts, text, url, external_id, deleted, seq)
+             VALUES (?1, ?2, '', '', '', 0, '', '', ?3, 1, ?4)
              ON CONFLICT (source, external_id) DO UPDATE SET
-                 text = '', deleted = 1, processed_at = NULL",
-            params![source, channel_id, external_id],
+                 text = '', deleted = 1, processed_at = NULL, seq = excluded.seq
+             WHERE messages.deleted = 0",
+            params![source, channel_id, external_id, seq],
+        )?;
+        let local_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT local_path FROM attachments
+                 WHERE source = ?1 AND message_external_id = ?2 AND local_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![source, external_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        tx.execute(
+            "DELETE FROM attachments WHERE source = ?1 AND message_external_id = ?2",
+            params![source, external_id],
+        )?;
+        tx.commit()?;
+        Ok(local_paths)
+    }
+
+    /// Moves a channel's cursor forward to `message_id` (numeric order). Never moves it back.
+    /// Only touches an existing `channels` row.
+    pub fn advance_cursor(&self, source: &str, channel_id: &str, message_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE channels SET cursor = ?3
+             WHERE source = ?1 AND channel_id = ?2
+               AND (cursor IS NULL OR CAST(cursor AS INTEGER) < CAST(?3 AS INTEGER))",
+            params![source, channel_id, message_id],
         )?;
         Ok(())
+    }
+
+    /// `(channel_id, cursor)` of every collecting channel that has a cursor.
+    pub fn collecting_cursors(&self, source: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_id, cursor FROM channels
+             WHERE source = ?1 AND status = 'allowed' AND purpose = 'collect' AND cursor IS NOT NULL
+             ORDER BY channel_id",
+        )?;
+        let rows = stmt.query_map([source], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Sets a channel's status. `by` is the admin who decided; `at` is unix seconds.
@@ -339,6 +402,16 @@ pub struct ChannelOverview {
     pub messages: u64,
 }
 
+/// The next change number. Called inside the writing transaction; the collector is the only
+/// writer, so no two writes get the same number.
+fn next_seq(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
 // Every statement that removes rows is scoped to one channel and its threads by this filter.
 const CHANNEL_SCOPE: &str = "(channel_id = ?1 OR parent_channel_id = ?1)";
 
@@ -432,8 +505,9 @@ impl Db {
         })
     }
 
-    /// Deletes every message (all sources) of a blocked channel and its threads, plus their
-    /// attachment rows. Re-checks the block inside the transaction. The `channels` row stays.
+    /// Turns every message (all sources) of a blocked channel and its threads into a tombstone:
+    /// body and author cleared, `deleted = 1`, new `seq`. Deletes their attachment rows.
+    /// Re-checks the block inside the transaction. The `channels` row stays.
     pub fn delete_blocked_channel(
         &mut self,
         source: &str,
@@ -471,10 +545,23 @@ impl Db {
             ),
             params![channel_id, source],
         )?;
-        let messages = tx.execute(
-            &format!("DELETE FROM messages WHERE {CHANNEL_SCOPE}"),
-            [channel_id],
-        )?;
+        // Tombstones, not DELETE: each row gets a new seq so export tells the wiki generator.
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id FROM messages WHERE deleted = 0 AND {CHANNEL_SCOPE} ORDER BY id"
+            ))?;
+            let rows = stmt.query_map([channel_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            tx.execute(
+                "UPDATE messages SET text = '', author_id = '', author_name = '', deleted = 1,
+                        processed_at = NULL, seq = ?2
+                 WHERE id = ?1",
+                params![id, next_seq(&tx)?],
+            )?;
+        }
+        let messages = ids.len();
         tx.commit()?;
         Ok(DeleteOutcome::Deleted {
             messages: messages as u64,
@@ -715,6 +802,46 @@ mod tests {
     }
 
     #[test]
+    fn cursor_only_moves_forward_in_numeric_order() {
+        let db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "c", "7", 1).unwrap();
+        db.allow_channel("discord", "200", "c", "7", 1).unwrap();
+        db.advance_cursor("discord", "100", "99").unwrap();
+        db.advance_cursor("discord", "100", "1000").unwrap();
+        db.advance_cursor("discord", "100", "999").unwrap(); // older; ignored
+        db.advance_cursor("discord", "999", "5").unwrap(); // unknown channel; no row created
+        db.block_channel("discord", "200").unwrap();
+        db.advance_cursor("discord", "200", "5").unwrap();
+        assert_eq!(
+            db.collecting_cursors("discord").unwrap(),
+            vec![("100".to_owned(), "1000".to_owned())]
+        );
+        assert_eq!(db.channel_state("discord", "999").unwrap(), None);
+    }
+
+    #[test]
+    fn deleting_a_message_removes_its_attachments() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_message(&in_channel("1", "100")).unwrap();
+        db.insert_attachment(&Attachment {
+            source: "discord".into(),
+            attachment_id: "a1".into(),
+            message_external_id: "1".into(),
+            filename: "a.png".into(),
+            content_type: Some("image/png".into()),
+            size: 1,
+            local_path: Some("data/attachments/1/a1.png".into()),
+            text: None,
+        })
+        .unwrap();
+        assert_eq!(
+            db.mark_deleted("discord", "100", "1").unwrap(),
+            vec!["data/attachments/1/a1.png".to_owned()]
+        );
+        assert!(db.mark_deleted("discord", "100", "1").unwrap().is_empty());
+    }
+
+    #[test]
     fn start_on_collecting_channel_changes_nothing() {
         let db = Db::open_in_memory().unwrap();
         assert_eq!(db.check_start("discord", "100").unwrap(), StartCheck::Ready);
@@ -890,12 +1017,28 @@ mod tests {
                channel_name TEXT NOT NULL, author_id TEXT NOT NULL, author_name TEXT NOT NULL,
                ts INTEGER NOT NULL, text TEXT NOT NULL, url TEXT NOT NULL, external_id TEXT NOT NULL,
                edited_at INTEGER, deleted INTEGER NOT NULL DEFAULT 0, batch_id TEXT, processed_at INTEGER,
-               UNIQUE(source, external_id));",
+               UNIQUE(source, external_id));
+             INSERT INTO messages (source, channel_id, channel_name, author_id, author_name, ts, text, url, external_id)
+               VALUES ('discord', '100', 'g', '7', 'b', 1, 'old', 'u', 'old1');",
         )
         .unwrap();
         let mut db = Db::init(conn).unwrap();
         assert!(db.is_collecting("discord", "100").unwrap());
+        let backfilled: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM messages WHERE seq IS NULL", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(backfilled, 0);
         db.upsert_message(&thread_msg("1", "150", "100")).unwrap();
-        assert_eq!(db.scoped_message_count("100").unwrap(), 1);
+        assert_eq!(db.scoped_message_count("100").unwrap(), 2);
+        let seqs: Vec<i64> = db
+            .export_after(0, 10, &crate::FeedFilter::default())
+            .unwrap()
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 2]);
     }
 }

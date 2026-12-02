@@ -82,16 +82,27 @@ pub fn decide(
     target: AllowTarget,
     is_allowed: impl FnOnce(&str) -> bool,
 ) -> Decision {
-    let reason = if let Some(reason) = precheck(f) {
-        reason
-    } else {
-        match target.channel_to_check() {
-            None => SkipReason::UnknownChannel,
-            Some(id) if !is_allowed(id) => SkipReason::NotAllowed,
-            Some(_) => return Decision::Store(Approved(())),
-        }
-    };
-    Decision::Skip(reason)
+    match precheck(f) {
+        Some(reason) => Decision::Skip(reason),
+        None => decide_channel(target, is_allowed),
+    }
+}
+
+/// The channel part of `decide` alone. Delete events use it: they carry no message to check.
+pub fn decide_channel(target: AllowTarget, is_allowed: impl FnOnce(&str) -> bool) -> Decision {
+    match target.channel_to_check() {
+        None => Decision::Skip(SkipReason::UnknownChannel),
+        Some(id) if !is_allowed(id) => Decision::Skip(SkipReason::NotAllowed),
+        Some(_) => Decision::Store(Approved(())),
+    }
+}
+
+pub const BACKFILL_DEFAULT: u32 = 1000;
+pub const BACKFILL_MAX: u32 = 50_000;
+
+/// `/읽기 과거` count: default 1000, clamped to 1..=50000.
+pub fn backfill_count(requested: Option<u32>) -> u32 {
+    requested.unwrap_or(BACKFILL_DEFAULT).clamp(1, BACKFILL_MAX)
 }
 
 /// True for a `collect` channel that is allowed. A lookup error counts as not allowed.
@@ -111,6 +122,27 @@ pub fn save(
     record: &common::Message,
 ) -> anyhow::Result<UpsertOutcome> {
     lock(db).upsert_message(record)
+}
+
+/// Marks a message deleted; returns image paths to remove from disk.
+pub fn remove(
+    db: &Mutex<Db>,
+    _approved: Approved,
+    channel_id: &str,
+    message_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    lock(db).mark_deleted(SOURCE, channel_id, message_id)
+}
+
+/// Records the newest message id seen in a collecting channel (restart catch-up starts there).
+pub fn advance_cursor(db: &Mutex<Db>, _approved: Approved, channel_id: &str, message_id: &str) {
+    if let Err(e) = lock(db).advance_cursor(SOURCE, channel_id, message_id) {
+        tracing::warn!(channel_id, error = %e, "cursor update failed");
+    }
+}
+
+pub fn collecting_cursors(db: &Mutex<Db>) -> anyhow::Result<Vec<(String, String)>> {
+    lock(db).collecting_cursors(SOURCE)
 }
 
 /// Stores many records under one lock; returns how many were new.
@@ -355,6 +387,38 @@ mod tests {
         ] {
             assert_eq!(check(target), Decision::Skip(want), "{target:?}");
         }
+    }
+
+    #[test]
+    fn delete_events_follow_the_same_channel_rule() {
+        let db = db_allowing("100");
+        let check = |t| decide_channel(t, |id| is_allowed(&db, id));
+        assert!(matches!(
+            check(AllowTarget::Channel("100")),
+            Decision::Store(_)
+        ));
+        assert!(matches!(
+            check(AllowTarget::Thread {
+                parent: Some("100")
+            }),
+            Decision::Store(_)
+        ));
+        assert_eq!(
+            check(AllowTarget::Channel("200")),
+            Decision::Skip(SkipReason::NotAllowed)
+        );
+        assert_eq!(
+            check(AllowTarget::Unknown),
+            Decision::Skip(SkipReason::UnknownChannel)
+        );
+    }
+
+    #[test]
+    fn backfill_count_defaults_and_clamps() {
+        assert_eq!(backfill_count(None), 1000);
+        assert_eq!(backfill_count(Some(0)), 1);
+        assert_eq!(backfill_count(Some(300)), 300);
+        assert_eq!(backfill_count(Some(999_999)), 50_000);
     }
 
     #[test]

@@ -1,15 +1,14 @@
 mod commands;
 mod store;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use common::{Config, Db, mask_sensitive, parse_kakao};
+use common::{Config, Db, UpsertOutcome, mask_sensitive, parse_kakao};
 use serenity::all::{
-    Attachment as DiscordAttachment, Channel, ChannelType, Client, ConnectionStage, Context,
-    CreateAllowedMentions, CreateMessage, EventHandler, GatewayIntents, Message, MessageType,
-    Ready, ShardStageUpdateEvent,
+    Attachment as DiscordAttachment, Channel, ChannelId, ChannelType, Client, ConnectionStage,
+    Context, CreateAllowedMentions, CreateMessage, EventHandler, GatewayIntents, GetMessages,
+    GuildId, Message, MessageId, MessageType, MessageUpdateEvent, Ready, ShardStageUpdateEvent,
 };
 use serenity::async_trait;
 use tracing::{debug, error, info, warn};
@@ -17,15 +16,25 @@ use tracing_subscriber::EnvFilter;
 
 use store::{AllowTarget, Approved, AttachmentKind, AttachmentOutcome, Decision, MsgFacts};
 
-struct Handler {
-    db: Arc<Mutex<Db>>,
-    /// Images are kept here as `<message_id>/<attachment_id>.<ext>`.
-    attachments_dir: PathBuf,
+use commands::Data;
+
+/// How a message reached the collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngestMode {
+    /// Gateway MESSAGE_CREATE: store, keep attachments, reply with the upload report.
+    Live,
+    /// Backfill or restart catch-up: store and keep attachments of new rows; no reply.
+    History,
+    /// MESSAGE_UPDATE: update the text only.
+    Edit,
 }
 
+/// Messages fetched per catch-up run and channel, so a long outage cannot flood the bot.
+const CATCH_UP_MAX: usize = 5000;
+
 #[async_trait]
-impl EventHandler for Handler {
-    async fn ready(&self, _ctx: Context, ready: Ready) {
+impl EventHandler for Data {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         let allowed = store::allowed_channel_count(&self.db);
         match allowed {
             Ok(n) => info!(
@@ -38,6 +47,9 @@ impl EventHandler for Handler {
                 warn!(bot = %ready.user.name, guilds = ready.guilds.len(), error = %e, "ready; allowed channel count failed")
             }
         }
+        // Ready also fires on a new session after a long disconnect; catch-up is idempotent.
+        let me = self.clone();
+        tokio::spawn(async move { me.catch_up(&ctx).await });
     }
 
     async fn shard_stage_update(&self, _ctx: Context, event: ShardStageUpdateEvent) {
@@ -50,7 +62,107 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
-        let channel_id = msg.channel_id.to_string();
+        self.ingest(&ctx, &msg, IngestMode::Live).await;
+    }
+
+    async fn message_update(
+        &self,
+        ctx: Context,
+        _old: Option<Message>,
+        _new: Option<Message>,
+        event: MessageUpdateEvent,
+    ) {
+        // Embed-only updates carry no edit time; the text did not change.
+        if event.edited_timestamp.is_none() {
+            return;
+        }
+        // The event may hold only changed fields; fetch the whole message again.
+        match event.channel_id.message(&ctx, event.id).await {
+            Ok(msg) => {
+                self.ingest(&ctx, &msg, IngestMode::Edit).await;
+            }
+            Err(e) => {
+                debug!(channel_id = %event.channel_id, error = %e, "edited message fetch failed")
+            }
+        }
+    }
+
+    async fn message_delete(
+        &self,
+        ctx: Context,
+        channel_id: ChannelId,
+        deleted_message_id: MessageId,
+        guild_id: Option<GuildId>,
+    ) {
+        if guild_id.is_some() {
+            self.delete(&ctx, channel_id, &[deleted_message_id]).await;
+        }
+    }
+
+    async fn message_delete_bulk(
+        &self,
+        ctx: Context,
+        channel_id: ChannelId,
+        ids: Vec<MessageId>,
+        guild_id: Option<GuildId>,
+    ) {
+        if guild_id.is_some() {
+            self.delete(&ctx, channel_id, &ids).await;
+        }
+    }
+}
+
+/// Where a message lives: thread or channel, its parent and name. Lookup failure is `known: false`.
+struct Place {
+    known: bool,
+    thread: bool,
+    parent: Option<String>,
+    name: String,
+}
+
+impl Place {
+    /// Cache first, HTTP on a miss; done before taking the DB lock.
+    async fn of(ctx: &Context, channel: ChannelId) -> Self {
+        match channel.to_channel(ctx).await {
+            Ok(Channel::Guild(gc)) => Self {
+                known: true,
+                thread: is_thread(gc.kind),
+                parent: gc.parent_id.map(|p| p.to_string()),
+                name: gc.name,
+            },
+            Ok(_) | Err(_) => Self {
+                known: false,
+                thread: false,
+                parent: None,
+                name: channel.to_string(),
+            },
+        }
+    }
+
+    fn target<'a>(&'a self, channel_id: &'a str) -> AllowTarget<'a> {
+        match (self.known, self.thread) {
+            (false, _) => AllowTarget::Unknown,
+            (true, true) => AllowTarget::Thread {
+                parent: self.parent.as_deref(),
+            },
+            (true, false) => AllowTarget::Channel(channel_id),
+        }
+    }
+
+    fn parent(&self) -> Option<&str> {
+        self.parent.as_deref().filter(|_| self.thread)
+    }
+}
+
+impl Data {
+    /// Runs one message through the collection rules and stores it. Returns the upsert outcome,
+    /// or `None` when the message was skipped or the write failed.
+    pub(crate) async fn ingest(
+        &self,
+        ctx: &Context,
+        msg: &Message,
+        mode: IngestMode,
+    ) -> Option<UpsertOutcome> {
         let facts = MsgFacts {
             author_is_bot: msg.author.bot,
             is_user_content: matches!(msg.kind, MessageType::Regular | MessageType::InlineReply),
@@ -59,64 +171,126 @@ impl EventHandler for Handler {
             in_guild: msg.guild_id.is_some(),
         };
         if store::precheck(&facts).is_some() {
-            return;
+            return None;
         }
-
-        // Cache first, HTTP on a miss; done before taking the DB lock. It tells whether this
-        // is a thread (decided by its parent) and gives the channel name.
-        let looked_up = match msg.channel(&ctx).await {
-            Ok(Channel::Guild(gc)) => Some(gc),
-            Ok(_) | Err(_) => None,
-        };
-        let parent = looked_up
-            .as_ref()
-            .filter(|gc| is_thread(gc.kind))
-            .and_then(|gc| gc.parent_id.map(|p| p.to_string()));
-        let target = match &looked_up {
-            None => AllowTarget::Unknown,
-            Some(gc) if is_thread(gc.kind) => AllowTarget::Thread {
-                parent: parent.as_deref(),
-            },
-            Some(_) => AllowTarget::Channel(&channel_id),
-        };
-        let channel_name = looked_up.map_or_else(|| channel_id.clone(), |gc| gc.name);
-        let parent = parent.as_deref();
-        let approved = match store::decide(&facts, target, |id| store::is_allowed(&self.db, id)) {
+        let channel_id = msg.channel_id.to_string();
+        let place = Place::of(ctx, msg.channel_id).await;
+        let approved = match store::decide(&facts, place.target(&channel_id), |id| {
+            store::is_allowed(&self.db, id)
+        }) {
             Decision::Store(approved) => approved,
             Decision::Skip(reason) => {
                 debug!(channel_id, ?reason, "skip");
-                return;
+                return None;
             }
         };
 
         // Stored even when the body is empty, so an attachment keeps its author and time.
-        let record = to_record(&msg, channel_id.clone(), channel_name.clone(), parent);
-        match store::save(&self.db, approved, &record) {
-            Ok(outcome) => debug!(channel_id, ?outcome, "stored"),
-            Err(e) => warn!(channel_id, error = %e, "store failed"),
+        let record = to_record(msg, channel_id.clone(), place.name.clone(), place.parent());
+        let outcome = match store::save(&self.db, approved, &record) {
+            Ok(outcome) => {
+                debug!(channel_id, ?outcome, "stored");
+                outcome
+            }
+            Err(e) => {
+                warn!(channel_id, error = %e, "store failed");
+                return None;
+            }
+        };
+        // shortcut: threads keep no cursor, so restart catch-up covers channels only; add a
+        // per-thread cursor if threads carry real discussion.
+        if !place.thread {
+            store::advance_cursor(&self.db, approved, &channel_id, &record.external_id);
         }
-        if msg.attachments.is_empty() {
-            return;
+        let attachments_done = mode == IngestMode::Edit
+            || (mode == IngestMode::History && outcome == UpsertOutcome::Unchanged);
+        if msg.attachments.is_empty() || attachments_done {
+            return Some(outcome);
         }
         let mut results = Vec::with_capacity(msg.attachments.len());
         for a in &msg.attachments {
-            let outcome = self
-                .store_attachment(&msg, a, approved, &channel_name, parent)
+            let r = self
+                .store_attachment(msg, a, approved, &place.name, place.parent())
                 .await;
-            results.push((a.filename.as_str(), outcome));
+            results.push((a.filename.as_str(), r));
         }
-        let reply = CreateMessage::new()
-            .content(store::upload_report(&results))
-            .reference_message(&msg)
-            // File names are user input; never let them ping anyone.
-            .allowed_mentions(CreateAllowedMentions::new());
-        if let Err(e) = msg.channel_id.send_message(&ctx, reply).await {
-            warn!(channel_id, error = %e, "upload reply failed");
+        if mode == IngestMode::Live {
+            let reply = CreateMessage::new()
+                .content(store::upload_report(&results))
+                .reference_message(msg)
+                // File names are user input; never let them ping anyone.
+                .allowed_mentions(CreateAllowedMentions::new());
+            if let Err(e) = msg.channel_id.send_message(ctx, reply).await {
+                warn!(channel_id, error = %e, "upload reply failed");
+            }
+        }
+        Some(outcome)
+    }
+
+    /// Delete events: tombstone the messages and remove their images, only in collecting
+    /// channels. Nothing is written for other channels.
+    async fn delete(&self, ctx: &Context, channel: ChannelId, ids: &[MessageId]) {
+        let channel_id = channel.to_string();
+        let place = Place::of(ctx, channel).await;
+        let Decision::Store(approved) = store::decide_channel(place.target(&channel_id), |id| {
+            store::is_allowed(&self.db, id)
+        }) else {
+            return;
+        };
+        for id in ids {
+            match store::remove(&self.db, approved, &channel_id, &id.to_string()) {
+                Ok(paths) => {
+                    let files = commands::remove_files(&self.attachments_dir, &paths);
+                    debug!(channel_id, files, "message deleted");
+                }
+                Err(e) => warn!(channel_id, error = %e, "delete failed"),
+            }
         }
     }
-}
 
-impl Handler {
+    /// Restart catch-up: for each collecting channel, fetch what came after its cursor.
+    async fn catch_up(&self, ctx: &Context) {
+        let cursors = match store::collecting_cursors(&self.db) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "catch-up: cursor read failed");
+                return;
+            }
+        };
+        for (channel_id, cursor) in cursors {
+            let (Ok(ch), Ok(mut after)) = (channel_id.parse::<u64>(), cursor.parse::<u64>()) else {
+                continue;
+            };
+            let channel = ChannelId::new(ch);
+            let (mut seen, mut new) = (0usize, 0usize);
+            loop {
+                let req = GetMessages::new().after(MessageId::new(after)).limit(100);
+                let mut batch = match channel.messages(ctx, req).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        warn!(channel_id, error = %e, "catch-up fetch failed");
+                        break;
+                    }
+                };
+                batch.sort_by_key(|m| m.id);
+                for m in &batch {
+                    if self.ingest(ctx, m, IngestMode::History).await
+                        == Some(UpsertOutcome::Inserted)
+                    {
+                        new += 1;
+                    }
+                }
+                seen += batch.len();
+                let Some(last) = batch.last() else { break };
+                after = last.id.get();
+                if batch.len() < 100 || seen >= CATCH_UP_MAX {
+                    break;
+                }
+            }
+            info!(channel_id, seen, new, "catch-up done");
+        }
+    }
+
     /// Errors are logged with ids only; one bad attachment never stops the others.
     async fn store_attachment(
         &self,
@@ -301,15 +475,11 @@ async fn main() -> ExitCode {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("attachments");
-    let db = Arc::new(Mutex::new(db));
-    let handler = Handler {
-        db: db.clone(),
-        attachments_dir: attachments_dir.clone(),
-    };
-    let data = commands::Data {
-        db,
+    let data = Data {
+        db: Arc::new(Mutex::new(db)),
         attachments_dir,
     };
+    let handler = data.clone();
     let dev_guild = config.dev_guild_id;
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
