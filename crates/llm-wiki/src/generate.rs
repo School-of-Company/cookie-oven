@@ -298,7 +298,7 @@ fn result_text(global: &[Violation], own: &[Violation]) -> String {
 }
 
 /// The file stem of a `/`-separated path: the last part without `.md`.
-fn stem_of(path: &str) -> String {
+pub(crate) fn stem_of(path: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.strip_suffix(".md").unwrap_or(file).to_owned()
 }
