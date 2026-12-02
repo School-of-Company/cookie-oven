@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS channels (
     allowed_at INTEGER,
     cursor     TEXT,
     purpose    TEXT NOT NULL DEFAULT 'collect' CHECK (purpose IN ('collect', 'talk')),
+    project    TEXT,
     PRIMARY KEY (source, channel_id)
 );
 CREATE TABLE IF NOT EXISTS attachments (
@@ -59,6 +60,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "purpose",
         "TEXT NOT NULL DEFAULT 'collect' CHECK (purpose IN ('collect', 'talk'))",
     ),
+    ("channels", "project", "TEXT"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,6 +400,7 @@ pub struct ChannelOverview {
     pub status: ChannelStatus,
     pub allowed_by: Option<String>,
     pub allowed_at: Option<i64>,
+    pub project: Option<String>,
     /// Non-deleted messages in the channel and its threads.
     pub messages: u64,
 }
@@ -450,6 +453,7 @@ impl Db {
     }
 
     /// Marks a channel allowed for collection. A blocked channel becomes allowed again.
+    /// `project: None` keeps the project a re-allowed channel already had.
     /// A `talk` channel is left unchanged; call `check_start` first.
     pub fn allow_channel(
         &self,
@@ -458,17 +462,34 @@ impl Db {
         name: &str,
         by: &str,
         at: i64,
+        project: Option<&str>,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO channels (source, channel_id, name, status, allowed_by, allowed_at)
-             VALUES (?1, ?2, ?3, 'allowed', ?4, ?5)
+            "INSERT INTO channels (source, channel_id, name, status, allowed_by, allowed_at, project)
+             VALUES (?1, ?2, ?3, 'allowed', ?4, ?5, ?6)
              ON CONFLICT (source, channel_id) DO UPDATE SET
                  name = excluded.name, status = 'allowed',
-                 allowed_by = excluded.allowed_by, allowed_at = excluded.allowed_at
+                 allowed_by = excluded.allowed_by, allowed_at = excluded.allowed_at,
+                 project = COALESCE(excluded.project, channels.project)
              WHERE channels.purpose = 'collect'",
-            params![source, channel_id, name, by, at],
+            params![source, channel_id, name, by, at, project],
         )?;
         Ok(())
+    }
+
+    /// Sets the project of a registered channel. Returns false when the channel is unknown.
+    /// Export reads the project at export time, so this relabels the channel's history too.
+    pub fn set_channel_project(
+        &self,
+        source: &str,
+        channel_id: &str,
+        project: &str,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE channels SET project = ?3 WHERE source = ?1 AND channel_id = ?2",
+            params![source, channel_id, project],
+        )?;
+        Ok(n == 1)
     }
 
     /// Stops collection. Stored messages are kept.
@@ -573,7 +594,7 @@ impl Db {
     /// Collect channels with their stored counts, allowed first, then by id.
     pub fn channel_overview(&self, source: &str) -> Result<Vec<ChannelOverview>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.channel_id, c.status, c.allowed_by, c.allowed_at,
+            "SELECT c.channel_id, c.status, c.allowed_by, c.allowed_at, c.project,
                     (SELECT count(*) FROM messages m WHERE m.deleted = 0
                        AND (m.channel_id = c.channel_id OR m.parent_channel_id = c.channel_id))
              FROM channels c
@@ -591,7 +612,8 @@ impl Db {
                 },
                 allowed_by: r.get(2)?,
                 allowed_at: r.get(3)?,
-                messages: r.get::<_, i64>(4)? as u64,
+                project: r.get(4)?,
+                messages: r.get::<_, i64>(5)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -804,8 +826,10 @@ mod tests {
     #[test]
     fn cursor_only_moves_forward_in_numeric_order() {
         let db = Db::open_in_memory().unwrap();
-        db.allow_channel("discord", "100", "c", "7", 1).unwrap();
-        db.allow_channel("discord", "200", "c", "7", 1).unwrap();
+        db.allow_channel("discord", "100", "c", "7", 1, None)
+            .unwrap();
+        db.allow_channel("discord", "200", "c", "7", 1, None)
+            .unwrap();
         db.advance_cursor("discord", "100", "99").unwrap();
         db.advance_cursor("discord", "100", "1000").unwrap();
         db.advance_cursor("discord", "100", "999").unwrap(); // older; ignored
@@ -845,7 +869,7 @@ mod tests {
     fn start_on_collecting_channel_changes_nothing() {
         let db = Db::open_in_memory().unwrap();
         assert_eq!(db.check_start("discord", "100").unwrap(), StartCheck::Ready);
-        db.allow_channel("discord", "100", "general", "7", 1)
+        db.allow_channel("discord", "100", "general", "7", 1, None)
             .unwrap();
         assert_eq!(
             db.check_start("discord", "100").unwrap(),
@@ -859,7 +883,7 @@ mod tests {
     #[test]
     fn blocked_channel_can_be_allowed_again() {
         let db = Db::open_in_memory().unwrap();
-        db.allow_channel("discord", "100", "general", "7", 1)
+        db.allow_channel("discord", "100", "general", "7", 1, None)
             .unwrap();
         assert_eq!(
             db.block_channel("discord", "100").unwrap(),
@@ -867,7 +891,7 @@ mod tests {
         );
         assert!(!db.is_collecting("discord", "100").unwrap());
         assert_eq!(db.check_start("discord", "100").unwrap(), StartCheck::Ready);
-        db.allow_channel("discord", "100", "general", "8", 2)
+        db.allow_channel("discord", "100", "general", "8", 2, None)
             .unwrap();
         assert!(db.is_collecting("discord", "100").unwrap());
         assert_eq!(
@@ -881,7 +905,7 @@ mod tests {
     #[test]
     fn stop_keeps_messages() {
         let mut db = Db::open_in_memory().unwrap();
-        db.allow_channel("discord", "100", "general", "7", 1)
+        db.allow_channel("discord", "100", "general", "7", 1, None)
             .unwrap();
         db.upsert_message(&in_channel("1", "100")).unwrap();
         assert_eq!(
@@ -903,7 +927,7 @@ mod tests {
     #[test]
     fn delete_refuses_collecting_and_unknown_channels() {
         let mut db = Db::open_in_memory().unwrap();
-        db.allow_channel("discord", "100", "general", "7", 1)
+        db.allow_channel("discord", "100", "general", "7", 1, None)
             .unwrap();
         db.upsert_message(&in_channel("1", "100")).unwrap();
         assert_eq!(
@@ -925,7 +949,7 @@ mod tests {
     fn delete_blocked_channel_removes_only_its_rows() {
         let mut db = Db::open_in_memory().unwrap();
         for ch in ["100", "200"] {
-            db.allow_channel("discord", ch, "c", "7", 1).unwrap();
+            db.allow_channel("discord", ch, "c", "7", 1, None).unwrap();
         }
         db.upsert_message(&in_channel("1", "100")).unwrap();
         db.upsert_message(&thread_msg("2", "150", "100")).unwrap();
@@ -1000,7 +1024,8 @@ mod tests {
             db.check_start("discord", "300").unwrap(),
             StartCheck::TalkChannel
         );
-        db.allow_channel("discord", "300", "x", "7", 1).unwrap();
+        db.allow_channel("discord", "300", "x", "7", 1, None)
+            .unwrap();
         assert!(!db.is_collecting("discord", "300").unwrap());
         assert!(db.channel_overview("discord").unwrap().is_empty());
     }

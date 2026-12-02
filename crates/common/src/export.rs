@@ -27,6 +27,8 @@ pub struct FeedRow {
     pub text: String,
     pub url: String,
     pub batch_id: Option<String>,
+    /// Project of the channel (the parent channel, for a thread), read at export time.
+    pub project: Option<String>,
     pub attachments: Vec<FeedAttachment>,
 }
 
@@ -43,34 +45,44 @@ pub struct FeedAttachment {
 pub struct FeedFilter {
     /// Channel id; also matches messages in its threads.
     pub channel: Option<String>,
+    pub project: Option<String>,
     /// Unix seconds, inclusive.
     pub since: Option<i64>,
     /// Unix seconds, exclusive.
     pub until: Option<i64>,
 }
 
-const COLUMNS: &str = "seq, source, external_id, channel_id, parent_channel_id, channel_name,
-                       author_name, ts, edited_at, deleted, text, url, batch_id";
+// A message's project comes from its channel row; a thread uses its parent channel's row.
+const FROM: &str = "SELECT m.seq, m.source, m.external_id, m.channel_id, m.parent_channel_id,
+                           m.channel_name, m.author_name, m.ts, m.edited_at, m.deleted, m.text,
+                           m.url, m.batch_id, c.project
+                    FROM messages m
+                    LEFT JOIN channels c ON c.source = 'discord'
+                         AND c.channel_id = COALESCE(m.parent_channel_id, m.channel_id)";
 
 impl Db {
     /// Up to `limit` rows with `seq > after`, in `seq` order.
     pub fn export_after(&self, after: i64, limit: usize, f: &FeedFilter) -> Result<Vec<FeedRow>> {
-        let mut sql = format!("SELECT {COLUMNS} FROM messages WHERE seq > ?");
+        let mut sql = format!("{FROM} WHERE m.seq > ?");
         let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(after)];
         if let Some(c) = &f.channel {
-            sql.push_str(" AND (channel_id = ? OR parent_channel_id = ?)");
+            sql.push_str(" AND (m.channel_id = ? OR m.parent_channel_id = ?)");
             args.push(Box::new(c.clone()));
             args.push(Box::new(c.clone()));
         }
+        if let Some(p) = &f.project {
+            sql.push_str(" AND c.project = ?");
+            args.push(Box::new(p.clone()));
+        }
         if let Some(s) = f.since {
-            sql.push_str(" AND ts >= ?");
+            sql.push_str(" AND m.ts >= ?");
             args.push(Box::new(s));
         }
         if let Some(u) = f.until {
-            sql.push_str(" AND ts < ?");
+            sql.push_str(" AND m.ts < ?");
             args.push(Box::new(u));
         }
-        sql.push_str(" ORDER BY seq LIMIT ?");
+        sql.push_str(" ORDER BY m.seq LIMIT ?");
         args.push(Box::new(limit as i64));
         self.feed_rows(
             &sql,
@@ -80,7 +92,7 @@ impl Db {
 
     /// Current state of the given `source_id`s, deleted ones included. Unknown ids are left out.
     pub fn export_ids(&self, source_ids: &[String]) -> Result<Vec<FeedRow>> {
-        let sql = format!("SELECT {COLUMNS} FROM messages WHERE source = ?1 AND external_id = ?2");
+        let sql = format!("{FROM} WHERE m.source = ?1 AND m.external_id = ?2");
         let mut out = Vec::new();
         for id in source_ids {
             let Some((source, external_id)) = id.trim().split_once(':') else {
@@ -110,6 +122,7 @@ impl Db {
                 text: r.get(10)?,
                 url: r.get(11)?,
                 batch_id: r.get(12)?,
+                project: r.get(13)?,
                 attachments: Vec::new(),
             })
         })?;
@@ -228,7 +241,8 @@ mod tests {
     #[test]
     fn channel_delete_leaves_tombstones_that_export_reports() {
         let mut db = Db::open_in_memory().unwrap();
-        db.allow_channel("discord", "100", "c", "7", 1).unwrap();
+        db.allow_channel("discord", "100", "c", "7", 1, None)
+            .unwrap();
         db.upsert_message(&msg("1", "100", 10)).unwrap();
         db.upsert_message(&msg("2", "200", 20)).unwrap();
         db.block_channel("discord", "100").unwrap();
@@ -243,6 +257,55 @@ mod tests {
             db.export_ids(&["discord:2".into()]).unwrap()[0].text,
             "text 2"
         );
+    }
+
+    #[test]
+    fn project_comes_from_the_channel_and_filters() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "c", "7", 1, Some("gwangsan"))
+            .unwrap();
+        db.allow_channel("discord", "200", "c", "7", 1, None)
+            .unwrap();
+        db.upsert_message(&msg("1", "100", 10)).unwrap();
+        db.upsert_message(&Message {
+            parent_channel_id: Some("100".into()),
+            ..msg("2", "150", 20)
+        })
+        .unwrap();
+        db.upsert_message(&Message {
+            source: "kakao".into(),
+            ..msg("9:0", "100", 15)
+        })
+        .unwrap();
+        db.upsert_message(&msg("3", "200", 30)).unwrap();
+
+        let all = db.export_after(0, 10, &FeedFilter::default()).unwrap();
+        let projects: Vec<_> = all.iter().map(|r| r.project.as_deref()).collect();
+        assert_eq!(
+            projects,
+            vec![Some("gwangsan"), Some("gwangsan"), Some("gwangsan"), None]
+        );
+
+        let only = FeedFilter {
+            project: Some("gwangsan".into()),
+            ..Default::default()
+        };
+        assert_eq!(db.export_after(0, 10, &only).unwrap().len(), 3);
+
+        // Re-allowing without a project keeps it; setting one relabels.
+        db.block_channel("discord", "100").unwrap();
+        db.allow_channel("discord", "100", "c", "7", 2, None)
+            .unwrap();
+        assert!(
+            db.set_channel_project("discord", "200", "gwangtalfae")
+                .unwrap()
+        );
+        assert!(!db.set_channel_project("discord", "999", "x").unwrap());
+        let ids = db
+            .export_ids(&["discord:1".into(), "discord:3".into()])
+            .unwrap();
+        assert_eq!(ids[0].project.as_deref(), Some("gwangsan"));
+        assert_eq!(ids[1].project.as_deref(), Some("gwangtalfae"));
     }
 
     #[test]

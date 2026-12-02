@@ -55,15 +55,32 @@ async fn start(
     #[description = "대상 채널 (생략하면 지금 채널)"]
     #[channel_types("Text", "PublicThread", "PrivateThread")]
     channel: Option<GuildChannel>,
+    #[rename = "프로젝트"]
+    #[description = "프로젝트 이름 (생략하면 채널 카테고리 이름)"]
+    project: Option<String>,
 ) -> Result<(), Error> {
     let Some(target) = target_channel(ctx, channel).await? else {
         return Ok(());
     };
     let id = target.id.to_string();
+    let project = match project.as_deref().map(normalize_project) {
+        Some(Err(msg)) => return reply(ctx, msg).await,
+        Some(Ok(p)) => Some(p),
+        None => None,
+    };
     let check = lock(&ctx.data().db).check_start(SOURCE, &id)?;
     match check {
         StartCheck::AlreadyCollecting => {
-            return reply(ctx, format!("<#{id}>은 이미 수집 중이에요")).await;
+            // Only the project changes; no second notice.
+            let text = match &project {
+                Some(p) => {
+                    lock(&ctx.data().db).set_channel_project(SOURCE, &id, p)?;
+                    info!(channel_id = id, "channel project changed");
+                    format!("<#{id}>은 이미 수집 중이에요. 프로젝트를 `{p}`(으)로 바꿨어요")
+                }
+                None => format!("<#{id}>은 이미 수집 중이에요"),
+            };
+            return reply(ctx, text).await;
         }
         StartCheck::TalkChannel => return reply(ctx, "대화 방으로 등록된 채널이에요").await,
         StartCheck::Ready => {}
@@ -77,15 +94,30 @@ async fn start(
         )
         .await;
     }
+    // Default project: the channel's category name, if it has one.
+    let project = match project {
+        Some(p) => Some(p),
+        None => match target.parent_id {
+            Some(cat) => cat
+                .to_channel(ctx)
+                .await
+                .ok()
+                .and_then(|c| c.guild())
+                .and_then(|c| normalize_project(&c.name).ok()),
+            None => None,
+        },
+    };
     lock(&ctx.data().db).allow_channel(
         SOURCE,
         &id,
         &target.name,
         &ctx.author().id.to_string(),
         now(),
+        project.as_deref(),
     )?;
     info!(channel_id = id, "channel allowed");
-    reply(ctx, format!("<#{id}> 수집을 시작했어요")).await
+    let label = project.map_or_else(|| "없음".to_owned(), |p| format!("`{p}`"));
+    reply(ctx, format!("<#{id}> 수집을 시작했어요. 프로젝트: {label}")).await
 }
 
 /// 채널 수집을 멈춰요 (저장된 메시지는 그대로 둬요)
@@ -352,9 +384,22 @@ pub(crate) fn remove_files(dir: &Path, paths: &[String]) -> usize {
     removed
 }
 
+/// Trimmed project name, 1 to 64 characters. Backticks are dropped so replies stay readable.
+pub fn normalize_project(raw: &str) -> Result<String, &'static str> {
+    let p: String = raw.trim().chars().filter(|c| *c != '`').collect();
+    match p.chars().count() {
+        0 => Err("프로젝트 이름이 비어 있어요"),
+        1..=64 => Ok(p),
+        _ => Err("프로젝트 이름은 64자까지예요"),
+    }
+}
+
 pub fn status_text(rows: &[ChannelOverview]) -> String {
     let line = |r: &ChannelOverview| {
         let mut s = format!("- <#{}> · {}건", r.channel_id, r.messages);
+        if let Some(p) = &r.project {
+            s.push_str(&format!(" · `{p}`"));
+        }
         if let Some(by) = &r.allowed_by {
             s.push_str(&format!(" · <@{by}>"));
         }
@@ -433,6 +478,7 @@ mod tests {
             status,
             allowed_by: Some("7".into()),
             allowed_at: Some(1_700_000_000),
+            project: None,
             messages: n,
         };
         let text = status_text(&[
@@ -444,5 +490,18 @@ mod tests {
             "**수집 중**\n- <#100> · 12건 · <@7> · <t:1700000000:f>\n**중단됨**\n- <#200> · 3건 · <@7> · <t:1700000000:f>"
         );
         assert_eq!(status_text(&[]), "수집 중인 채널이 없어요");
+        let with_project = ChannelOverview {
+            project: Some("gwangsan".into()),
+            ..row("100", ChannelStatus::Allowed, 1)
+        };
+        assert!(status_text(&[with_project]).contains("<#100> · 1건 · `gwangsan`"));
+    }
+
+    #[test]
+    fn project_names_are_trimmed_and_bounded() {
+        assert_eq!(normalize_project("  광산 "), Ok("광산".to_owned()));
+        assert_eq!(normalize_project("a`b"), Ok("ab".to_owned()));
+        assert!(normalize_project("   ").is_err());
+        assert!(normalize_project(&"가".repeat(65)).is_err());
     }
 }
