@@ -15,7 +15,7 @@ use llm_client::{ApiKey, ClientConfig, LlmClient, ReqwestTransport};
 use llm_wiki::prompt::DEFAULT_INDEX_LIMIT;
 use llm_wiki::{
     DEFAULT_INPUT_LIMIT, GenerateConfig, GroupConfig, JsonlFileSource, RunConfig, RunDeps,
-    RunError, RunReport, Runs, run_once, utc_date, utc_timestamp,
+    RunError, RunReport, Runs, SkipReason, run_once, utc_date, utc_timestamp,
 };
 
 const USAGE: &str =
@@ -159,6 +159,11 @@ pub fn report_line(report: &RunReport) -> String {
     }
 }
 
+/// The stdout line for one skipped group: `skip group=<key> reason=<value>`. Pure.
+pub fn skip_line(group_key: &str, reason: SkipReason) -> String {
+    format!("skip group={group_key} reason={}", reason.as_str())
+}
+
 /// Why `llm-wiki run` stopped before or during the run.
 #[derive(Debug)]
 enum CliError {
@@ -232,6 +237,9 @@ fn main() -> ExitCode {
     match execute_run(&run) {
         Ok(report) => {
             println!("{}", report_line(&report));
+            for (group_key, reason) in &report.skips {
+                println!("{}", skip_line(group_key, *reason));
+            }
             ExitCode::from(EXIT_OK)
         }
         Err(CliError::Setup(kind)) => {
@@ -523,5 +531,45 @@ mod tests {
     #[test]
     fn report_line_for_empty_input_says_nothing_to_do() {
         assert_eq!(report_line(&RunReport::default()), "ok nothing to do");
+    }
+
+    #[test]
+    fn skip_line_names_group_and_reason_chitchat() {
+        assert_eq!(
+            skip_line("discord:c1:1", SkipReason::Chitchat),
+            "skip group=discord:c1:1 reason=chitchat"
+        );
+    }
+
+    #[test]
+    fn skip_line_names_group_and_reason_no_durable_info() {
+        assert_eq!(
+            skip_line("discord:c1:1", SkipReason::NoDurableInfo),
+            "skip group=discord:c1:1 reason=no_durable_info"
+        );
+    }
+
+    #[test]
+    fn skip_line_names_group_and_reason_unclear() {
+        assert_eq!(
+            skip_line("discord:c1:1", SkipReason::Unclear),
+            "skip group=discord:c1:1 reason=unclear"
+        );
+    }
+
+    #[test]
+    fn skip_line_names_group_and_reason_suspicious_instructions() {
+        assert_eq!(
+            skip_line("discord:c1:1", SkipReason::SuspiciousInstructions),
+            "skip group=discord:c1:1 reason=suspicious_instructions"
+        );
+    }
+
+    #[test]
+    fn skip_line_names_group_and_reason_other() {
+        assert_eq!(
+            skip_line("discord:c1:1", SkipReason::Other),
+            "skip group=discord:c1:1 reason=other"
+        );
     }
 }
