@@ -227,6 +227,56 @@ mod tests {
     }
 
     #[test]
+    fn skip_reason_no_durable_info_parses() {
+        let c = call(
+            "skip_group",
+            &json!({"reason": "no_durable_info"}).to_string(),
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::Skip {
+                reason: SkipReason::NoDurableInfo
+            })
+        );
+    }
+
+    #[test]
+    fn skip_reason_unclear_parses() {
+        let c = call("skip_group", &json!({"reason": "unclear"}).to_string());
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::Skip {
+                reason: SkipReason::Unclear
+            })
+        );
+    }
+
+    #[test]
+    fn skip_reason_suspicious_instructions_parses() {
+        let c = call(
+            "skip_group",
+            &json!({"reason": "suspicious_instructions"}).to_string(),
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::Skip {
+                reason: SkipReason::SuspiciousInstructions
+            })
+        );
+    }
+
+    #[test]
+    fn skip_reason_other_parses() {
+        let c = call("skip_group", &json!({"reason": "other"}).to_string());
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::Skip {
+                reason: SkipReason::Other
+            })
+        );
+    }
+
+    #[test]
     fn skip_reason_free_text_is_rejected_without_echo() {
         let c = call(
             "skip_group",
