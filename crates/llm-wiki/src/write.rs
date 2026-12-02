@@ -154,7 +154,8 @@ mod tests {
         )
         .expect("write");
         assert_eq!(written, vec![PathBuf::from("notes/topic/2026-03-01-a.md")]);
-        let text = fs::read_to_string(dir.path().join("notes/topic/2026-03-01-a.md")).expect("read");
+        let text =
+            fs::read_to_string(dir.path().join("notes/topic/2026-03-01-a.md")).expect("read");
         assert_eq!(text, "---\ntitle: a\n---\n");
     }
 
@@ -209,7 +210,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let err = write_notes(
             dir.path(),
-            &[note("notes/topic/a.md", "1\n"), note("notes/topic/a.md", "2\n")],
+            &[
+                note("notes/topic/a.md", "1\n"),
+                note("notes/topic/a.md", "2\n"),
+            ],
         )
         .unwrap_err();
         assert!(matches!(err, WriteError::DuplicatePath { .. }));

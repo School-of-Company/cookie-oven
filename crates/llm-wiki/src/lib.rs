@@ -7,6 +7,7 @@
 //! Step B: parsing wiki notes ([`note`]), indexing the wiki folder ([`index`]) and checking
 //! a new note against the rules in `CLAUDE.md` ([`validate`]).
 
+pub mod deletions;
 pub mod generate;
 pub mod group;
 pub mod index;
@@ -19,6 +20,7 @@ pub mod tools;
 pub mod validate;
 pub mod write;
 
+pub use deletions::{DeletionError, DeletionReport, SourceNotes, apply_deletions};
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
 pub use index::{NoteMeta, ScanError, ScanErrorKind, SourceSet, StemMap, WikiIndex};
 pub use input::{ChangeRecord, ChangeSource, InputError, JsonlFileSource};
