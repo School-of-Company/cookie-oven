@@ -462,3 +462,207 @@ pub fn utc_timestamp(unix_secs: i64) -> String {
         secs % 60
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    // GroupKey is not imported in the parent module, so import it here.
+    use crate::group::GroupKey;
+
+    // Path helper for the pure path tests.
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    // One change record with fixed fields, only the tested ones change.
+    fn change(seq: u64, source_id: &str, edited: bool, deleted: bool) -> ChangeRecord {
+        ChangeRecord {
+            seq,
+            source_id: source_id.to_owned(),
+            channel_id: "c1".to_owned(),
+            channel_name: "general".to_owned(),
+            parent_channel_id: None,
+            author_name: "홍".to_owned(),
+            ts: 1_700_000_000,
+            text: "내용".to_owned(),
+            url: String::new(),
+            edited_at: if edited { Some(1_700_000_100) } else { None },
+            deleted,
+            batch_id: None,
+        }
+    }
+
+    // RunConfig with a fixed clock, for the summary tests.
+    fn cfg() -> RunConfig {
+        RunConfig {
+            wiki_root: p("wiki"),
+            claude_md: String::new(),
+            input_limit: DEFAULT_INPUT_LIMIT,
+            group: GroupConfig::default(),
+            generate: GenerateConfig::default(),
+            index_limit: 200,
+            today: "2026-12-02".to_owned(),
+            clock: || "2026-12-02T00:00:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_written_path() {
+        let paths = collect_commit_paths(&[p("a.md")], &[], &[], &[]);
+        assert_eq!(paths, vec![p("a.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_deletion_edited_path() {
+        let paths = collect_commit_paths(&[], &[p("b.md")], &[], &[]);
+        assert_eq!(paths, vec![p("b.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_supersession_edited_path() {
+        let paths = collect_commit_paths(&[], &[], &[p("c.md")], &[]);
+        assert_eq!(paths, vec![p("c.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_edits_flagged_path() {
+        let paths = collect_commit_paths(&[], &[], &[], &[p("d.md")]);
+        assert_eq!(paths, vec![p("d.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_lists_each_path_once_sorted() {
+        let written = [p("c.md"), p("a.md")];
+        let deletion_edited = [p("a.md"), p("b.md")];
+        let edits_flagged = [p("c.md")];
+        let paths = collect_commit_paths(&written, &deletion_edited, &[], &edits_flagged);
+        assert_eq!(paths, vec![p("a.md"), p("b.md"), p("c.md")]);
+    }
+
+    #[test]
+    fn flagged_paths_counts_a_note_in_both_lists_once() {
+        let set = flagged_paths(&[p("a.md"), p("b.md")], &[p("b.md"), p("c.md")]);
+        let paths: Vec<PathBuf> = set.into_iter().collect();
+        assert_eq!(paths, vec![p("a.md"), p("b.md"), p("c.md")]);
+    }
+
+    #[test]
+    fn commit_message_with_notes_and_seq_range() {
+        let message = commit_message(2, 1, Some(4), 9);
+        assert_eq!(message, "wiki: 노트 2개 반영, 삭제 1건 (seq 4..9)");
+    }
+
+    #[test]
+    fn commit_message_without_input_range_uses_to_seq() {
+        let message = commit_message(0, 0, None, 7);
+        assert_eq!(message, "wiki: 노트 0개 반영, 삭제 0건 (seq 7..7)");
+    }
+
+    #[test]
+    fn edited_source_ids_skips_deleted_unedited_and_malformed() {
+        let records = vec![
+            change(1, "discord:900000000000000101", true, false),
+            change(2, "discord:900000000000000102", true, true),
+            change(3, "discord:900000000000000103", false, false),
+            change(4, "nocolon", true, false),
+            change(5, "discord:900000000000000105", true, false),
+        ];
+        let ids = edited_source_ids(&records);
+        let expected = vec![
+            SourceId::parse("discord:900000000000000101").expect("seq 1"),
+            SourceId::parse("discord:900000000000000105").expect("seq 5"),
+        ];
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn group_key_uses_smallest_seq() {
+        let group = Group {
+            key: GroupKey {
+                source: "discord".to_owned(),
+                channel_id: "c1".to_owned(),
+            },
+            records: vec![
+                change(5, "discord:900000000000000105", false, false),
+                change(3, "discord:900000000000000103", false, false),
+            ],
+        };
+        assert_eq!(group_key(&group), "discord:c1:3");
+    }
+
+    #[test]
+    fn check_numbers_are_sorted_and_unique() {
+        let violations = vec![
+            Violation {
+                check: 6,
+                message: "first".to_owned(),
+            },
+            Violation {
+                check: 0,
+                message: "second".to_owned(),
+            },
+            Violation {
+                check: 6,
+                message: "third".to_owned(),
+            },
+        ];
+        assert_eq!(check_numbers(&violations), vec![0u8, 6u8]);
+    }
+
+    #[test]
+    fn failure_summary_of_model_stop_is_stopped() {
+        let summary = failure_summary(&cfg(), &RunError::ModelStopped);
+        assert_eq!(summary.outcome, Outcome::Stopped);
+        assert_eq!(summary.error_kind, Some(ErrorKind::Model));
+        assert!(summary.failure_group_key.is_none());
+        assert!(summary.failure_checks.is_empty());
+    }
+
+    #[test]
+    fn failure_summary_of_validation_keeps_group_key_and_checks() {
+        let err = RunError::ValidationFailed {
+            group_key: "discord:c1:1".to_owned(),
+            checks: vec![0u8, 6u8],
+        };
+        let summary = failure_summary(&cfg(), &err);
+        assert_eq!(summary.outcome, Outcome::Failed);
+        assert_eq!(summary.error_kind, Some(ErrorKind::Validation));
+        assert_eq!(summary.failure_group_key, Some("discord:c1:1".to_owned()));
+        assert_eq!(summary.failure_checks, vec![0u8, 6u8]);
+    }
+
+    #[test]
+    fn success_summary_copies_report_counts() {
+        let report = RunReport {
+            groups: 2,
+            notes_written: 3,
+            groups_skipped: 1,
+            skips: vec![("discord:c1:1".to_owned(), SkipReason::Chitchat)],
+            deletions_applied: 1,
+            orphaned: 1,
+            superseded: 2,
+            flagged: 4,
+            from_seq: Some(1),
+            to_seq: Some(9),
+        };
+        let expected = RunSummary {
+            finished_at: "2026-12-02T00:00:00Z".to_owned(),
+            to_seq: Some(9),
+            groups: 2,
+            notes_written: 3,
+            groups_skipped: 1,
+            deletions_applied: 1,
+            orphaned: 1,
+            superseded: 2,
+            flagged: 4,
+            outcome: Outcome::Ok,
+            failure_group_key: None,
+            failure_checks: Vec::new(),
+            error_kind: None,
+            skips: report.skips.clone(),
+        };
+        assert_eq!(success_summary(&cfg(), &report), expected);
+    }
+}
