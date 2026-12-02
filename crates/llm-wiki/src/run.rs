@@ -5,8 +5,8 @@
 //! 2. Record the start in the run log ([`Runs`]).
 //! 3. Read the changes after `last_seq`, group them, and scan the wiki folder.
 //! 4. Ask the model for each group, in order. One group that still fails stops the run.
-//! 5. Write the notes, apply the deletions and the supersessions, and commit the notes, the edited
-//!    notes and `last_seq` in one commit. Nothing is pushed.
+//! 5. Write the notes, apply the deletions, the supersessions and the edit marks, and commit the
+//!    notes, the edited notes and `last_seq` in one commit. Nothing is pushed.
 //!
 //! Steps 1 to 4 change no file. A run with no input stops after step 2 and makes no commit.
 //!
@@ -19,16 +19,19 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use llm_verify::SourceId;
 
 use crate::deletions::{DeletionError, apply_deletions};
+use crate::edits::{EditError, apply_edits};
 use crate::generate::{
     GenerateConfig, GenerateError, GroupOutcome, ProposedNote, RunContext, generate_group, stem_of,
 };
 use crate::gitops::{GitError, commit_wiki};
 use crate::group::{Batch, Group, GroupConfig, group};
 use crate::index::WikiIndex;
-use crate::input::{ChangeSource, InputError};
+use crate::input::{ChangeRecord, ChangeSource, InputError};
 use crate::lock::{LockError, RunLock};
 use crate::model::NoteModel;
 use crate::prompt::civil_from_days;
@@ -85,6 +88,9 @@ pub struct RunReport {
     pub orphaned: u64,
     /// Old notes marked `superseded` by a new note in this run.
     pub superseded: u64,
+    /// Notes marked `draft` or flagged for a changed or partly deleted source in this run. Each
+    /// note counts once, even when both steps marked it.
+    pub flagged: u64,
     /// Smallest `seq` read in this run. `None` when the input was empty.
     pub from_seq: Option<u64>,
     /// Largest `seq` read in this run. `None` when the input was empty.
@@ -128,6 +134,9 @@ pub enum RunError {
     /// The supersessions could not be applied. Some notes may be edited already.
     #[error(transparent)]
     Supersede(#[from] SupersedeError),
+    /// The edit marks could not be applied. Some notes may be edited already.
+    #[error(transparent)]
+    Edit(#[from] EditError),
     /// The commit could not be made.
     #[error(transparent)]
     Git(#[from] GitError),
@@ -169,6 +178,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         return Ok(RunReport::default());
     }
     let from_seq = records.iter().map(|r| r.seq).min();
+    let edited = edited_source_ids(&records);
     let batch = group(&records, &cfg.group)?;
     let to_seq = batch.max_seq.unwrap_or(last_seq);
     let index = WikiIndex::scan(&cfg.wiki_root).map_err(RunError::Scan)?;
@@ -182,11 +192,25 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let deletion = apply_deletions(&cfg.wiki_root, &index, &batch.deletions, &cfg.today)?;
     let supersession = apply_supersessions(&cfg.wiki_root, &disk_pairs, &cfg.today)?;
     let superseded = superseded_in_batch + supersession.edited.len() as u64;
+    // The model saw the edited messages when it wrote a note now. Those notes are not flagged.
+    let written_paths: BTreeSet<PathBuf> = written.iter().cloned().collect();
+    let mut edit_index = index.clone();
+    edit_index
+        .notes
+        .retain(|note| !written_paths.contains(Path::new(&note.path)));
+    let edits = apply_edits(&cfg.wiki_root, &edit_index, &edited, &cfg.today)?;
+    let flagged: BTreeSet<PathBuf> = deletion
+        .partial
+        .iter()
+        .chain(&edits.flagged)
+        .cloned()
+        .collect();
 
     let paths: Vec<PathBuf> = written
         .iter()
         .chain(&deletion.edited)
         .chain(&supersession.edited)
+        .chain(&edits.flagged)
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -207,9 +231,20 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         deletions_applied,
         orphaned: deletion.orphaned.len() as u64,
         superseded,
+        flagged: flagged.len() as u64,
         from_seq,
         to_seq: Some(to_seq),
     })
+}
+
+/// The source ids of the messages that were edited and not deleted, in `records` order.
+/// Ids that do not parse are left out.
+fn edited_source_ids(records: &[ChangeRecord]) -> Vec<SourceId> {
+    records
+        .iter()
+        .filter(|r| r.edited_at.is_some() && !r.deleted)
+        .filter_map(|r| SourceId::parse(&r.source_id))
+        .collect()
 }
 
 /// Finds the supersessions that the proposed notes name (`supersedes`).
@@ -328,6 +363,7 @@ fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
         deletions_applied: report.deletions_applied,
         orphaned: report.orphaned,
         superseded: report.superseded,
+        flagged: report.flagged,
         outcome: Outcome::Ok,
         failure_group_key: None,
         failure_checks: Vec::new(),
@@ -354,6 +390,7 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         RunError::Write(_) => (Outcome::Failed, ErrorKind::Write, None, Vec::new()),
         RunError::Deletion(_) => (Outcome::Failed, ErrorKind::Deletion, None, Vec::new()),
         RunError::Supersede(_) => (Outcome::Failed, ErrorKind::Supersede, None, Vec::new()),
+        RunError::Edit(_) => (Outcome::Failed, ErrorKind::Edit, None, Vec::new()),
         RunError::Git(_) => (Outcome::Failed, ErrorKind::Git, None, Vec::new()),
         RunError::State(_) => (Outcome::Failed, ErrorKind::State, None, Vec::new()),
         RunError::Lock(_) | RunError::Runs(_) | RunError::Input(_) | RunError::Scan(_) => {
@@ -369,6 +406,7 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         deletions_applied: 0,
         orphaned: 0,
         superseded: 0,
+        flagged: 0,
         outcome,
         failure_group_key: group_key,
         failure_checks: checks,
