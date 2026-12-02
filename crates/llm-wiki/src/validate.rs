@@ -250,17 +250,32 @@ fn check_path(
             "path is already used by a note written earlier in this run",
         ));
     }
-    if windows_unsafe_name(folder) || windows_unsafe_name(file) {
+    // An update of a note already in the wiki keeps its path, even when Windows could not create
+    // it. Check 13 still applies to such an update.
+    let is_update = ctx.wiki_paths.contains(rel_path);
+    if !is_update && (windows_unsafe_name(folder) || windows_unsafe_name(file)) {
         out.push(violation(1, "path has a name that Windows does not allow"));
     }
-    if ctx
+    // A case-only difference clashes with a note in the wiki, a note earlier in this run, or a
+    // note in this proposal. On a case-insensitive file system they are the same file.
+    let differs_in_case_only =
+        |other: &str| other != rel_path && other.eq_ignore_ascii_case(rel_path);
+    let clashes = ctx
         .wiki_paths
         .iter()
-        .any(|other| other != rel_path && other.eq_ignore_ascii_case(rel_path))
-    {
+        .any(|other| differs_in_case_only(other))
+        || ctx
+            .earlier_paths
+            .iter()
+            .any(|other| differs_in_case_only(other))
+        || ctx
+            .batch_stems
+            .values()
+            .any(|other| differs_in_case_only(other));
+    if clashes {
         out.push(violation(
             1,
-            "path differs from a note in the wiki only in letter case",
+            "path differs from a note in the wiki, this run or this batch only in letter case",
         ));
     }
     check_stem_format(stem, out);
@@ -1605,6 +1620,114 @@ mod tests {
     #[test]
     fn plain_path_has_no_path_violation() {
         assert!(path_violations("notes/topic/2026-11-03-console.md", &[]).is_empty());
+    }
+
+    /// Runs the path part of check 1 with the paths of earlier groups in this run (`earlier`) and
+    /// the paths of this proposal (`batch`). `wiki` holds the paths already in the wiki.
+    fn path_violations_in_run(
+        rel_path: &str,
+        wiki: &[&str],
+        earlier: &[&str],
+        batch: &[&str],
+    ) -> Vec<Violation> {
+        let sources = all_sources();
+        let no_stems = StemMap::new();
+        let batch_stems: StemMap = batch
+            .iter()
+            .map(|p| (stem_of_rel(p).to_owned(), (*p).to_owned()))
+            .collect();
+        let wiki_paths: BTreeSet<String> = wiki.iter().map(|p| (*p).to_owned()).collect();
+        let earlier_paths: BTreeSet<String> = earlier.iter().map(|p| (*p).to_owned()).collect();
+        let no_facts = FactMap::new();
+        let no_notes = ExistingNotes::new();
+        let no_deleted = HashSet::new();
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &no_stems,
+            batch_stems: &batch_stems,
+            existing_facts: &no_facts,
+            batch_facts: &no_facts,
+            updatable_notes: &no_notes,
+            wiki_paths: &wiki_paths,
+            deleted_sources: &no_deleted,
+            earlier_paths: &earlier_paths,
+        };
+        let mut out = Vec::new();
+        check_path(rel_path, &ctx, &mut out);
+        out
+    }
+
+    fn has_case_clash(out: &[Violation]) -> bool {
+        out.iter().any(|v| v.message.contains("letter case"))
+    }
+
+    #[test]
+    fn case_clash_with_a_path_earlier_in_this_run_is_check_1() {
+        let out = path_violations_in_run(
+            "notes/Topic/2026-11-03-a.md",
+            &[],
+            &["notes/topic/2026-11-03-a.md"],
+            &[],
+        );
+        assert!(has_case_clash(&out), "{out:?}");
+        assert_eq!(checks(&out), vec![1]);
+    }
+
+    #[test]
+    fn case_clash_with_a_path_in_this_proposal_is_check_1() {
+        let out = path_violations_in_run(
+            "notes/Topic/2026-11-03-a.md",
+            &[],
+            &[],
+            &["notes/topic/2026-11-03-a.md"],
+        );
+        assert!(has_case_clash(&out), "{out:?}");
+    }
+
+    #[test]
+    fn same_path_earlier_in_this_run_is_not_a_case_clash() {
+        // The exact same path is refused by the "earlier in this run" rule, not by the case rule.
+        let out = path_violations_in_run(
+            "notes/topic/2026-11-03-a.md",
+            &[],
+            &["notes/topic/2026-11-03-a.md"],
+            &[],
+        );
+        assert!(!has_case_clash(&out), "{out:?}");
+    }
+
+    #[test]
+    fn reserved_name_of_an_existing_wiki_path_is_not_refused() {
+        // A note that Windows could not create is still updated at its own path.
+        let out = path_violations_in_run(
+            "notes/con/2026-11-03-a.md",
+            &["notes/con/2026-11-03-a.md"],
+            &[],
+            &[],
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn name_ending_in_dot_of_an_existing_wiki_path_is_not_refused() {
+        let out = path_violations_in_run(
+            "notes/topic./2026-11-03-a.md",
+            &["notes/topic./2026-11-03-a.md"],
+            &[],
+            &[],
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn reserved_name_that_is_not_in_the_wiki_is_still_refused() {
+        let out = path_violations_in_run(
+            "notes/con/2026-11-03-a.md",
+            &["notes/topic/2026-11-03-a.md"],
+            &[],
+            &[],
+        );
+        assert_eq!(checks(&out), vec![1]);
     }
 
     /// Checks one note with facts given, so check 6 cross-rules run. The keys of `existing` and
