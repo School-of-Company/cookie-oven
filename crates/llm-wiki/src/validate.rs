@@ -1617,4 +1617,164 @@ mod tests {
     fn check_5_passes_when_body_and_source_match() {
         assert!(checks(&check_with(MEETING_PATH, &valid_meeting())).is_empty());
     }
+
+    /// The sample decision with `from` replaced by `to`. Panics when `from` is not in the sample.
+    fn decision_with(from: &str, to: &str) -> String {
+        assert!(SAMPLE_DECISION.contains(from), "sample lacks {from:?}");
+        SAMPLE_DECISION.replacen(from, to, 1)
+    }
+
+    /// Checks `text` at `rel_path` as a rewrite. `shown` holds the notes whose full text was in the
+    /// prompt, `wiki` the paths in the wiki, `deleted` the source ids deleted in the batch.
+    fn check_rewrite_of(
+        rel_path: &str,
+        text: &str,
+        shown: &ExistingNotes,
+        wiki: &[&str],
+        deleted: &[&str],
+    ) -> Vec<Violation> {
+        let sources = all_sources();
+        let existing = StemMap::new();
+        let batch = batch_stems();
+        let no_facts = FactMap::new();
+        let wiki_paths: BTreeSet<String> = wiki.iter().map(|p| (*p).to_owned()).collect();
+        let deleted_ids: HashSet<SourceId> = deleted
+            .iter()
+            .map(|raw| SourceId::parse(raw).expect("test id"))
+            .collect();
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &existing,
+            batch_stems: &batch,
+            existing_facts: &no_facts,
+            batch_facts: &no_facts,
+            updatable_notes: shown,
+            wiki_paths: &wiki_paths,
+            deleted_sources: &deleted_ids,
+        };
+        validate_note(rel_path, text, &ctx)
+    }
+
+    /// The shown notes for a rewrite of `DECISION_PATH` whose old text is `old`.
+    fn shown_decision(old: &str) -> ExistingNotes {
+        let mut shown = ExistingNotes::new();
+        shown.insert(
+            DECISION_PATH.to_owned(),
+            existing_note_of(old).expect("old text parses"),
+        );
+        shown
+    }
+
+    /// Check 13 violations only. Other checks may fire on the same text and are not asserted here.
+    fn rewrite_violations(text: &str, old: &str) -> Vec<Violation> {
+        check_rewrite_of(
+            DECISION_PATH,
+            text,
+            &shown_decision(old),
+            &[DECISION_PATH],
+            &[],
+        )
+        .into_iter()
+        .filter(|v| v.check == 13)
+        .collect()
+    }
+
+    #[test]
+    fn rewrite_of_shown_note_without_changes_has_no_check_13() {
+        assert!(rewrite_violations(SAMPLE_DECISION, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn rewrite_of_note_not_shown_in_full_is_rejected() {
+        let v = check_rewrite_of(
+            DECISION_PATH,
+            SAMPLE_DECISION,
+            &ExistingNotes::new(),
+            &[DECISION_PATH],
+            &[],
+        );
+        assert!(v.iter().any(|v| v.check == 13));
+    }
+
+    #[test]
+    fn rewrite_dropping_a_source_is_rejected() {
+        let text = decision_with("  - discord:900000000000000103\n", "");
+        let v = rewrite_violations(&text, SAMPLE_DECISION);
+        assert!(!v.is_empty());
+        assert!(v[0].message.contains("discord:900000000000000103"));
+    }
+
+    #[test]
+    fn rewrite_dropping_only_a_deleted_source_is_allowed() {
+        let text = decision_with("  - discord:900000000000000103\n", "");
+        let v = check_rewrite_of(
+            DECISION_PATH,
+            &text,
+            &shown_decision(SAMPLE_DECISION),
+            &[DECISION_PATH],
+            &["discord:900000000000000103"],
+        );
+        assert!(!v.iter().any(|v| v.check == 13));
+    }
+
+    #[test]
+    fn rewrite_changing_created_is_rejected() {
+        let text = decision_with("created: 2026-11-02", "created: 2026-10-30");
+        assert!(!rewrite_violations(&text, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn rewrite_changing_type_is_rejected() {
+        let text = decision_with("type: decision", "type: topic");
+        assert!(!rewrite_violations(&text, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn rewrite_changing_supersedes_is_rejected() {
+        let text = decision_with("supersedes: []", "supersedes:\n  - \"[[2026-10-01-old]]\"");
+        assert!(!rewrite_violations(&text, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn rewrite_changing_superseded_by_is_rejected() {
+        let text = decision_with(
+            "superseded_by: null",
+            "superseded_by: \"[[2026-12-01-new]]\"",
+        );
+        assert!(!rewrite_violations(&text, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn rewrite_promoting_draft_to_active_is_allowed() {
+        let old = decision_with("status: active", "status: draft");
+        assert!(rewrite_violations(SAMPLE_DECISION, &old).is_empty());
+    }
+
+    #[test]
+    fn rewrite_demoting_active_to_draft_is_rejected() {
+        let text = decision_with("status: active", "status: draft");
+        assert!(!rewrite_violations(&text, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn rewrite_marking_active_as_superseded_is_rejected() {
+        let text = decision_with("status: active", "status: superseded");
+        assert!(!rewrite_violations(&text, SAMPLE_DECISION).is_empty());
+    }
+
+    #[test]
+    fn new_note_at_unused_path_is_not_checked_by_check_13() {
+        let text = decision_with("created: 2026-11-02", "created: 2026-10-30");
+        let v = check_rewrite_of(DECISION_PATH, &text, &ExistingNotes::new(), &[], &[]);
+        assert!(!v.iter().any(|v| v.check == 13));
+    }
+
+    #[test]
+    fn existing_note_of_reads_check_13_fields() {
+        let note = existing_note_of(SAMPLE_DECISION).expect("sample parses");
+        assert_eq!(note.status, "active");
+        assert_eq!(note.sources.len(), 3);
+        assert_eq!(note.supersedes, Value::Sequence(Vec::new()));
+        assert_eq!(note.superseded_by, Value::Null);
+    }
 }
