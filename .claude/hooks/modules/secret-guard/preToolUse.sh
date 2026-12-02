@@ -6,13 +6,15 @@
 #
 # 예전에는 1번만 검사했다. 그런데 `cat .env` 한 번이면 값이 대화와 로그에 그대로 남고, 실제로는
 # 그게 더 흔한 유출 경로다. 쓰기만 막는 것은 반쪽이었다.
+source "$(dirname "${BASH_SOURCE[0]}")/../../lib/input.sh"
 INPUT=$(cat)
-TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name')
+hook_detect || { echo "[Hook] secret-guard skipped: jq not installed" >&2; exit 0; }
+TOOL_NAME=$(hook_get .tool_name)
 
 # ── 1) 파일에 자격증명을 쓰려는 경우 ────────────────────────────────────────
 if [[ "$TOOL_NAME" == "Write" ]] || [[ "$TOOL_NAME" == "Edit" ]]; then
-    CONTENT=$(echo "$INPUT" | jq -r '.tool_input.content // .tool_input.new_string // empty')
-    FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // empty')
+    CONTENT=$(hook_get .tool_input.content .tool_input.new_string)
+    FILE_PATH=$(hook_get .tool_input.file_path)
     # .env 자체는 값을 담는 게 목적인 파일이라 검사 대상이 아니다 (커밋은 .gitignore 가 막는다).
     # 파일 *이름*으로만 판단한다. `*.env*` 로 경로 전체를 보면 `config.environment.ts` 같은 일반 코드까지
     # 검사에서 빠진다.
@@ -31,7 +33,7 @@ if [[ "$TOOL_NAME" == "Write" ]] || [[ "$TOOL_NAME" == "Edit" ]]; then
         "xox[baprs]-[A-Za-z0-9-]+"
     )
     for pattern in "${PATTERNS[@]}"; do
-        if printf "%s\n" "$CONTENT" | grep -qE "$pattern"; then
+        if printf "%s\n" "$CONTENT" | grep -qE -e "$pattern"; then
             echo "[Hook] Potential secret detected in $(basename "$FILE_PATH"). Pattern: $pattern" >&2
             echo "Possible secret or credential detected in the file content. Review before writing."
             exit 2
@@ -41,7 +43,7 @@ fi
 
 # ── 2) 시크릿 파일을 읽어 화면으로 꺼내려는 경우 ────────────────────────────
 if [[ "$TOOL_NAME" == "Bash" ]]; then
-    COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
+    COMMAND=$(hook_get .tool_input.command)
 
     # 값이 비어 있는 템플릿(.env.example 등)은 읽어도 문제가 없다. 다만 명령 전체를 통과시키면
     # `cat .env.example .env` 처럼 진짜 .env 를 함께 읽는 명령까지 열리므로, 템플릿 이름만 지우고

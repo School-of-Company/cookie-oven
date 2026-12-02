@@ -1,0 +1,832 @@
+//! One wiki generation run, from the change input to one git commit.
+//!
+//! Order of a run:
+//! 1. Take the run lock ([`RunLock`]) and read `last_seq`.
+//! 2. Record the start in the run log ([`Runs`]).
+//! 3. Read the changes after `last_seq`, group them, and scan the wiki folder.
+//! 4. Ask the model for each group, in order. One group that still fails stops the run.
+//! 5. Write the notes, apply the deletions, the supersessions and the edit marks, and commit the
+//!    notes, the edited notes and `last_seq` in one commit. Nothing is pushed.
+//!
+//! Steps 1 to 4 change no file. A run with no input stops after step 2 and makes no commit.
+//!
+//! # Failure during step 5
+//!
+//! - A write of planned files puts back the files it wrote in that call when a later file of the
+//!   same call fails. An old file gets its old text back, and a new file is removed. A file that
+//!   cannot be put back is named in the error. A write call that finished before the failure
+//!   stays written.
+//! - When the commit fails, the run unstages only the paths it staged in this run, with
+//!   `git reset -q -- <paths>`. It puts the old `last_seq` back. Nothing else is reset, and no
+//!   file is deleted for this.
+//! - When the commit was made before the failure (`HEAD` moved), nothing is undone. `last_seq`
+//!   keeps its new value.
+//!
+//! `last_seq` is not moved when the commit fails, so the next run reads the same input again.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
+use std::path::PathBuf;
+
+use llm_verify::SourceId;
+
+use crate::deletions::{DeletionError, plan_deletions};
+use crate::edits::{EditError, index_without_paths, plan_edits};
+use crate::generate::{
+    GenerateConfig, GenerateError, GroupOutcome, GroupScope, ProposedNote, RunContext,
+    generate_group, stem_of,
+};
+use crate::gitops::{GitError, commit_wiki};
+use crate::group::{Batch, Group, GroupConfig, group};
+use crate::index::{ScanError, WikiIndex, note_meta};
+use crate::input::{ChangeRecord, ChangeSource, InputError};
+use crate::lock::{LockError, RunLock};
+use crate::model::NoteModel;
+use crate::note::parse_note;
+use crate::prompt::civil_from_days;
+use crate::runs::{ErrorKind, Outcome, RunSummary, Runs, RunsError};
+use crate::state::{StateError, read_last_seq};
+use crate::supersede::{SupersedeError, plan_disk_supersessions, supersede_text};
+use crate::tools::SkipReason;
+use crate::validate::{Violation, facts_of};
+use crate::write::{Pending, WriteError, check_notes};
+
+/// Default number of change records read in one run.
+pub const DEFAULT_INPUT_LIMIT: usize = 500;
+
+/// The source, the model and the run log that one run uses.
+pub struct RunDeps<S, M> {
+    pub source: S,
+    pub model: M,
+    pub runs: Runs,
+}
+
+/// Settings for one run. The caller reads `claude_md`, `today` and the clock.
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    /// Top of the wiki git repository. Notes, `last_seq` and the lock live under it.
+    pub wiki_root: PathBuf,
+    /// Full text of the wiki's `CLAUDE.md`.
+    pub claude_md: String,
+    /// Most change records read in one run.
+    pub input_limit: usize,
+    pub group: GroupConfig,
+    pub generate: GenerateConfig,
+    /// Most existing notes listed in the prompt. Replaces `generate.index_limit`.
+    pub index_limit: usize,
+    /// UTC date as `YYYY-MM-DD`. Used to mark orphaned notes.
+    pub today: String,
+    /// Returns the current UTC time for the run log. See [`utc_timestamp`].
+    pub clock: fn() -> String,
+}
+
+/// Counts and sequence numbers of a run that finished.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunReport {
+    /// Groups handed to the model.
+    pub groups: u64,
+    /// Notes written in the commit.
+    pub notes_written: u64,
+    /// Groups where the model proposed `skip_group`. Same as `skips.len()`.
+    pub groups_skipped: u64,
+    /// Each skipped group with its reason, in group order. Stored in `run_skips`.
+    pub skips: Vec<(String, SkipReason)>,
+    /// Deleted messages whose sources were removed from the notes.
+    pub deletions_applied: u64,
+    /// Edited notes that have no source left.
+    pub orphaned: u64,
+    /// Old notes marked `superseded` by a new note in this run.
+    pub superseded: u64,
+    /// Notes marked `draft` or flagged for a changed or partly deleted source in this run. Each
+    /// note counts once, even when both steps marked it.
+    pub flagged: u64,
+    /// Smallest `seq` read in this run. `None` when the input was empty.
+    pub from_seq: Option<u64>,
+    /// Largest `seq` read in this run. `None` when the input was empty.
+    pub to_seq: Option<u64>,
+    /// Number of wiki files skipped or flagged by the scan. Same as `scan_problems.len()`.
+    pub scan_errors: u64,
+    /// Each scan problem, sorted by path. Only the path and the kind are kept, never file text.
+    pub scan_problems: Vec<ScanError>,
+    /// `true` when the commit was made but the run log row could not be finished.
+    pub run_log_failed: bool,
+}
+
+/// Why a run stopped. No variant carries message, note or key text.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// Another run holds the lock. Nothing was changed.
+    #[error("cannot take run lock")]
+    Lock(#[from] LockError),
+    /// `last_seq` could not be read. Nothing was changed.
+    #[error("cannot read last_seq")]
+    State(#[from] StateError),
+    /// The run log could not be written.
+    #[error("run log error")]
+    Runs(#[from] RunsError),
+    /// The change input could not be read or grouped.
+    #[error("input error")]
+    Input(#[from] InputError),
+    /// The wiki folder could not be scanned.
+    #[error("cannot scan wiki folder")]
+    Scan(#[source] io::Error),
+    /// The model call failed in a way that retrying later does not fix. Quota, key or budget.
+    #[error("model call stopped the run")]
+    ModelStopped,
+    /// The model call for one group failed. The group can be tried in a later run.
+    #[error("model call failed for group {group_key}")]
+    ModelFailed { group_key: String },
+    /// Every attempt for one group failed the checks. `checks` are the check numbers of the
+    /// last attempt.
+    #[error("proposals failed validation for group {group_key}")]
+    ValidationFailed { group_key: String, checks: Vec<u8> },
+    /// The notes could not be written. Some notes may be written already.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    /// The deletions could not be applied. Some notes may be edited already.
+    #[error(transparent)]
+    Deletion(#[from] DeletionError),
+    /// The supersessions could not be applied. Some notes may be edited already.
+    #[error(transparent)]
+    Supersede(#[from] SupersedeError),
+    /// The edit marks could not be applied. Some notes may be edited already.
+    #[error(transparent)]
+    Edit(#[from] EditError),
+    /// The commit could not be made.
+    #[error(transparent)]
+    Git(#[from] GitError),
+}
+
+/// Runs one generation pass. See the module doc for the order of steps.
+///
+/// Returns [`RunReport`] when the commit was made, or when the input was empty.
+/// Each run writes exactly one `runs` row. A failed run writes `failed` or `stopped` with the
+/// group key and check numbers. The original error is returned even when that row cannot be
+/// written. The run lock is released when this function returns.
+pub async fn run_once<S: ChangeSource, M: NoteModel>(
+    deps: &RunDeps<S, M>,
+    cfg: &RunConfig,
+) -> Result<RunReport, RunError> {
+    let _lock = RunLock::acquire(&cfg.wiki_root)?;
+    let last_seq = read_last_seq(&cfg.wiki_root)?;
+    let run = deps.runs.start(&(cfg.clock)(), last_seq)?;
+    match execute(deps, cfg, last_seq).await {
+        Ok(mut report) => {
+            // The commit is already made, so a failed run-log write must not fail the run.
+            report.run_log_failed = deps
+                .runs
+                .finish(run, &success_summary(cfg, &report))
+                .is_err();
+            Ok(report)
+        }
+        Err(err) => {
+            // The row keeps a NULL outcome when this write fails. That marks the run unfinished.
+            let _ = deps.runs.finish(run, &failure_summary(cfg, &err));
+            Err(err)
+        }
+    }
+}
+
+async fn execute<S: ChangeSource, M: NoteModel>(
+    deps: &RunDeps<S, M>,
+    cfg: &RunConfig,
+    last_seq: u64,
+) -> Result<RunReport, RunError> {
+    let records = deps.source.fetch(last_seq, cfg.input_limit)?;
+    if records.is_empty() {
+        return Ok(RunReport::default());
+    }
+    let from_seq = records.iter().map(|r| r.seq).min();
+    let edited = edited_source_ids(&records);
+    let batch = group(&records, &cfg.group)?;
+    let to_seq = batch.max_seq.unwrap_or(last_seq);
+    let index = WikiIndex::scan(&cfg.wiki_root).map_err(RunError::Scan)?;
+
+    let mut generate_cfg = cfg.generate.clone();
+    generate_cfg.index_limit = cfg.index_limit;
+    // Order: generate every group, plan the notes, deletions, supersessions and edit marks, write
+    // all planned files, then commit. Every planning step runs before the first file is written,
+    // so a failing step leaves the wiki folder as it was.
+    let Generated {
+        mut notes,
+        skips,
+        writers,
+    } = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
+    let (superseded_in_batch, disk_pairs) = plan_supersessions(&mut notes, &index, &cfg.today)?;
+
+    let written = check_notes(&cfg.wiki_root, &notes)?;
+    let mut pending = Pending::default();
+    for (note, rel) in notes.iter().zip(&written) {
+        pending.insert(rel.clone(), note.content.clone());
+    }
+    let deletion = plan_deletions(
+        &cfg.wiki_root,
+        &index,
+        &batch.deletions,
+        &cfg.today,
+        &mut pending,
+    )?;
+    let supersession =
+        plan_disk_supersessions(&cfg.wiki_root, &disk_pairs, &cfg.today, &mut pending)?;
+    let superseded = superseded_in_batch + supersession.edited.len() as u64;
+    // The writer of a note saw the edited messages of its own group. The edit step marks the rest.
+    let written_notes: Vec<WrittenNote> = notes
+        .iter()
+        .zip(&written)
+        .map(|(note, rel)| WrittenNote {
+            path: rel.clone(),
+            text: pending.get(rel).unwrap_or_default().to_owned(),
+            seen: writers.get(&note.path).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let edit_index = index_for_edits(&index, &written_notes);
+    let edits = plan_edits(
+        &cfg.wiki_root,
+        &edit_index,
+        &edited,
+        &cfg.today,
+        &mut pending,
+    )?;
+    pending.write_all(&cfg.wiki_root, |path, source| WriteError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let flagged = flagged_paths(&deletion.partial, &edits.flagged);
+
+    let paths = collect_commit_paths(
+        &written,
+        &deletion.edited,
+        &supersession.edited,
+        &edits.flagged,
+    );
+    let deletions_applied = batch.deletions.len() as u64;
+    let notes_written = written.len() as u64;
+    let message = commit_message(notes_written, deletions_applied, from_seq, to_seq);
+    commit_wiki(&cfg.wiki_root, &paths, to_seq, &message)?;
+
+    Ok(RunReport {
+        groups: batch.groups.len() as u64,
+        notes_written,
+        groups_skipped: skips.len() as u64,
+        skips,
+        deletions_applied,
+        orphaned: deletion.orphaned.len() as u64,
+        superseded,
+        flagged: flagged.len() as u64,
+        from_seq,
+        to_seq: Some(to_seq),
+        scan_errors: index.errors.len() as u64,
+        scan_problems: index.errors.clone(),
+        run_log_failed: false,
+    })
+}
+
+/// Paths for the one commit of a run: the written notes, then the notes edited by each step.
+/// Sorted, each path once.
+fn collect_commit_paths(
+    written: &[PathBuf],
+    deletion_edited: &[PathBuf],
+    supersession_edited: &[PathBuf],
+    edits_flagged: &[PathBuf],
+) -> Vec<PathBuf> {
+    written
+        .iter()
+        .chain(deletion_edited)
+        .chain(supersession_edited)
+        .chain(edits_flagged)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Notes flagged in this run: those that lost some sources and those with edited sources.
+/// A note in both lists is returned once.
+fn flagged_paths(deletion_partial: &[PathBuf], edits_flagged: &[PathBuf]) -> BTreeSet<PathBuf> {
+    deletion_partial
+        .iter()
+        .chain(edits_flagged)
+        .cloned()
+        .collect()
+}
+
+/// Commit message of a run: notes written, deletions applied and the `seq` range.
+fn commit_message(
+    notes_written: u64,
+    deletions_applied: u64,
+    from_seq: Option<u64>,
+    to_seq: u64,
+) -> String {
+    format!(
+        "wiki: 노트 {notes_written}개 반영, 삭제 {deletions_applied}건 (seq {}..{to_seq})",
+        from_seq.unwrap_or(to_seq)
+    )
+}
+
+/// The source ids of the messages that were edited and not deleted, in `records` order.
+/// Ids that do not parse are left out.
+fn edited_source_ids(records: &[ChangeRecord]) -> Vec<SourceId> {
+    records
+        .iter()
+        .filter(|r| r.edited_at.is_some() && !r.deleted)
+        .filter_map(|r| SourceId::parse(&r.source_id))
+        .collect()
+}
+
+/// Finds the supersessions that the proposed notes name (`supersedes`).
+///
+/// An old note that this run proposes is edited in `notes` in memory, before anything is written.
+/// Any other old note is returned as a pair for [`apply_supersessions`]. Returns the number of
+/// proposed notes that were edited, and those pairs.
+fn plan_supersessions(
+    notes: &mut [ProposedNote],
+    index: &WikiIndex,
+    today: &str,
+) -> Result<(u64, Vec<(PathBuf, String)>), RunError> {
+    let pairs: Vec<(String, String)> = notes
+        .iter()
+        .flat_map(|note| {
+            let new_stem = stem_of(&note.path);
+            facts_of(&note.content)
+                .map(|facts| facts.supersedes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |old| (old, new_stem.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let disk_stems = index.file_stems();
+    let mut edited_in_batch = 0;
+    let mut on_disk = Vec::new();
+    for (old, new_stem) in pairs {
+        if let Some(note) = notes.iter_mut().find(|n| stem_of(&n.path) == old) {
+            let path = PathBuf::from(&note.path);
+            if let Some(text) =
+                supersede_text(&note.content, &new_stem, today).map_err(|fault| fault.at(&path))?
+            {
+                note.content = text;
+                edited_in_batch += 1;
+            }
+        } else {
+            let rel = disk_stems.get(&old).ok_or(SupersedeError::UnknownStem)?;
+            on_disk.push((PathBuf::from(rel), new_stem));
+        }
+    }
+    Ok((edited_in_batch, on_disk))
+}
+
+/// Asks the model for every group, in order. Returns the notes to write and the skipped groups
+/// with their reasons.
+///
+/// Writes nothing. The first group that fails stops the loop, so no note is written for a
+/// batch that is not complete.
+async fn generate_all<M: NoteModel>(
+    model: &M,
+    cfg: &RunConfig,
+    batch: &Batch,
+    index: &WikiIndex,
+    generate_cfg: &GenerateConfig,
+) -> Result<Generated, RunError> {
+    let mut ctx = RunContext::default();
+    let deleted: HashSet<SourceId> = batch.deletions.iter().cloned().collect();
+    let scope = GroupScope {
+        index,
+        wiki_root: &cfg.wiki_root,
+        deleted: &deleted,
+    };
+    let mut notes: Vec<ProposedNote> = Vec::new();
+    let mut skips: Vec<(String, SkipReason)> = Vec::new();
+    let mut writers: HashMap<String, HashSet<SourceId>> = HashMap::new();
+    for group in &batch.groups {
+        let key = group_key(group);
+        match generate_group(model, &cfg.claude_md, group, &scope, &ctx, generate_cfg).await {
+            Ok(GroupOutcome::Notes(found)) => {
+                let group_edited: HashSet<SourceId> =
+                    edited_source_ids(&group.records).into_iter().collect();
+                for note in found {
+                    // Check 1 refuses a later proposal to this path, so no note is replaced here.
+                    ctx.extra_stems
+                        .insert(stem_of(&note.path), note.path.clone());
+                    if let Some(facts) = facts_of(&note.content) {
+                        ctx.extra_facts.insert(stem_of(&note.path), facts);
+                    }
+                    writers.insert(note.path.clone(), group_edited.clone());
+                    notes.push(note);
+                }
+            }
+            Ok(GroupOutcome::Skipped { reason }) => skips.push((key, reason)),
+            Err(GenerateError::Model(err)) if err.is_run_fatal() => {
+                return Err(RunError::ModelStopped);
+            }
+            Err(GenerateError::Model(_)) => {
+                return Err(RunError::ModelFailed { group_key: key });
+            }
+            Err(GenerateError::ValidationFailed { violations, .. }) => {
+                return Err(RunError::ValidationFailed {
+                    group_key: key,
+                    checks: check_numbers(&violations),
+                });
+            }
+        }
+    }
+    Ok(Generated {
+        notes,
+        skips,
+        writers,
+    })
+}
+
+/// What [`generate_all`] returns.
+struct Generated {
+    notes: Vec<ProposedNote>,
+    skips: Vec<(String, SkipReason)>,
+    /// For each note path: the edited source ids that the group which wrote the note held.
+    writers: HashMap<String, HashSet<SourceId>>,
+}
+
+/// A note that this run writes: its path, its text after every planning step, and the edited
+/// source ids its writer group held.
+struct WrittenNote {
+    path: PathBuf,
+    text: String,
+    seen: HashSet<SourceId>,
+}
+
+/// The index that the edit step reads. Notes that this run writes are read from their final text.
+/// Only the edited sources that their writer did not see stay as their sources, so the edit mark
+/// is still added when a note cites an edit its writer never saw. Other notes come from `index`.
+fn index_for_edits(index: &WikiIndex, written: &[WrittenNote]) -> WikiIndex {
+    let paths: BTreeSet<PathBuf> = written.iter().map(|note| note.path.clone()).collect();
+    let mut out = index_without_paths(index, &paths);
+    for note in written {
+        let Ok(parsed) = parse_note(&note.text) else {
+            continue;
+        };
+        let rel = note.path.to_string_lossy().replace('\\', "/");
+        let stem = note
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut meta = note_meta(rel, stem, &parsed);
+        meta.sources.retain(|id| !note.seen.contains(id));
+        out.notes.push(meta);
+    }
+    out
+}
+
+/// `<source>:<channel_id>:<first seq>`. The first seq is the smallest `seq` in the group.
+fn group_key(group: &Group) -> String {
+    let first = group.records.iter().map(|r| r.seq).min().unwrap_or(0);
+    format!("{}:{}:{first}", group.key.source, group.key.channel_id)
+}
+
+/// Sorted, unique check numbers of the violations.
+fn check_numbers(violations: &[Violation]) -> Vec<u8> {
+    violations
+        .iter()
+        .map(|v| v.check)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
+    RunSummary {
+        finished_at: (cfg.clock)(),
+        to_seq: report.to_seq,
+        groups: report.groups,
+        notes_written: report.notes_written,
+        groups_skipped: report.groups_skipped,
+        deletions_applied: report.deletions_applied,
+        orphaned: report.orphaned,
+        superseded: report.superseded,
+        flagged: report.flagged,
+        scan_errors: report.scan_errors,
+        outcome: Outcome::Ok,
+        failure_group_key: None,
+        failure_checks: Vec::new(),
+        error_kind: None,
+        skips: report.skips.clone(),
+    }
+}
+
+fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
+    let (outcome, kind, group_key, checks) = match err {
+        RunError::ModelStopped => (Outcome::Stopped, ErrorKind::Model, None, Vec::new()),
+        RunError::ModelFailed { group_key } => (
+            Outcome::Failed,
+            ErrorKind::Model,
+            Some(group_key.clone()),
+            Vec::new(),
+        ),
+        RunError::ValidationFailed { group_key, checks } => (
+            Outcome::Failed,
+            ErrorKind::Validation,
+            Some(group_key.clone()),
+            checks.clone(),
+        ),
+        RunError::Write(_) => (Outcome::Failed, ErrorKind::Write, None, Vec::new()),
+        RunError::Deletion(_) => (Outcome::Failed, ErrorKind::Deletion, None, Vec::new()),
+        RunError::Supersede(_) => (Outcome::Failed, ErrorKind::Supersede, None, Vec::new()),
+        RunError::Edit(_) => (Outcome::Failed, ErrorKind::Edit, None, Vec::new()),
+        RunError::Git(_) => (Outcome::Failed, ErrorKind::Git, None, Vec::new()),
+        RunError::State(_) => (Outcome::Failed, ErrorKind::State, None, Vec::new()),
+        RunError::Lock(_) | RunError::Runs(_) | RunError::Input(_) | RunError::Scan(_) => {
+            (Outcome::Failed, ErrorKind::Other, None, Vec::new())
+        }
+    };
+    RunSummary {
+        finished_at: (cfg.clock)(),
+        to_seq: None,
+        groups: 0,
+        notes_written: 0,
+        groups_skipped: 0,
+        deletions_applied: 0,
+        orphaned: 0,
+        superseded: 0,
+        flagged: 0,
+        // The scan result is not known when the run fails early, so no count is stored.
+        scan_errors: 0,
+        outcome,
+        failure_group_key: group_key,
+        failure_checks: checks,
+        error_kind: Some(kind),
+        skips: Vec::new(),
+    }
+}
+
+/// `YYYY-MM-DD` in UTC for Unix seconds. Use it for [`RunConfig::today`].
+pub fn utc_date(unix_secs: i64) -> String {
+    let (year, month, day) = civil_from_days(unix_secs.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` in UTC for Unix seconds. Used as the run log time.
+pub fn utc_timestamp(unix_secs: i64) -> String {
+    let secs = unix_secs.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        utc_date(unix_secs),
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    // GroupKey is not imported in the parent module, so import it here.
+    use crate::deletions::SourceNotes;
+    use crate::group::GroupKey;
+
+    // Path helper for the pure path tests.
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    // One change record with fixed fields, only the tested ones change.
+    fn change(seq: u64, source_id: &str, edited: bool, deleted: bool) -> ChangeRecord {
+        ChangeRecord {
+            seq,
+            source_id: source_id.to_owned(),
+            channel_id: "c1".to_owned(),
+            channel_name: "general".to_owned(),
+            parent_channel_id: None,
+            author_name: "홍".to_owned(),
+            ts: 1_700_000_000,
+            text: "내용".to_owned(),
+            url: String::new(),
+            edited_at: if edited { Some(1_700_000_100) } else { None },
+            deleted,
+            batch_id: None,
+        }
+    }
+
+    // RunConfig with a fixed clock, for the summary tests.
+    fn cfg() -> RunConfig {
+        RunConfig {
+            wiki_root: p("wiki"),
+            claude_md: String::new(),
+            input_limit: DEFAULT_INPUT_LIMIT,
+            group: GroupConfig::default(),
+            generate: GenerateConfig::default(),
+            index_limit: 200,
+            today: "2026-12-02".to_owned(),
+            clock: || "2026-12-02T00:00:00Z".to_owned(),
+        }
+    }
+
+    /// A note text that cites `discord:2`, with `status: active`.
+    const CITES_2: &str = "---\ntitle: a\ntype: topic\nstatus: active\nsource: [discord:2]\nupdated: 2026-03-01\n---\n# 본문\n";
+
+    fn written_note(seen: &[&str]) -> WrittenNote {
+        WrittenNote {
+            path: p("notes/topic/2026-03-01-a.md"),
+            text: CITES_2.to_owned(),
+            seen: seen
+                .iter()
+                .map(|raw| SourceId::parse(raw).expect("id"))
+                .collect(),
+        }
+    }
+
+    fn index_with_old_note() -> WikiIndex {
+        let parsed = parse_note(CITES_2).expect("parse");
+        WikiIndex {
+            notes: vec![note_meta(
+                "notes/topic/2026-03-01-a.md".to_owned(),
+                "2026-03-01-a".to_owned(),
+                &parsed,
+            )],
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn note_written_by_a_group_that_did_not_see_the_edit_is_still_marked() {
+        // The writer group did not hold the edited discord:2, so the note keeps it as a source.
+        let out = index_for_edits(&index_with_old_note(), &[written_note(&[])]);
+        let cited = SourceNotes::from_index(&out);
+        assert_eq!(
+            cited.paths_for(&SourceId::parse("discord:2").expect("id")),
+            ["notes/topic/2026-03-01-a.md".to_owned()]
+        );
+    }
+
+    #[test]
+    fn note_written_by_a_group_that_saw_the_edit_is_not_marked() {
+        let out = index_for_edits(&index_with_old_note(), &[written_note(&["discord:2"])]);
+        let cited = SourceNotes::from_index(&out);
+        assert!(
+            cited
+                .paths_for(&SourceId::parse("discord:2").expect("id"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_written_path() {
+        let paths = collect_commit_paths(&[p("a.md")], &[], &[], &[]);
+        assert_eq!(paths, vec![p("a.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_deletion_edited_path() {
+        let paths = collect_commit_paths(&[], &[p("b.md")], &[], &[]);
+        assert_eq!(paths, vec![p("b.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_supersession_edited_path() {
+        let paths = collect_commit_paths(&[], &[], &[p("c.md")], &[]);
+        assert_eq!(paths, vec![p("c.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_keeps_edits_flagged_path() {
+        let paths = collect_commit_paths(&[], &[], &[], &[p("d.md")]);
+        assert_eq!(paths, vec![p("d.md")]);
+    }
+
+    #[test]
+    fn collect_commit_paths_lists_each_path_once_sorted() {
+        let written = [p("c.md"), p("a.md")];
+        let deletion_edited = [p("a.md"), p("b.md")];
+        let edits_flagged = [p("c.md")];
+        let paths = collect_commit_paths(&written, &deletion_edited, &[], &edits_flagged);
+        assert_eq!(paths, vec![p("a.md"), p("b.md"), p("c.md")]);
+    }
+
+    #[test]
+    fn flagged_paths_counts_a_note_in_both_lists_once() {
+        let set = flagged_paths(&[p("a.md"), p("b.md")], &[p("b.md"), p("c.md")]);
+        let paths: Vec<PathBuf> = set.into_iter().collect();
+        assert_eq!(paths, vec![p("a.md"), p("b.md"), p("c.md")]);
+    }
+
+    #[test]
+    fn commit_message_with_notes_and_seq_range() {
+        let message = commit_message(2, 1, Some(4), 9);
+        assert_eq!(message, "wiki: 노트 2개 반영, 삭제 1건 (seq 4..9)");
+    }
+
+    #[test]
+    fn commit_message_without_input_range_uses_to_seq() {
+        let message = commit_message(0, 0, None, 7);
+        assert_eq!(message, "wiki: 노트 0개 반영, 삭제 0건 (seq 7..7)");
+    }
+
+    #[test]
+    fn edited_source_ids_skips_deleted_unedited_and_malformed() {
+        let records = vec![
+            change(1, "discord:900000000000000101", true, false),
+            change(2, "discord:900000000000000102", true, true),
+            change(3, "discord:900000000000000103", false, false),
+            change(4, "nocolon", true, false),
+            change(5, "discord:900000000000000105", true, false),
+        ];
+        let ids = edited_source_ids(&records);
+        let expected = vec![
+            SourceId::parse("discord:900000000000000101").expect("seq 1"),
+            SourceId::parse("discord:900000000000000105").expect("seq 5"),
+        ];
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn group_key_uses_smallest_seq() {
+        let group = Group {
+            key: GroupKey {
+                source: "discord".to_owned(),
+                channel_id: "c1".to_owned(),
+            },
+            records: vec![
+                change(5, "discord:900000000000000105", false, false),
+                change(3, "discord:900000000000000103", false, false),
+            ],
+        };
+        assert_eq!(group_key(&group), "discord:c1:3");
+    }
+
+    #[test]
+    fn check_numbers_are_sorted_and_unique() {
+        let violations = vec![
+            Violation {
+                check: 6,
+                message: "first".to_owned(),
+            },
+            Violation {
+                check: 0,
+                message: "second".to_owned(),
+            },
+            Violation {
+                check: 6,
+                message: "third".to_owned(),
+            },
+        ];
+        assert_eq!(check_numbers(&violations), vec![0u8, 6u8]);
+    }
+
+    #[test]
+    fn failure_summary_of_model_stop_is_stopped() {
+        let summary = failure_summary(&cfg(), &RunError::ModelStopped);
+        assert_eq!(summary.outcome, Outcome::Stopped);
+        assert_eq!(summary.error_kind, Some(ErrorKind::Model));
+        assert!(summary.failure_group_key.is_none());
+        assert!(summary.failure_checks.is_empty());
+    }
+
+    #[test]
+    fn failure_summary_of_validation_keeps_group_key_and_checks() {
+        let err = RunError::ValidationFailed {
+            group_key: "discord:c1:1".to_owned(),
+            checks: vec![0u8, 6u8],
+        };
+        let summary = failure_summary(&cfg(), &err);
+        assert_eq!(summary.outcome, Outcome::Failed);
+        assert_eq!(summary.error_kind, Some(ErrorKind::Validation));
+        assert_eq!(summary.failure_group_key, Some("discord:c1:1".to_owned()));
+        assert_eq!(summary.failure_checks, vec![0u8, 6u8]);
+    }
+
+    #[test]
+    fn success_summary_copies_report_counts() {
+        let report = RunReport {
+            groups: 2,
+            notes_written: 3,
+            groups_skipped: 1,
+            skips: vec![("discord:c1:1".to_owned(), SkipReason::Chitchat)],
+            deletions_applied: 1,
+            orphaned: 1,
+            superseded: 2,
+            flagged: 4,
+            from_seq: Some(1),
+            to_seq: Some(9),
+            scan_errors: 0,
+            scan_problems: Vec::new(),
+            run_log_failed: false,
+        };
+        let expected = RunSummary {
+            finished_at: "2026-12-02T00:00:00Z".to_owned(),
+            to_seq: Some(9),
+            groups: 2,
+            notes_written: 3,
+            groups_skipped: 1,
+            deletions_applied: 1,
+            orphaned: 1,
+            superseded: 2,
+            flagged: 4,
+            scan_errors: 0,
+            outcome: Outcome::Ok,
+            failure_group_key: None,
+            failure_checks: Vec::new(),
+            error_kind: None,
+            skips: report.skips.clone(),
+        };
+        assert_eq!(success_summary(&cfg(), &report), expected);
+    }
+}
