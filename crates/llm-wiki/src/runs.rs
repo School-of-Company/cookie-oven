@@ -8,6 +8,8 @@ use std::path::Path;
 
 use rusqlite::{Connection, params};
 
+use crate::tools::SkipReason;
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
@@ -23,6 +25,11 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS runs (
     failure_group_key TEXT,
     failure_checks TEXT,
     error_kind TEXT
+);
+CREATE TABLE IF NOT EXISTS run_skips (
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    group_key TEXT NOT NULL,
+    reason TEXT NOT NULL
 )";
 
 /// Identifies one row of the `runs` table.
@@ -96,6 +103,9 @@ pub struct RunSummary {
     /// Check numbers that failed. Stored as a comma-separated list. Empty stores NULL.
     pub failure_checks: Vec<u8>,
     pub error_kind: Option<ErrorKind>,
+    /// Skipped groups: group key and fixed reason. One `run_skips` row each. Written in the same
+    /// transaction as the run row.
+    pub skips: Vec<(String, SkipReason)>,
 }
 
 /// Why a run could not be recorded.
@@ -145,7 +155,9 @@ impl Runs {
     pub fn finish(&self, id: RunId, summary: &RunSummary) -> Result<(), RunsError> {
         let to_seq = summary.to_seq.map(to_i64).transpose()?;
         let checks = join_checks(&summary.failure_checks);
-        let changed = self.conn.execute(
+        // One transaction: the run row and its skips are either both written or neither.
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
             "UPDATE runs SET finished_at = ?2, to_seq = ?3, groups = ?4, notes_written = ?5,
                 groups_skipped = ?6, deletions_applied = ?7, orphaned = ?8, outcome = ?9,
                 failure_group_key = ?10, failure_checks = ?11, error_kind = ?12
@@ -165,11 +177,17 @@ impl Runs {
                 summary.error_kind.map(ErrorKind::as_str),
             ],
         )?;
-        if changed == 1 {
-            Ok(())
-        } else {
-            Err(RunsError::UnknownRun)
+        if changed != 1 {
+            return Err(RunsError::UnknownRun);
         }
+        for (group_key, reason) in &summary.skips {
+            tx.execute(
+                "INSERT INTO run_skips (run_id, group_key, reason) VALUES (?1, ?2, ?3)",
+                params![id.0, group_key, reason.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -215,7 +233,120 @@ mod tests {
             failure_group_key: None,
             failure_checks: Vec::new(),
             error_kind: None,
+            skips: Vec::new(),
         }
+    }
+
+    #[test]
+    fn skips_are_stored_with_group_key_and_reason() {
+        let (dir, runs) = open_temp();
+        let id = runs.start("2026-12-02T00:00:00Z", 1).expect("start");
+        let mut s = summary(Outcome::Ok);
+        s.skips = vec![
+            ("discord:c1:1".to_owned(), SkipReason::Chitchat),
+            (
+                "discord:c2:7".to_owned(),
+                SkipReason::SuspiciousInstructions,
+            ),
+        ];
+        runs.finish(id, &s).expect("finish");
+        let conn = Connection::open(dir.path().join("runs.sqlite")).expect("reopen");
+        let mut stmt = conn
+            .prepare("SELECT run_id, group_key, reason FROM run_skips ORDER BY group_key")
+            .expect("prepare");
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            vec![
+                (id.0, "discord:c1:1".to_owned(), "chitchat".to_owned()),
+                (
+                    id.0,
+                    "discord:c2:7".to_owned(),
+                    "suspicious_instructions".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn run_skips_table_has_no_text_column() {
+        let (dir, _runs) = open_temp();
+        let conn = Connection::open(dir.path().join("runs.sqlite")).expect("reopen");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(run_skips)")
+            .expect("prepare");
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get::<usize, String>(1))
+            .expect("query_map")
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .expect("rows");
+        assert_eq!(names, ["run_id", "group_key", "reason"]);
+    }
+
+    #[test]
+    fn unknown_run_writes_no_skip_rows() {
+        let (dir, runs) = open_temp();
+        let mut s = summary(Outcome::Ok);
+        s.skips = vec![("discord:c1:1".to_owned(), SkipReason::Chitchat)];
+        let err = runs.finish(RunId(999), &s).unwrap_err();
+        assert!(matches!(err, RunsError::UnknownRun));
+        let conn = Connection::open(dir.path().join("runs.sqlite")).expect("reopen");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM run_skips", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn database_from_before_run_skips_still_opens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runs.sqlite");
+        {
+            // The `runs` table as the previous version created it. No `run_skips` table.
+            let old = Connection::open(&path).expect("create old db");
+            old.execute_batch(
+                "CREATE TABLE runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    from_seq INTEGER NOT NULL,
+                    to_seq INTEGER,
+                    groups INTEGER NOT NULL DEFAULT 0,
+                    notes_written INTEGER NOT NULL DEFAULT 0,
+                    groups_skipped INTEGER NOT NULL DEFAULT 0,
+                    deletions_applied INTEGER NOT NULL DEFAULT 0,
+                    orphaned INTEGER NOT NULL DEFAULT 0,
+                    outcome TEXT,
+                    failure_group_key TEXT,
+                    failure_checks TEXT,
+                    error_kind TEXT
+                );
+                INSERT INTO runs (started_at, from_seq, outcome) VALUES ('2026-11-01T00:00:00Z', 1, 'ok');",
+            )
+            .expect("old schema");
+        }
+        let runs = Runs::open(&path).expect("old db opens with the new code");
+        let id = runs.start("2026-12-02T00:00:00Z", 5).expect("start");
+        let mut s = summary(Outcome::Ok);
+        s.skips = vec![("discord:c1:5".to_owned(), SkipReason::Unclear)];
+        runs.finish(id, &s).expect("finish on old db");
+        let conn = Connection::open(&path).expect("reopen");
+        let reason: String = conn
+            .query_row(
+                "SELECT reason FROM run_skips WHERE run_id = ?1",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .expect("skip row");
+        assert_eq!(reason, "unclear");
+        let old_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .expect("old row kept");
+        assert_eq!(old_rows, 2);
     }
 
     #[test]

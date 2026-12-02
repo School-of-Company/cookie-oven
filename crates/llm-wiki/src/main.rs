@@ -508,6 +508,7 @@ mod tests {
             groups: 2,
             notes_written: 1,
             groups_skipped: 0,
+            skips: Vec::new(),
             deletions_applied: 3,
             orphaned: 1,
             from_seq: Some(5),

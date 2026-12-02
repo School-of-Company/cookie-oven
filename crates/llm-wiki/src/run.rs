@@ -34,6 +34,7 @@ use crate::model::NoteModel;
 use crate::prompt::civil_from_days;
 use crate::runs::{ErrorKind, Outcome, RunSummary, Runs, RunsError};
 use crate::state::{StateError, read_last_seq};
+use crate::tools::SkipReason;
 use crate::validate::Violation;
 use crate::write::{WriteError, write_notes};
 
@@ -73,8 +74,10 @@ pub struct RunReport {
     pub groups: u64,
     /// Notes written in the commit.
     pub notes_written: u64,
-    /// Groups where the model proposed `skip_group`.
+    /// Groups where the model proposed `skip_group`. Same as `skips.len()`.
     pub groups_skipped: u64,
+    /// Each skipped group with its reason, in group order. Stored in `run_skips`.
+    pub skips: Vec<(String, SkipReason)>,
     /// Deleted messages whose sources were removed from the notes.
     pub deletions_applied: u64,
     /// Edited notes that have no source left.
@@ -166,8 +169,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
 
     let mut generate_cfg = cfg.generate.clone();
     generate_cfg.index_limit = cfg.index_limit;
-    let (notes, groups_skipped) =
-        generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
+    let (notes, skips) = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
 
     let written = write_notes(&cfg.wiki_root, &notes)?;
     let deletion = apply_deletions(&cfg.wiki_root, &index, &batch.deletions, &cfg.today)?;
@@ -190,7 +192,8 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     Ok(RunReport {
         groups: batch.groups.len() as u64,
         notes_written,
-        groups_skipped,
+        groups_skipped: skips.len() as u64,
+        skips,
         deletions_applied,
         orphaned: deletion.orphaned.len() as u64,
         from_seq,
@@ -198,7 +201,8 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     })
 }
 
-/// Asks the model for every group, in order. Returns the notes to write and the skip count.
+/// Asks the model for every group, in order. Returns the notes to write and the skipped groups
+/// with their reasons.
 ///
 /// Writes nothing. The first group that fails stops the loop, so no note is written for a
 /// batch that is not complete.
@@ -208,10 +212,10 @@ async fn generate_all<M: NoteModel>(
     batch: &Batch,
     index: &WikiIndex,
     generate_cfg: &GenerateConfig,
-) -> Result<(Vec<ProposedNote>, u64), RunError> {
+) -> Result<(Vec<ProposedNote>, Vec<(String, SkipReason)>), RunError> {
     let mut ctx = RunContext::default();
     let mut notes: Vec<ProposedNote> = Vec::new();
-    let mut skipped = 0;
+    let mut skips: Vec<(String, SkipReason)> = Vec::new();
     for group in &batch.groups {
         let key = group_key(group);
         match generate_group(model, &cfg.claude_md, group, index, &ctx, generate_cfg).await {
@@ -224,7 +228,7 @@ async fn generate_all<M: NoteModel>(
                     notes.push(note);
                 }
             }
-            Ok(GroupOutcome::Skipped { .. }) => skipped += 1,
+            Ok(GroupOutcome::Skipped { reason }) => skips.push((key, reason)),
             Err(GenerateError::Model(err)) if err.is_run_fatal() => {
                 return Err(RunError::ModelStopped);
             }
@@ -239,7 +243,7 @@ async fn generate_all<M: NoteModel>(
             }
         }
     }
-    Ok((notes, skipped))
+    Ok((notes, skips))
 }
 
 /// `<source>:<channel_id>:<first seq>`. The first seq is the smallest `seq` in the group.
@@ -271,6 +275,7 @@ fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
         failure_group_key: None,
         failure_checks: Vec::new(),
         error_kind: None,
+        skips: report.skips.clone(),
     }
 }
 
@@ -309,6 +314,7 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         failure_group_key: group_key,
         failure_checks: checks,
         error_kind: Some(kind),
+        skips: Vec::new(),
     }
 }
 
@@ -775,6 +781,66 @@ mod tests {
             "commit holds last_seq: {files}"
         );
         assert!(!files.contains("notes/"), "commit holds no notes: {files}");
+    }
+
+    #[tokio::test]
+    async fn skipped_group_is_recorded_with_its_key_and_reason() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let skip = calls_reply(&[(
+            "c1",
+            "skip_group",
+            json!({"reason": "chitchat"}).to_string(),
+        )]);
+        let deps = open_deps(sample_records(), vec![skip], runs_dir.path());
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("skip batch succeeds");
+
+        assert_eq!(
+            report.skips,
+            vec![("discord:c1:1".to_owned(), SkipReason::Chitchat)]
+        );
+        let conn = rusqlite::Connection::open(runs_dir.path().join("runs.sqlite")).expect("open");
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT group_key, reason FROM run_skips")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            vec![("discord:c1:1".to_owned(), "chitchat".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_run_records_no_skips() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let mut records = sample_records();
+        let mut other = record(4, "discord:900000000000000201");
+        other.channel_id = "c2".to_owned();
+        records.push(other);
+        let skip = calls_reply(&[(
+            "c1",
+            "skip_group",
+            json!({"reason": "chitchat"}).to_string(),
+        )]);
+        let deps = open_deps(records, vec![skip, text_reply()], runs_dir.path());
+
+        let err = run_once(&deps, &config(repo.path()))
+            .await
+            .expect_err("second group fails the batch");
+
+        assert!(matches!(err, RunError::ValidationFailed { .. }));
+        let conn = rusqlite::Connection::open(runs_dir.path().join("runs.sqlite")).expect("open");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM run_skips", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
