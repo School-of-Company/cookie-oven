@@ -112,6 +112,7 @@ pub fn exit_code_for(err: &RunError) -> u8 {
         | RunError::Scan(_)
         | RunError::Write(_)
         | RunError::Deletion(_)
+        | RunError::Supersede(_)
         | RunError::Git(_) => EXIT_ERROR,
     }
 }
@@ -129,6 +130,7 @@ pub fn error_label(err: &RunError) -> &'static str {
         RunError::ValidationFailed { .. } => "validation",
         RunError::Write(_) => "write",
         RunError::Deletion(_) => "deletion",
+        RunError::Supersede(_) => "supersede",
         RunError::Git(_) => "git",
     }
 }
@@ -148,12 +150,13 @@ pub fn failure_line(err: &RunError) -> Option<String> {
 pub fn report_line(report: &RunReport) -> String {
     match (report.from_seq, report.to_seq) {
         (Some(from), Some(to)) => format!(
-            "ok groups={} notes={} skipped={} deletions={} orphaned={} seq={from}..{to}",
+            "ok groups={} notes={} skipped={} deletions={} orphaned={} superseded={} seq={from}..{to}",
             report.groups,
             report.notes_written,
             report.groups_skipped,
             report.deletions_applied,
             report.orphaned,
+            report.superseded,
         ),
         _ => "ok nothing to do".to_owned(),
     }
@@ -519,12 +522,13 @@ mod tests {
             skips: Vec::new(),
             deletions_applied: 3,
             orphaned: 1,
+            superseded: 2,
             from_seq: Some(5),
             to_seq: Some(9),
         };
         assert_eq!(
             report_line(&report),
-            "ok groups=2 notes=1 skipped=0 deletions=3 orphaned=1 seq=5..9"
+            "ok groups=2 notes=1 skipped=0 deletions=3 orphaned=1 superseded=2 seq=5..9"
         );
     }
 

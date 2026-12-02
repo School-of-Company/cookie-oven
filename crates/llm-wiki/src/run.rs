@@ -5,8 +5,8 @@
 //! 2. Record the start in the run log ([`Runs`]).
 //! 3. Read the changes after `last_seq`, group them, and scan the wiki folder.
 //! 4. Ask the model for each group, in order. One group that still fails stops the run.
-//! 5. Write the notes, apply the deletions, and commit the notes, the edited notes and `last_seq`
-//!    in one commit. Nothing is pushed.
+//! 5. Write the notes, apply the deletions and the supersessions, and commit the notes, the edited
+//!    notes and `last_seq` in one commit. Nothing is pushed.
 //!
 //! Steps 1 to 4 change no file. A run with no input stops after step 2 and makes no commit.
 //!
@@ -34,6 +34,7 @@ use crate::model::NoteModel;
 use crate::prompt::civil_from_days;
 use crate::runs::{ErrorKind, Outcome, RunSummary, Runs, RunsError};
 use crate::state::{StateError, read_last_seq};
+use crate::supersede::{SupersedeError, apply_supersessions, supersede_text};
 use crate::tools::SkipReason;
 use crate::validate::{Violation, facts_of};
 use crate::write::{WriteError, write_notes};
@@ -82,6 +83,8 @@ pub struct RunReport {
     pub deletions_applied: u64,
     /// Edited notes that have no source left.
     pub orphaned: u64,
+    /// Old notes marked `superseded` by a new note in this run.
+    pub superseded: u64,
     /// Smallest `seq` read in this run. `None` when the input was empty.
     pub from_seq: Option<u64>,
     /// Largest `seq` read in this run. `None` when the input was empty.
@@ -122,6 +125,9 @@ pub enum RunError {
     /// The deletions could not be applied. Some notes may be edited already.
     #[error(transparent)]
     Deletion(#[from] DeletionError),
+    /// The supersessions could not be applied. Some notes may be edited already.
+    #[error(transparent)]
+    Supersede(#[from] SupersedeError),
     /// The commit could not be made.
     #[error(transparent)]
     Git(#[from] GitError),
@@ -169,14 +175,18 @@ async fn execute<S: ChangeSource, M: NoteModel>(
 
     let mut generate_cfg = cfg.generate.clone();
     generate_cfg.index_limit = cfg.index_limit;
-    let (notes, skips) = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
+    let (mut notes, skips) = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
+    let (superseded_in_batch, disk_pairs) = plan_supersessions(&mut notes, &index, &cfg.today)?;
 
     let written = write_notes(&cfg.wiki_root, &notes)?;
     let deletion = apply_deletions(&cfg.wiki_root, &index, &batch.deletions, &cfg.today)?;
+    let supersession = apply_supersessions(&cfg.wiki_root, &disk_pairs, &cfg.today)?;
+    let superseded = superseded_in_batch + supersession.edited.len() as u64;
 
     let paths: Vec<PathBuf> = written
         .iter()
         .chain(&deletion.edited)
+        .chain(&supersession.edited)
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -196,9 +206,52 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         skips,
         deletions_applied,
         orphaned: deletion.orphaned.len() as u64,
+        superseded,
         from_seq,
         to_seq: Some(to_seq),
     })
+}
+
+/// Finds the supersessions that the proposed notes name (`supersedes`).
+///
+/// An old note that this run proposes is edited in `notes` in memory, before anything is written.
+/// Any other old note is returned as a pair for [`apply_supersessions`]. Returns the number of
+/// proposed notes that were edited, and those pairs.
+fn plan_supersessions(
+    notes: &mut [ProposedNote],
+    index: &WikiIndex,
+    today: &str,
+) -> Result<(u64, Vec<(PathBuf, String)>), RunError> {
+    let pairs: Vec<(String, String)> = notes
+        .iter()
+        .flat_map(|note| {
+            let new_stem = stem_of(&note.path);
+            facts_of(&note.content)
+                .map(|facts| facts.supersedes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |old| (old, new_stem.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let disk_stems = index.file_stems();
+    let mut edited_in_batch = 0;
+    let mut on_disk = Vec::new();
+    for (old, new_stem) in pairs {
+        if let Some(note) = notes.iter_mut().find(|n| stem_of(&n.path) == old) {
+            let path = PathBuf::from(&note.path);
+            if let Some(text) =
+                supersede_text(&note.content, &new_stem, today).map_err(|fault| fault.at(&path))?
+            {
+                note.content = text;
+                edited_in_batch += 1;
+            }
+        } else {
+            let rel = disk_stems.get(&old).ok_or(SupersedeError::UnknownStem)?;
+            on_disk.push((PathBuf::from(rel), new_stem));
+        }
+    }
+    Ok((edited_in_batch, on_disk))
 }
 
 /// Asks the model for every group, in order. Returns the notes to write and the skipped groups
@@ -274,6 +327,7 @@ fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
         groups_skipped: report.groups_skipped,
         deletions_applied: report.deletions_applied,
         orphaned: report.orphaned,
+        superseded: report.superseded,
         outcome: Outcome::Ok,
         failure_group_key: None,
         failure_checks: Vec::new(),
@@ -299,6 +353,7 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         ),
         RunError::Write(_) => (Outcome::Failed, ErrorKind::Write, None, Vec::new()),
         RunError::Deletion(_) => (Outcome::Failed, ErrorKind::Deletion, None, Vec::new()),
+        RunError::Supersede(_) => (Outcome::Failed, ErrorKind::Supersede, None, Vec::new()),
         RunError::Git(_) => (Outcome::Failed, ErrorKind::Git, None, Vec::new()),
         RunError::State(_) => (Outcome::Failed, ErrorKind::State, None, Vec::new()),
         RunError::Lock(_) | RunError::Runs(_) | RunError::Input(_) | RunError::Scan(_) => {
@@ -313,6 +368,7 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         groups_skipped: 0,
         deletions_applied: 0,
         orphaned: 0,
+        superseded: 0,
         outcome,
         failure_group_key: group_key,
         failure_checks: checks,
@@ -933,5 +989,177 @@ mod tests {
             !row_text.contains("잡담입니다"),
             "run row must not hold message text: {row_text}"
         );
+    }
+
+    const NEW_STEM: &str = "2026-12-02-login-kakao-oauth";
+    const NEW_PATH: &str = "notes/decision/2026-12-02-login-kakao-oauth.md";
+
+    /// A new note that supersedes the sample note (`2026-11-02-source-id-format`).
+    fn new_note() -> String {
+        SAMPLE_NOTE.replace(
+            "supersedes: []\n",
+            "supersedes:\n  - \"[[2026-11-02-source-id-format]]\"\n",
+        )
+    }
+
+    /// The sample note as an old note that `NEW_STEM` supersedes.
+    fn old_note_superseded_by(stem: &str) -> String {
+        SAMPLE_NOTE
+            .replace("status: active\n", "status: superseded\n")
+            .replace(
+                "superseded_by: null\n",
+                &format!("superseded_by: \"[[{stem}]]\"\n"),
+            )
+    }
+
+    /// Writes a note into the wiki folder. Not committed.
+    fn seed_note(repo: &Path, rel: &str, text: &str) {
+        let file = repo.join(rel);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, text).expect("write note");
+    }
+
+    fn read_note(repo: &Path, rel: &str) -> String {
+        std::fs::read_to_string(repo.join(rel)).expect("read note")
+    }
+
+    /// `superseded` count of the newest run row.
+    fn last_superseded(runs_dir: &Path) -> i64 {
+        let conn = rusqlite::Connection::open(runs_dir.join("runs.sqlite")).expect("open");
+        conn.query_row(
+            "SELECT superseded FROM runs ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("one run row")
+    }
+
+    #[tokio::test]
+    async fn new_note_marks_old_note_superseded_in_the_same_commit() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        seed_note(repo.path(), SAMPLE_PATH, SAMPLE_NOTE);
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(
+            sample_records(),
+            vec![write_reply(NEW_PATH, &new_note())],
+            runs_dir.path(),
+        );
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("run succeeds");
+
+        assert_eq!(report.superseded, 1);
+        assert_eq!(
+            read_note(repo.path(), SAMPLE_PATH),
+            old_note_superseded_by(NEW_STEM)
+                .replace("updated: 2026-11-02\n", "updated: 2026-12-02\n")
+        );
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "1"
+        );
+        let files = git(repo.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            files.contains(SAMPLE_PATH),
+            "commit holds old note: {files}"
+        );
+        assert!(files.contains(NEW_PATH), "commit holds new note: {files}");
+        assert_eq!(last_superseded(runs_dir.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn new_note_supersedes_another_new_note_of_the_same_response() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let args =
+            |path: &str, content: &str| json!({"path": path, "content": content}).to_string();
+        let second = SAMPLE_NOTE.replace(
+            "supersedes: []\n",
+            "supersedes:\n  - \"[[2026-12-02-first-decision]]\"\n",
+        );
+        let reply = calls_reply(&[
+            (
+                "c1",
+                "write_note",
+                args("notes/decision/2026-12-02-first-decision.md", SAMPLE_NOTE),
+            ),
+            (
+                "c2",
+                "write_note",
+                args("notes/decision/2026-12-02-second-decision.md", &second),
+            ),
+        ]);
+        let deps = open_deps(sample_records(), vec![reply], runs_dir.path());
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("run succeeds");
+
+        assert_eq!(report.superseded, 1);
+        let first = read_note(repo.path(), "notes/decision/2026-12-02-first-decision.md");
+        assert!(
+            first.contains("status: superseded\n"),
+            "first is superseded"
+        );
+        assert!(
+            first.contains("superseded_by: \"[[2026-12-02-second-decision]]\"\n"),
+            "first points to second"
+        );
+        let files = git(repo.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(files.contains("2026-12-02-first-decision.md"), "{files}");
+        assert!(files.contains("2026-12-02-second-decision.md"), "{files}");
+    }
+
+    #[tokio::test]
+    async fn refused_supersession_leaves_old_note_and_last_seq_unchanged() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        let already = old_note_superseded_by("2026-11-30-other");
+        seed_note(repo.path(), SAMPLE_PATH, &already);
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(
+            sample_records(),
+            vec![write_reply(NEW_PATH, &new_note())],
+            runs_dir.path(),
+        );
+
+        let err = run_once(&deps, &config(repo.path())).await.unwrap_err();
+
+        match err {
+            RunError::ValidationFailed { checks, .. } => assert_eq!(checks, vec![6]),
+            other => panic!("expected ValidationFailed, got {other:?}"),
+        }
+        assert_eq!(read_note(repo.path(), SAMPLE_PATH), already);
+        assert!(!repo.path().join(NEW_PATH).exists());
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 0);
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--all", "--count"]).trim(),
+            "0"
+        );
+    }
+
+    #[tokio::test]
+    async fn old_note_already_superseded_by_this_note_is_not_edited_again() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        let done = old_note_superseded_by(NEW_STEM);
+        seed_note(repo.path(), SAMPLE_PATH, &done);
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(
+            sample_records(),
+            vec![write_reply(NEW_PATH, &new_note())],
+            runs_dir.path(),
+        );
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("run succeeds");
+
+        assert_eq!(report.superseded, 0);
+        assert_eq!(read_note(repo.path(), SAMPLE_PATH), done);
+        assert_eq!(last_superseded(runs_dir.path()), 0);
     }
 }
