@@ -1,0 +1,249 @@
+//! `llm-wiki` command line. Step D2: `llm-wiki run` runs one generation pass.
+//!
+//! Settings come from environment variables only (see `llm-client` and `llm-budget`). `.env` is
+//! never read. Logs and output never carry message text, note text or the API key.
+//!
+//! Exit codes: `0` success or no input, `1` a group failed (nothing was written), `2` usage,
+//! setup, I/O, lock or git error, `3` model stopped by quota, key or budget.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use llm_budget::{BudgetConfig, BudgetedClient, SystemClock};
+use llm_client::{ApiKey, ClientConfig, LlmClient, ReqwestTransport};
+use llm_wiki::prompt::DEFAULT_INDEX_LIMIT;
+use llm_wiki::{
+    DEFAULT_INPUT_LIMIT, GenerateConfig, GroupConfig, JsonlFileSource, RunConfig, RunDeps,
+    RunError, RunReport, Runs, run_once, utc_date, utc_timestamp,
+};
+
+const USAGE: &str =
+    "usage: llm-wiki run --wiki <dir> --input <jsonl> [--limit N] [--claude-md <path>]";
+
+/// Exit code for success or no input.
+pub const EXIT_OK: u8 = 0;
+/// Exit code when a group failed and the run stopped with nothing written.
+pub const EXIT_GROUP_FAILED: u8 = 1;
+/// Exit code for usage, setup, I/O, lock and git errors.
+pub const EXIT_ERROR: u8 = 2;
+/// Exit code when the model stopped the run: quota, invalid key or budget.
+pub const EXIT_MODEL_STOPPED: u8 = 3;
+
+/// Time limit for one HTTP request to the model.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Arguments of `llm-wiki run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    pub wiki: PathBuf,
+    pub input: PathBuf,
+    pub limit: usize,
+    /// `None` means `<wiki>/CLAUDE.md`.
+    pub claude_md: Option<PathBuf>,
+}
+
+/// A parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Run(RunArgs),
+}
+
+/// The command line does not match the usage. Carries no argument text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageError;
+
+/// Parses the arguments after the program name. Pure: no file or environment access.
+pub fn parse_args(args: &[String]) -> Result<Command, UsageError> {
+    let (first, rest) = args.split_first().ok_or(UsageError)?;
+    if first != "run" {
+        return Err(UsageError);
+    }
+    let mut wiki = None;
+    let mut input = None;
+    let mut limit = None;
+    let mut claude_md = None;
+    let mut iter = rest.iter();
+    while let Some(flag) = iter.next() {
+        let value = iter.next().ok_or(UsageError)?;
+        if value.is_empty() || value.starts_with("--") {
+            return Err(UsageError);
+        }
+        match flag.as_str() {
+            "--wiki" => set_once(&mut wiki, PathBuf::from(value))?,
+            "--input" => set_once(&mut input, PathBuf::from(value))?,
+            "--claude-md" => set_once(&mut claude_md, PathBuf::from(value))?,
+            "--limit" => {
+                let n: usize = value.parse().map_err(|_| UsageError)?;
+                if n == 0 {
+                    return Err(UsageError);
+                }
+                set_once(&mut limit, n)?;
+            }
+            _ => return Err(UsageError),
+        }
+    }
+    Ok(Command::Run(RunArgs {
+        wiki: wiki.ok_or(UsageError)?,
+        input: input.ok_or(UsageError)?,
+        limit: limit.unwrap_or(DEFAULT_INPUT_LIMIT),
+        claude_md,
+    }))
+}
+
+/// Stores `value` in an empty slot. A second use of the same option is a usage error.
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), UsageError> {
+    if slot.is_some() {
+        return Err(UsageError);
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+/// Exit code for a run error. Pure.
+pub fn exit_code_for(err: &RunError) -> u8 {
+    match err {
+        RunError::ValidationFailed { .. } | RunError::ModelFailed { .. } => EXIT_GROUP_FAILED,
+        RunError::ModelStopped => EXIT_MODEL_STOPPED,
+        RunError::Lock(_)
+        | RunError::State(_)
+        | RunError::Runs(_)
+        | RunError::Input(_)
+        | RunError::Scan(_)
+        | RunError::Write(_)
+        | RunError::Deletion(_)
+        | RunError::Git(_) => EXIT_ERROR,
+    }
+}
+
+/// Short kind name printed to stderr as `llm-wiki: <kind>`. Pure.
+pub fn error_label(err: &RunError) -> &'static str {
+    match err {
+        RunError::Lock(_) => "lock",
+        RunError::State(_) => "state",
+        RunError::Runs(_) => "run-log",
+        RunError::Input(_) => "input",
+        RunError::Scan(_) => "scan",
+        RunError::ModelStopped => "model-stopped",
+        RunError::ModelFailed { .. } => "model",
+        RunError::ValidationFailed { .. } => "validation",
+        RunError::Write(_) => "write",
+        RunError::Deletion(_) => "deletion",
+        RunError::Git(_) => "git",
+    }
+}
+
+/// The stdout line for a failed group: `failed group=<key> checks=7,10`. `None` for other errors.
+pub fn failure_line(err: &RunError) -> Option<String> {
+    let (key, checks) = match err {
+        RunError::ValidationFailed { group_key, checks } => (group_key, checks.as_slice()),
+        RunError::ModelFailed { group_key } => (group_key, &[][..]),
+        _ => return None,
+    };
+    let list: Vec<String> = checks.iter().map(u8::to_string).collect();
+    Some(format!("failed group={key} checks={}", list.join(",")))
+}
+
+/// The stdout line for a finished run: `ok groups=G ...`, or `ok nothing to do`. Pure.
+pub fn report_line(report: &RunReport) -> String {
+    match (report.from_seq, report.to_seq) {
+        (Some(from), Some(to)) => format!(
+            "ok groups={} notes={} skipped={} deletions={} orphaned={} seq={from}..{to}",
+            report.groups,
+            report.notes_written,
+            report.groups_skipped,
+            report.deletions_applied,
+            report.orphaned,
+        ),
+        _ => "ok nothing to do".to_owned(),
+    }
+}
+
+/// Why `llm-wiki run` stopped before or during the run.
+#[derive(Debug)]
+enum CliError {
+    /// Settings, files or clients could not be set up. Holds the kind name only.
+    Setup(&'static str),
+    /// The run itself stopped.
+    Run(RunError),
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn now_timestamp() -> String {
+    utc_timestamp(now_secs())
+}
+
+/// Builds the real model and run log from the environment, then runs one pass.
+fn execute_run(args: &RunArgs) -> Result<RunReport, CliError> {
+    let claude_md_path = args
+        .claude_md
+        .clone()
+        .unwrap_or_else(|| args.wiki.join("CLAUDE.md"));
+    let claude_md = std::fs::read_to_string(&claude_md_path).map_err(|_| CliError::Setup("io"))?;
+    let budget = BudgetConfig::from_env().map_err(|_| CliError::Setup("config"))?;
+    let client_cfg = ClientConfig::from_env().map_err(|_| CliError::Setup("config"))?;
+    let key = ApiKey::from_env().map_err(|_| CliError::Setup("config"))?;
+    let transport =
+        ReqwestTransport::new(HTTP_TIMEOUT).map_err(|_| CliError::Setup("transport"))?;
+    let llm = LlmClient::new(transport, key, client_cfg).map_err(|_| CliError::Setup("client"))?;
+    let model = BudgetedClient::open(llm, SystemClock, budget.clone())
+        .map_err(|_| CliError::Setup("budget"))?;
+    let runs = Runs::open(&budget.db_path).map_err(|_| CliError::Setup("run-log"))?;
+    let deps = RunDeps {
+        source: JsonlFileSource::new(&args.input),
+        model,
+        runs,
+    };
+    let cfg = RunConfig {
+        wiki_root: args.wiki.clone(),
+        claude_md,
+        input_limit: args.limit,
+        group: GroupConfig::default(),
+        generate: GenerateConfig::default(),
+        index_limit: DEFAULT_INDEX_LIMIT,
+        today: utc_date(now_secs()),
+        clock: now_timestamp,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| CliError::Setup("runtime"))?;
+    runtime
+        .block_on(run_once(&deps, &cfg))
+        .map_err(CliError::Run)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match parse_args(&args) {
+        Ok(command) => command,
+        Err(UsageError) => {
+            eprintln!("llm-wiki: usage");
+            eprintln!("{USAGE}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    let Command::Run(run) = command;
+    match execute_run(&run) {
+        Ok(report) => {
+            println!("{}", report_line(&report));
+            ExitCode::from(EXIT_OK)
+        }
+        Err(CliError::Setup(kind)) => {
+            eprintln!("llm-wiki: {kind}");
+            ExitCode::from(EXIT_ERROR)
+        }
+        Err(CliError::Run(err)) => {
+            if let Some(line) = failure_line(&err) {
+                println!("{line}");
+            }
+            eprintln!("llm-wiki: {}", error_label(&err));
+            ExitCode::from(exit_code_for(&err))
+        }
+    }
+}
