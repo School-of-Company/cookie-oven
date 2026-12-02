@@ -7,6 +7,7 @@
 //! Step B: parsing wiki notes ([`note`]), indexing the wiki folder ([`index`]) and checking
 //! a new note against the rules in `CLAUDE.md` ([`validate`]).
 
+pub mod generate;
 pub mod group;
 pub mod index;
 pub mod input;
@@ -20,7 +21,14 @@ pub mod validate;
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
 pub use index::{NoteMeta, ScanError, ScanErrorKind, SourceSet, StemMap, WikiIndex};
 pub use input::{ChangeRecord, ChangeSource, InputError, JsonlFileSource};
-pub use model::{ModelError, NoteModel};
 pub use note::{NoteParseError, ParsedNote, parse_note};
 pub use state::{StateError, read_last_seq, write_last_seq};
 pub use validate::{ValidationContext, Violation, validate_note};
+
+pub use generate::{
+    CHECK_RESPONSE, GenerateConfig, GenerateError, GroupOutcome, ProposedNote, RunContext,
+    generate_group,
+};
+pub use model::{ModelError, NoteModel};
+pub use prompt::{build_system_prompt, render_group, render_index};
+pub use tools::{Proposal, ProposalError, parse_proposal, tool_definitions};
