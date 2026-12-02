@@ -3,7 +3,7 @@
 //! Deleted records are not grouped. They go to [`Batch::deletions`], so the note step can
 //! remove their sources. `Batch::max_seq` counts deleted records too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use llm_verify::SourceId;
 
@@ -63,6 +63,12 @@ pub fn group(records: &[ChangeRecord], config: &GroupConfig) -> Result<Batch, In
     let mut ordered: Vec<&ChangeRecord> = records.iter().collect();
     ordered.sort_by_key(|r| r.seq);
 
+    // Earlier versions of a deleted message are left out too: its text must not reach a model.
+    let deleted_ids: HashSet<SourceId> = records
+        .iter()
+        .filter(|r| r.deleted)
+        .filter_map(|r| SourceId::parse(&r.source_id))
+        .collect();
     let mut deletions = Vec::new();
     let mut buckets: BTreeMap<GroupKey, Vec<&ChangeRecord>> = BTreeMap::new();
     for record in ordered {
@@ -70,6 +76,9 @@ pub fn group(records: &[ChangeRecord], config: &GroupConfig) -> Result<Batch, In
             .ok_or(InputError::BadSourceId { seq: record.seq })?;
         if record.deleted {
             deletions.push(id);
+            continue;
+        }
+        if deleted_ids.contains(&id) {
             continue;
         }
         let channel_id = record
@@ -168,6 +177,30 @@ mod tests {
         assert!(batch.groups.is_empty());
         assert!(batch.deletions.is_empty());
         assert_eq!(batch.max_seq, None);
+    }
+
+    #[test]
+    fn earlier_version_of_a_deleted_message_is_left_out_of_groups() {
+        // The edit and the later deletion of one message are in the same batch. The text of the
+        // deleted message must not reach a group.
+        let mut edited = rec(1, "discord", "c1", 0, "old text");
+        edited.edited_at = Some(5);
+        let mut deleted = rec(2, "discord", "c1", 1, "");
+        deleted.source_id = edited.source_id.clone();
+        deleted.deleted = true;
+        let kept = rec(3, "discord", "c1", 2, "other");
+        let batch = group(&[edited.clone(), deleted, kept], &cfg()).expect("group");
+        let ids: Vec<&str> = batch
+            .groups
+            .iter()
+            .flat_map(|g| g.records.iter())
+            .map(|r| r.source_id.as_str())
+            .collect();
+        assert!(!ids.contains(&edited.source_id.as_str()), "{ids:?}");
+        assert_eq!(
+            batch.deletions,
+            vec![SourceId::parse(&edited.source_id).expect("id")]
+        );
     }
 
     #[test]

@@ -82,8 +82,12 @@ pub struct ValidationContext<'a> {
     pub updatable_notes: &'a ExistingNotes,
     /// Paths of the notes already in the wiki. A proposal to one of these paths is a rewrite (check 13).
     pub wiki_paths: &'a BTreeSet<String>,
-    /// Source ids deleted in this batch. A rewrite may drop these (check 13).
+    /// Source ids deleted in this batch. A rewrite may drop these (check 13). A note may not cite
+    /// them (check 4).
     pub deleted_sources: &'a HashSet<SourceId>,
+    /// Paths that notes written earlier in this same run took. A later proposal to one of them is
+    /// refused (check 1): it would replace that note without its content.
+    pub earlier_paths: &'a BTreeSet<String>,
 }
 
 /// What check 13 keeps from a note already in the wiki.
@@ -240,6 +244,12 @@ fn check_path(
         out.push(violation(1, "file name does not end with .md"));
         return None;
     };
+    if ctx.earlier_paths.contains(rel_path) {
+        out.push(violation(
+            1,
+            "path is already used by a note written earlier in this run",
+        ));
+    }
     if windows_unsafe_name(folder) || windows_unsafe_name(file) {
         out.push(violation(1, "path has a name that Windows does not allow"));
     }
@@ -454,6 +464,14 @@ fn check_sources(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<Violat
         };
         if !seen.insert(id.clone()) {
             out.push(violation(4, format!("`source` item {n} is a duplicate")));
+            continue;
+        }
+        // A source deleted in this batch is refused even when it is known: its message is gone.
+        if ctx.deleted_sources.contains(&id) {
+            out.push(violation(
+                4,
+                format!("`source` item {n} is a deleted source"),
+            ));
             continue;
         }
         match ctx.allowed_sources.contains(&id) {
@@ -1127,6 +1145,7 @@ mod tests {
             updatable_notes: &no_notes,
             wiki_paths: &no_paths,
             deleted_sources: &no_deleted,
+            earlier_paths: &BTreeSet::new(),
         };
         validate_note(rel_path, text, &ctx)
     }
@@ -1421,6 +1440,87 @@ mod tests {
         assert_eq!(checks(&violations), vec![12]);
     }
 
+    /// Checks the sample decision with `deleted` as the source ids deleted in this batch.
+    fn check_with_deleted(deleted: &[&str]) -> Vec<Violation> {
+        let sources = all_sources();
+        let existing = StemMap::new();
+        let batch = batch_stems();
+        let no_facts = FactMap::new();
+        let no_notes = ExistingNotes::new();
+        let no_paths = BTreeSet::new();
+        let deleted_ids: HashSet<SourceId> = deleted
+            .iter()
+            .map(|raw| SourceId::parse(raw).expect("test id"))
+            .collect();
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &existing,
+            batch_stems: &batch,
+            existing_facts: &no_facts,
+            batch_facts: &no_facts,
+            updatable_notes: &no_notes,
+            wiki_paths: &no_paths,
+            deleted_sources: &deleted_ids,
+            earlier_paths: &BTreeSet::new(),
+        };
+        validate_note(DECISION_PATH, SAMPLE_DECISION, &ctx)
+    }
+
+    #[test]
+    fn note_citing_a_deleted_source_is_check_4_even_if_it_is_allowed() {
+        let violations = check_with_deleted(&["discord:900000000000000101"]);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.check == 4 && v.message.contains("deleted")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn path_written_earlier_in_this_run_is_check_1() {
+        let sources = all_sources();
+        let existing = StemMap::new();
+        let batch = StemMap::new();
+        let no_facts = FactMap::new();
+        let no_notes = ExistingNotes::new();
+        let no_paths = BTreeSet::new();
+        let no_deleted = HashSet::new();
+        let earlier: BTreeSet<String> = [DECISION_PATH.to_owned()].into_iter().collect();
+        let ctx = ValidationContext {
+            allowed_sources: &sources,
+            existing_stems: &existing,
+            batch_stems: &batch,
+            existing_facts: &no_facts,
+            batch_facts: &no_facts,
+            updatable_notes: &no_notes,
+            wiki_paths: &no_paths,
+            deleted_sources: &no_deleted,
+            earlier_paths: &earlier,
+        };
+        let mut out = Vec::new();
+        check_path(DECISION_PATH, &ctx, &mut out);
+        assert_eq!(checks(&out), vec![1]);
+    }
+
+    #[test]
+    fn batch_facts_win_over_existing_facts_with_the_same_stem() {
+        // The wiki says the target is a decision. This batch says it is a topic. The batch wins,
+        // so a decision cannot supersede it.
+        let stem = "2026-10-05-shared-stem";
+        let mut existing = FactMap::new();
+        existing.insert(stem.to_owned(), facts_with("decision", "active", &[], None));
+        let mut batch = FactMap::new();
+        batch.insert(stem.to_owned(), facts_with("topic", "active", &[], None));
+        let violations = check_facts(DECISION_PATH, &supersedes_text(stem), existing, batch);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.check == 6 && v.message.contains("different `type`")),
+            "{violations:?}"
+        );
+    }
+
     /// Runs only the path part of check 1, with `wiki` as the paths already in the wiki.
     fn path_violations(rel_path: &str, wiki: &[&str]) -> Vec<Violation> {
         let sources = all_sources();
@@ -1439,6 +1539,7 @@ mod tests {
             updatable_notes: &no_notes,
             wiki_paths: &wiki_paths,
             deleted_sources: &no_deleted,
+            earlier_paths: &BTreeSet::new(),
         };
         let mut out = Vec::new();
         check_path(rel_path, &ctx, &mut out);
@@ -1538,6 +1639,7 @@ mod tests {
             updatable_notes: &no_notes,
             wiki_paths: &no_paths,
             deleted_sources: &no_deleted,
+            earlier_paths: &BTreeSet::new(),
         };
         validate_note(rel_path, text, &ctx)
     }
@@ -1762,6 +1864,7 @@ mod tests {
             updatable_notes: shown,
             wiki_paths: &wiki_paths,
             deleted_sources: &deleted_ids,
+            earlier_paths: &BTreeSet::new(),
         };
         validate_note(rel_path, text, &ctx)
     }

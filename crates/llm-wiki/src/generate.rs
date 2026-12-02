@@ -166,6 +166,7 @@ pub async fn generate_group<M: NoteModel>(
         wiki_paths: index.notes.iter().map(|n| n.path.clone()).collect(),
         updatable: updatable_notes(&related, config.max_note_chars),
         deleted: scope.deleted.clone(),
+        earlier_paths: ctx.extra_stems.values().cloned().collect(),
     };
 
     let mut last_violations = Vec::new();
@@ -234,6 +235,8 @@ struct ExistingView {
     updatable: ExistingNotes,
     /// Source ids deleted in this batch.
     deleted: HashSet<SourceId>,
+    /// Paths of the notes that earlier groups of this run proposed. Check 1 refuses them again.
+    earlier_paths: BTreeSet<String>,
 }
 
 /// The tool calls of the first choice. Empty when there is no choice.
@@ -325,6 +328,7 @@ fn judge(
         updatable_notes: &existing.updatable,
         wiki_paths: &existing.wiki_paths,
         deleted_sources: &existing.deleted,
+        earlier_paths: &existing.earlier_paths,
     };
 
     let mut all = global.clone();
@@ -597,6 +601,74 @@ mod tests {
             }])
         );
         assert_eq!(model.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn path_written_by_an_earlier_group_in_this_run_is_refused() {
+        // An earlier group wrote SAMPLE_PATH. This group proposes the same path. It must be refused,
+        // not accepted and then replace the earlier note.
+        let model = FakeModel::new(vec![good_write()]);
+        let index = WikiIndex::default();
+        let deleted = HashSet::new();
+        let scope = GroupScope {
+            index: &index,
+            wiki_root: Path::new("."),
+            deleted: &deleted,
+        };
+        let ctx = RunContext {
+            extra_stems: StemMap::from([(stem_of(SAMPLE_PATH), SAMPLE_PATH.to_owned())]),
+            ..RunContext::default()
+        };
+        let config = GenerateConfig {
+            max_attempts: 1,
+            ..GenerateConfig::default()
+        };
+        let err = generate_group(&model, "# 규칙", &sample_group(), &scope, &ctx, &config)
+            .await
+            .unwrap_err();
+        match err {
+            GenerateError::ValidationFailed { violations, .. } => {
+                assert!(violations.iter().any(|v| v.check == 1), "{violations:?}");
+            }
+            other => panic!("expected a validation failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn note_citing_a_source_deleted_in_this_batch_is_refused() {
+        // The group holds 101, but 101 was deleted in this batch. The note cites it, so check 4
+        // must refuse it.
+        let model = FakeModel::new(vec![good_write()]);
+        let index = WikiIndex::default();
+        let deleted: HashSet<SourceId> =
+            [SourceId::parse("discord:900000000000000101").expect("id")]
+                .into_iter()
+                .collect();
+        let scope = GroupScope {
+            index: &index,
+            wiki_root: Path::new("."),
+            deleted: &deleted,
+        };
+        let config = GenerateConfig {
+            max_attempts: 1,
+            ..GenerateConfig::default()
+        };
+        let err = generate_group(
+            &model,
+            "# 규칙",
+            &sample_group(),
+            &scope,
+            &RunContext::default(),
+            &config,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            GenerateError::ValidationFailed { violations, .. } => {
+                assert!(violations.iter().any(|v| v.check == 4), "{violations:?}");
+            }
+            other => panic!("expected a validation failure, got {other:?}"),
+        }
     }
 
     #[tokio::test]
