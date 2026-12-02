@@ -10,6 +10,7 @@
 pub mod group;
 pub mod index;
 pub mod input;
+pub mod model;
 pub mod note;
 pub mod state;
 pub mod validate;
@@ -17,6 +18,7 @@ pub mod validate;
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
 pub use index::{NoteMeta, ScanError, ScanErrorKind, SourceSet, StemMap, WikiIndex};
 pub use input::{ChangeRecord, ChangeSource, InputError, JsonlFileSource};
+pub use model::{ModelError, NoteModel};
 pub use note::{NoteParseError, ParsedNote, parse_note};
 pub use state::{StateError, read_last_seq, write_last_seq};
 pub use validate::{ValidationContext, Violation, validate_note};

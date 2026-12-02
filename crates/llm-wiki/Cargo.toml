@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+llm-budget = { version = "0.1.0", path = "../llm-budget" }
+llm-client = { version = "0.1.0", path = "../llm-client" }
 llm-verify = { version = "0.1.0", path = "../llm-verify" }
 anyhow = "1.0.105"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -13,3 +15,4 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "rt"] }

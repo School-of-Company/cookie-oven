@@ -939,12 +939,15 @@ name = "llm-wiki"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "llm-budget",
+ "llm-client",
  "llm-verify",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
