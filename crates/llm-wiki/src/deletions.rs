@@ -539,4 +539,12 @@ mod tests {
         assert!(matches!(result, Err(DeletionError::InvalidDate)));
         assert_eq!(read(&dir), BLOCK);
     }
+
+    #[test]
+    fn marker_is_not_repeated_when_body_already_has_it() {
+        let text = "---\ntitle: a\ntype: topic\nstatus: active\nsource:\n  - discord:1\nupdated: 2026-03-01\n---\n# 본문\n\n> 출처가 삭제되어 근거가 없습니다.\n";
+        let (dir, result) = run(text, &["discord:1"]);
+        result.expect("apply");
+        assert_eq!(read(&dir).matches(ORPHAN_LINE).count(), 1);
+    }
 }
