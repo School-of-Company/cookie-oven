@@ -6,6 +6,7 @@
 //! so the caller must not move `last_seq` past it.
 //! Feedback sent back to the model names check numbers and messages only, never note text.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use llm_client::{ChatOutcome, ChatRequest, DEFAULT_CHAT_MODEL, Message, ToolCall};
@@ -20,7 +21,9 @@ use crate::prompt::{
     render_index, render_related, select_related,
 };
 use crate::tools::{Proposal, SkipReason, parse_proposal, tool_definitions};
-use crate::validate::{FactMap, ValidationContext, Violation, facts_of, validate_note};
+use crate::validate::{
+    ExistingNotes, FactMap, ValidationContext, Violation, existing_note_of, facts_of, validate_note,
+};
 
 /// Check number for rules that are about the response, not the note checklist in `CLAUDE.md`.
 pub const CHECK_RESPONSE: u8 = 0;
@@ -66,6 +69,8 @@ pub struct GroupScope<'a> {
     pub index: &'a WikiIndex,
     /// The wiki folder. Related notes are read from here.
     pub wiki_root: &'a Path,
+    /// Source ids deleted in this batch. A rewrite may drop these.
+    pub deleted: &'a HashSet<SourceId>,
 }
 
 /// Facts the caller adds to the index scan. Used for notes written earlier in the same run.
@@ -155,6 +160,13 @@ pub async fn generate_group<M: NoteModel>(
         Message::system(build_system_prompt(claude_md)),
         Message::user(user_text),
     ];
+    let existing = ExistingView {
+        stems: existing_stems,
+        facts: existing_facts,
+        wiki_paths: index.notes.iter().map(|n| n.path.clone()).collect(),
+        updatable: updatable_notes(&related, config.max_note_chars),
+        deleted: scope.deleted.clone(),
+    };
 
     let mut last_violations = Vec::new();
     for attempt in 1..=max_attempts {
@@ -165,13 +177,7 @@ pub async fn generate_group<M: NoteModel>(
 
         let outcome: ChatOutcome = model.propose(&req).await?;
         let calls = first_tool_calls(&outcome);
-        match judge(
-            &calls,
-            config.max_notes_per_group,
-            &allowed,
-            &existing_stems,
-            &existing_facts,
-        ) {
+        match judge(&calls, config.max_notes_per_group, &allowed, &existing) {
             Judgement::Accepted(result) => return Ok(result),
             Judgement::Rejected { violations, retry } => {
                 last_violations = violations;
@@ -203,6 +209,31 @@ fn related_notes(scope: &GroupScope<'_>, group_ids: &[SourceId]) -> Vec<RelatedN
 fn read_note_text(wiki_root: &Path, rel_path: &str) -> Option<String> {
     let text = std::fs::read_to_string(wiki_root.join(rel_path)).ok()?;
     Some(normalize_newlines(&text).into_owned())
+}
+
+/// The check 13 facts of each related note whose full text was shown. Keyed by path.
+fn updatable_notes(related: &[RelatedNote], max_chars: usize) -> ExistingNotes {
+    related
+        .iter()
+        .filter_map(|note| {
+            let text = note.full_text(max_chars)?;
+            existing_note_of(text).map(|found| (note.path.clone(), found))
+        })
+        .collect()
+}
+
+/// What the wiki already holds, as the checks read it. Built once for each group.
+struct ExistingView {
+    /// File stems in the wiki and written earlier in this run, with their paths.
+    stems: StemMap,
+    /// Facts of those notes, by file stem.
+    facts: FactMap,
+    /// Paths of the notes in the wiki index. Check 13 treats a proposal here as a rewrite.
+    wiki_paths: BTreeSet<String>,
+    /// Notes whose full text was shown, by path. Only these may be rewritten.
+    updatable: ExistingNotes,
+    /// Source ids deleted in this batch.
+    deleted: HashSet<SourceId>,
 }
 
 /// The tool calls of the first choice. Empty when there is no choice.
@@ -242,8 +273,7 @@ fn judge(
     calls: &[ToolCall],
     max_notes: usize,
     allowed: &AllowedSources<'_>,
-    existing_stems: &StemMap,
-    existing_facts: &FactMap,
+    existing: &ExistingView,
 ) -> Judgement {
     let mut global = Vec::new();
     if calls.is_empty() {
@@ -288,10 +318,13 @@ fn judge(
     }
     let ctx = ValidationContext {
         allowed_sources: allowed,
-        existing_stems,
+        existing_stems: &existing.stems,
         batch_stems: &batch_stems,
-        existing_facts,
+        existing_facts: &existing.facts,
         batch_facts: &batch_facts,
+        updatable_notes: &existing.updatable,
+        wiki_paths: &existing.wiki_paths,
+        deleted_sources: &existing.deleted,
     };
 
     let mut all = global.clone();
@@ -527,9 +560,11 @@ mod tests {
         config: &GenerateConfig,
     ) -> Result<GroupOutcome, GenerateError> {
         let index = WikiIndex::default();
+        let deleted = HashSet::new();
         let scope = GroupScope {
             index: &index,
             wiki_root: Path::new("."),
+            deleted: &deleted,
         };
         generate_group(
             model,
@@ -820,9 +855,11 @@ mod tests {
         )]);
         let model = FakeModel::new(vec![bad, good]);
 
+        let deleted = HashSet::new();
         let scope = GroupScope {
             index: &index,
             wiki_root: Path::new("."),
+            deleted: &deleted,
         };
         let out = generate_group(
             &model,

@@ -1,12 +1,15 @@
 //! Checks one note against the wiki note rules (`CLAUDE.md`, section 11 checklist).
 //!
-//! Implemented checks: 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12.
+//! Implemented checks: 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13.
 //! Not implemented yet: check 8.
+//!
+//! Check 13 is not in `CLAUDE.md` section 11. It covers a proposal that rewrites a note already in
+//! the wiki (same path). See [`check_rewrite`].
 //!
 //! Messages name keys, item numbers, line numbers and value kinds only. They never carry note
 //! text, so they are safe to log.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use llm_verify::{MessageIndex, SourceId};
 use serde_yaml_ng::{Mapping, Value};
@@ -74,6 +77,52 @@ pub struct ValidationContext<'a> {
     pub existing_facts: &'a FactMap,
     /// Facts of the notes proposed in the same response, by file stem.
     pub batch_facts: &'a FactMap,
+    /// Notes already in the wiki whose full text the prompt showed, by path. Only these may be
+    /// rewritten (check 13).
+    pub updatable_notes: &'a ExistingNotes,
+    /// Paths of the notes already in the wiki. A proposal to one of these paths is a rewrite (check 13).
+    pub wiki_paths: &'a BTreeSet<String>,
+    /// Source ids deleted in this batch. A rewrite may drop these (check 13).
+    pub deleted_sources: &'a HashSet<SourceId>,
+}
+
+/// What check 13 keeps from a note already in the wiki.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingNote {
+    /// Well-formed ids of the `source` list, in order.
+    pub sources: Vec<SourceId>,
+    /// The `status` value. Empty when missing.
+    pub status: String,
+    /// The `created` value. `Value::Null` when missing.
+    pub created: Value,
+    /// The `type` value. `Value::Null` when missing.
+    pub note_type: Value,
+    /// The `supersedes` value. `Value::Null` when missing.
+    pub supersedes: Value,
+    /// The `superseded_by` value. `Value::Null` when missing.
+    pub superseded_by: Value,
+}
+
+/// Existing notes by path (`notes/<type>/<file>.md`).
+pub type ExistingNotes = BTreeMap<String, ExistingNote>;
+
+/// The check 13 facts of one note's text. `None` when its frontmatter cannot be split.
+pub fn existing_note_of(text: &str) -> Option<ExistingNote> {
+    let parsed = parse_note(text).ok()?;
+    let fm = &parsed.frontmatter;
+    let value = |key: &str| fm.get(key).cloned().unwrap_or(Value::Null);
+    Some(ExistingNote {
+        sources: frontmatter_source_ids(fm),
+        status: fm
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        created: value("created"),
+        note_type: value("type"),
+        supersedes: value("supersedes"),
+        superseded_by: value("superseded_by"),
+    })
 }
 
 /// What check 6 needs to know about one note.
@@ -165,6 +214,7 @@ pub fn validate_note(rel_path: &str, text: &str, ctx: &ValidationContext<'_>) ->
     }
     check_values(fm, &mut out);
     check_sources(fm, ctx, &mut out);
+    check_rewrite(rel_path, fm, ctx, &mut out);
     check_supersession(fm, stem_of_rel(rel_path), note_type, ctx, &mut out);
     check_owner_and_due(fm, &mut out);
     check_body(&parsed, note_type, ctx, &mut out);
@@ -391,6 +441,66 @@ fn check_sources(fm: &Mapping, ctx: &ValidationContext<'_>, out: &mut Vec<Violat
                 format!("`source` item {n} could not be looked up"),
             )),
         }
+    }
+}
+
+/// Check 13: a proposal at the path of a note already in the wiki rewrites that note.
+///
+/// - The note must be one whose full text the prompt showed. Otherwise the rewrite is rejected.
+/// - `source` must keep every id the note had, except ids deleted in this batch.
+/// - `created`, `type`, `supersedes` and `superseded_by` must not change.
+/// - `status` may change only from `draft` to `active`. Superseding is done by the code, not by a
+///   rewrite, so every other status change is rejected.
+///
+/// A path that is not in the wiki is a new note. This check leaves it alone.
+/// Messages name the path, keys and ids only, never note text or status values.
+fn check_rewrite(
+    rel_path: &str,
+    fm: &Mapping,
+    ctx: &ValidationContext<'_>,
+    out: &mut Vec<Violation>,
+) {
+    if !ctx.wiki_paths.contains(rel_path) {
+        return;
+    }
+    let Some(old) = ctx.updatable_notes.get(rel_path) else {
+        out.push(violation(
+            13,
+            format!("{rel_path} was not shown in full, so it cannot be rewritten"),
+        ));
+        return;
+    };
+    let new_ids = frontmatter_source_ids(fm);
+    for id in &old.sources {
+        if !ctx.deleted_sources.contains(id) && !new_ids.contains(id) {
+            out.push(violation(
+                13,
+                format!("`source` drops `{id}`, which was not deleted in this batch"),
+            ));
+        }
+    }
+    let null = Value::Null;
+    let kept = [
+        ("created", &old.created),
+        ("type", &old.note_type),
+        ("supersedes", &old.supersedes),
+        ("superseded_by", &old.superseded_by),
+    ];
+    for (key, old_value) in kept {
+        if fm.get(key).unwrap_or(&null) != old_value {
+            out.push(violation(
+                13,
+                format!("`{key}` changes in an existing note"),
+            ));
+        }
+    }
+    let new_status = fm.get("status").and_then(Value::as_str).unwrap_or("");
+    let promoted = old.status == "draft" && new_status == "active";
+    if new_status != old.status && !promoted {
+        out.push(violation(
+            13,
+            "`status` change is not allowed for an existing note",
+        ));
     }
 }
 
@@ -979,12 +1089,18 @@ mod tests {
         let existing = StemMap::new();
         let batch = batch_stems();
         let no_facts = FactMap::new();
+        let no_notes = ExistingNotes::new();
+        let no_paths = BTreeSet::new();
+        let no_deleted = HashSet::new();
         let ctx = ValidationContext {
             allowed_sources: &sources,
             existing_stems: &existing,
             batch_stems: &batch,
             existing_facts: &no_facts,
             batch_facts: &no_facts,
+            updatable_notes: &no_notes,
+            wiki_paths: &no_paths,
+            deleted_sources: &no_deleted,
         };
         validate_note(rel_path, text, &ctx)
     }
@@ -1299,12 +1415,18 @@ mod tests {
                 );
             }
         }
+        let no_notes = ExistingNotes::new();
+        let no_paths = BTreeSet::new();
+        let no_deleted = HashSet::new();
         let ctx = ValidationContext {
             allowed_sources: &sources,
             existing_stems: &stems,
             batch_stems: &batch_paths,
             existing_facts: &existing,
             batch_facts: &batch,
+            updatable_notes: &no_notes,
+            wiki_paths: &no_paths,
+            deleted_sources: &no_deleted,
         };
         validate_note(rel_path, text, &ctx)
     }

@@ -17,7 +17,7 @@
 //! reads the same input again. It rewrites the same note paths when the model proposes them,
 //! which replaces the partial files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
 
@@ -333,9 +333,11 @@ async fn generate_all<M: NoteModel>(
     generate_cfg: &GenerateConfig,
 ) -> Result<(Vec<ProposedNote>, Vec<(String, SkipReason)>), RunError> {
     let mut ctx = RunContext::default();
+    let deleted: HashSet<SourceId> = batch.deletions.iter().cloned().collect();
     let scope = GroupScope {
         index,
         wiki_root: &cfg.wiki_root,
+        deleted: &deleted,
     };
     let mut notes: Vec<ProposedNote> = Vec::new();
     let mut skips: Vec<(String, SkipReason)> = Vec::new();
