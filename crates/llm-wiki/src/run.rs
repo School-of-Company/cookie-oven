@@ -338,7 +338,7 @@ mod tests {
     use std::process::Command;
     use std::sync::Mutex;
 
-    use llm_client::{ChatOutcome, ChatRequest, ChatResponse};
+    use llm_client::{ChatOutcome, ChatRequest, ChatResponse, LlmError};
     use serde_json::json;
 
     use super::*;
@@ -639,6 +639,226 @@ mod tests {
         assert!(
             files.contains(".llm-wiki/last_seq"),
             "commit holds last_seq: {files}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_stop_error_marks_run_stopped() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(
+            sample_records(),
+            vec![Err(ModelError::Llm(LlmError::QuotaExhausted))],
+            runs_dir.path(),
+        );
+
+        let err = run_once(&deps, &config(repo.path()))
+            .await
+            .expect_err("quota error stops the run");
+
+        assert!(matches!(err, RunError::ModelStopped));
+        assert_eq!(last_run(runs_dir.path()).0, "stopped");
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 0);
+        assert!(!repo.path().join("notes").exists());
+    }
+
+    #[tokio::test]
+    async fn non_fatal_model_error_marks_group_failed() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(
+            sample_records(),
+            vec![Err(ModelError::Llm(LlmError::RateLimited))],
+            runs_dir.path(),
+        );
+
+        let err = run_once(&deps, &config(repo.path()))
+            .await
+            .expect_err("rate limit fails the group only");
+
+        match err {
+            RunError::ModelFailed { group_key } => {
+                assert_eq!(group_key, "discord:c1:1");
+            }
+            other => panic!("expected ModelFailed, got {other:?}"),
+        }
+        let (outcome, key, checks) = last_run(runs_dir.path());
+        assert_eq!(outcome, "failed");
+        assert_eq!(key.as_deref(), Some("discord:c1:1"));
+        assert_eq!(checks, None);
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 0);
+    }
+
+    #[tokio::test]
+    async fn second_run_does_not_read_input_before_last_seq() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let first = open_deps(
+            sample_records(),
+            vec![write_reply(SAMPLE_PATH, SAMPLE_NOTE)],
+            runs_dir.path(),
+        );
+        run_once(&first, &config(repo.path()))
+            .await
+            .expect("first run succeeds");
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 3);
+
+        // 응답이 없으므로 두 번째 실행은 모델을 부르면 패닉한다.
+        let second = open_deps(sample_records(), Vec::new(), runs_dir.path());
+        let report = run_once(&second, &config(repo.path()))
+            .await
+            .expect("second run succeeds");
+
+        assert_eq!((report.from_seq, report.to_seq), (None, None));
+        assert_eq!(report.groups, 0);
+        assert_eq!(last_run(runs_dir.path()).0, "ok");
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_input_writes_ok_row_with_null_range_and_no_commit() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(Vec::new(), Vec::new(), runs_dir.path());
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("empty run succeeds");
+
+        assert_eq!(report, RunReport::default());
+        assert_eq!(last_run(runs_dir.path()).0, "ok");
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--all", "--count"]).trim(),
+            "0"
+        );
+        let conn = rusqlite::Connection::open(runs_dir.path().join("runs.sqlite")).expect("open");
+        let to_seq: Option<i64> = conn
+            .query_row(
+                "SELECT to_seq FROM runs ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("one run row");
+        assert_eq!(to_seq, None);
+    }
+
+    #[tokio::test]
+    async fn skip_only_batch_commits_last_seq_alone() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let skip = calls_reply(&[("c1", "skip_group", json!({"reason": "잡담"}).to_string())]);
+        let deps = open_deps(sample_records(), vec![skip], runs_dir.path());
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("skip batch succeeds");
+
+        assert_eq!(report.groups_skipped, 1);
+        assert_eq!(report.notes_written, 0);
+        assert_eq!(report.to_seq, Some(3));
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 3);
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "1"
+        );
+        let files = git(repo.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            files.contains(".llm-wiki/last_seq"),
+            "commit holds last_seq: {files}"
+        );
+        assert!(!files.contains("notes/"), "commit holds no notes: {files}");
+    }
+
+    #[tokio::test]
+    async fn held_lock_returns_lock_error_and_changes_nothing() {
+        let repo = new_repo();
+        let state_dir = repo.path().join(".llm-wiki");
+        std::fs::create_dir_all(&state_dir).expect("mkdir");
+        std::fs::write(state_dir.join("run.lock"), "999999\n").expect("write lock");
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(sample_records(), Vec::new(), runs_dir.path());
+
+        let err = run_once(&deps, &config(repo.path()))
+            .await
+            .expect_err("held lock is refused");
+
+        assert!(matches!(err, RunError::Lock(_)));
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 0);
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--all", "--count"]).trim(),
+            "0"
+        );
+        let conn = rusqlite::Connection::open(runs_dir.path().join("runs.sqlite")).expect("open");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .expect("count row");
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn earlier_group_notes_are_not_written_when_later_group_fails() {
+        let repo = new_repo();
+        seed_linked_note(repo.path());
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let mut records = sample_records();
+        let mut other = record(4, "discord:900000000000000201");
+        other.channel_id = "c2".to_owned();
+        records.push(other);
+        let deps = open_deps(
+            records,
+            vec![write_reply(SAMPLE_PATH, SAMPLE_NOTE), text_reply()],
+            runs_dir.path(),
+        );
+
+        let err = run_once(&deps, &config(repo.path()))
+            .await
+            .expect_err("later group fails the batch");
+
+        match err {
+            RunError::ValidationFailed { group_key, checks } => {
+                assert_eq!(group_key, "discord:c2:4");
+                assert_eq!(checks, vec![0]);
+            }
+            other => panic!("expected ValidationFailed, got {other:?}"),
+        }
+        assert!(
+            !repo.path().join(SAMPLE_PATH).exists(),
+            "the first group note must not be on disk"
+        );
+        assert_eq!(crate::state::read_last_seq(repo.path()).expect("seq"), 0);
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--all", "--count"]).trim(),
+            "0"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_log_row_has_no_message_text() {
+        let repo = new_repo();
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let deps = open_deps(sample_records(), vec![text_reply()], runs_dir.path());
+
+        let err = run_once(&deps, &config(repo.path()))
+            .await
+            .expect_err("text reply fails check 0");
+
+        assert!(matches!(err, RunError::ValidationFailed { .. }));
+        let conn = rusqlite::Connection::open(runs_dir.path().join("runs.sqlite")).expect("open");
+        let row_text: String = conn
+            .query_row(
+                "SELECT COALESCE(outcome,'') || COALESCE(failure_group_key,'') \
+                 || COALESCE(failure_checks,'') || COALESCE(error_kind,'') FROM runs",
+                [],
+                |row| row.get(0),
+            )
+            .expect("one run row");
+        assert!(
+            !row_text.contains("잡담입니다"),
+            "run row must not hold message text: {row_text}"
         );
     }
 }
