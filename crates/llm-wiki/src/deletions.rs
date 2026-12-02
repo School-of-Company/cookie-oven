@@ -585,4 +585,49 @@ mod tests {
         result.expect("apply");
         assert_eq!(read(&dir).matches(ORPHAN_LINE).count(), 1);
     }
+    #[test]
+    fn deletion_applies_to_text_rewritten_after_the_index_was_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), PATH, BLOCK);
+        let index = WikiIndex::scan(dir.path()).expect("scan");
+        // The model rewrites the same note in the same run, after the index was read.
+        write(
+            dir.path(),
+            PATH,
+            "---
+title: a
+type: topic
+status: active
+source:
+  - discord:1
+  - discord:2
+updated: 2026-03-01
+---
+# 본문
+
+다시 쓴 본문
+",
+        );
+
+        let report = apply_deletions(dir.path(), &index, &[id("discord:1")], TODAY).expect("apply");
+
+        assert_eq!(report.partial, vec![PathBuf::from(PATH)]);
+        assert_eq!(
+            read(&dir),
+            "---
+title: a
+type: topic
+status: draft
+source:
+  - discord:2
+updated: 2026-12-02
+---
+# 본문
+
+다시 쓴 본문
+
+> 출처 일부가 삭제되어 재검토가 필요합니다.
+"
+        );
+    }
 }
