@@ -22,7 +22,8 @@ pub enum WriteError {
     /// Two proposals name the same path. Nothing was written.
     #[error("two proposals use the same path: {path}")]
     DuplicatePath { path: String },
-    /// A file could not be written or renamed. Notes before it may already be written.
+    /// A file could not be written or renamed. The files this write call wrote before it are put
+    /// back. Paths that could not be put back are named in the message.
     #[error("cannot write {path}: {source}")]
     Io {
         path: PathBuf,
@@ -99,17 +100,75 @@ impl Pending {
     }
 
     /// Writes every planned file. `err` turns the I/O error of one file into the caller's error.
-    /// Files written before a failure stay written.
+    ///
+    /// Before a file is written, its old bytes are kept in memory. If a later file fails, the files
+    /// this call wrote are put back: an old file gets its old bytes, a new file is removed. If one
+    /// of them cannot be put back, its path is added to the I/O error message (see [`undo_writes`]).
+    /// Folders created for the files are not removed.
     pub(crate) fn write_all<E>(
         &self,
         wiki_root: &Path,
         err: impl Fn(&Path, io::Error) -> E,
     ) -> Result<(), E> {
+        let mut written: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
         for (rel, text) in &self.files {
-            write_atomic(&wiki_root.join(rel), text.as_bytes())
-                .map_err(|source| err(rel, source))?;
+            let path = wiki_root.join(rel);
+            let outcome = read_before(&path)
+                .and_then(|before| write_atomic(&path, text.as_bytes()).map(|()| before));
+            match outcome {
+                Ok(before) => written.push((rel.clone(), before)),
+                Err(source) => {
+                    return Err(err(rel, undo_writes(wiki_root, &written, source)));
+                }
+            }
         }
         Ok(())
+    }
+}
+
+/// The bytes of `path` before a write, or `None` when the file does not exist yet.
+fn read_before(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Puts back the files in `written`, the last one first. `before` is the old content of each
+/// file, or `None` for a file that did not exist. Returns `source`, the error of the failed write.
+///
+/// A file that cannot be put back is listed in the returned error. Its kind is kept. The message
+/// then names the paths, so the wiki can be checked by hand.
+fn undo_writes(
+    wiki_root: &Path,
+    written: &[(PathBuf, Option<Vec<u8>>)],
+    source: io::Error,
+) -> io::Error {
+    let mut failed: Vec<String> = Vec::new();
+    for (rel, before) in written.iter().rev() {
+        let path = wiki_root.join(rel);
+        let restored = match before {
+            Some(bytes) => write_atomic(&path, bytes),
+            None => match fs::remove_file(&path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        if restored.is_err() {
+            failed.push(rel.to_string_lossy().into_owned());
+        }
+    }
+    if failed.is_empty() {
+        source
+    } else {
+        io::Error::new(
+            source.kind(),
+            format!(
+                "{source}; these files could not be put back: {}",
+                failed.join(", ")
+            ),
+        )
     }
 }
 
@@ -373,6 +432,66 @@ mod tests {
             "planned\n"
         );
         assert!(p.read(dir.path(), Path::new("notes/topic/b.md")).is_err());
+    }
+
+    #[test]
+    fn failed_write_puts_back_old_and_new_files() {
+        // a.md and b.md are written before c.md fails. A folder at c.md's path makes it fail.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("notes/topic/c.md")).expect("mkdir");
+        fs::write(dir.path().join("notes/topic/a.md"), "old\n").expect("seed");
+        let mut p = Pending::default();
+        p.insert(PathBuf::from("notes/topic/a.md"), "new a\n".to_owned());
+        p.insert(PathBuf::from("notes/topic/b.md"), "new b\n".to_owned());
+        p.insert(PathBuf::from("notes/topic/c.md"), "new c\n".to_owned());
+        assert!(p.write_all(dir.path(), |_, e| e).is_err());
+        let a = fs::read_to_string(dir.path().join("notes/topic/a.md")).expect("read a");
+        assert_eq!(a, "old\n", "the old content of a.md must come back");
+        assert!(
+            !dir.path().join("notes/topic/b.md").exists(),
+            "a new file written by this call must be removed"
+        );
+    }
+
+    #[test]
+    fn failed_write_passes_the_failing_path_to_the_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("notes/topic/c.md")).expect("mkdir");
+        let mut p = Pending::default();
+        p.insert(PathBuf::from("notes/topic/c.md"), "x\n".to_owned());
+        let failed = p.write_all(dir.path(), |path, _| path.to_path_buf());
+        assert_eq!(failed, Err(PathBuf::from("notes/topic/c.md")));
+    }
+
+    #[test]
+    fn file_that_cannot_be_put_back_is_named_in_the_error() {
+        // notes/topic is a file, so no old content can be written back under it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("notes")).expect("mkdir");
+        fs::write(dir.path().join("notes/topic"), "not a folder\n").expect("file");
+        let written = vec![(PathBuf::from("notes/topic/a.md"), Some(b"old\n".to_vec()))];
+        let err = undo_writes(dir.path(), &written, io::Error::other("disk full"));
+        let text = err.to_string();
+        assert!(text.contains("disk full"), "{text}");
+        assert!(text.contains("notes/topic/a.md"), "{text}");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn new_file_that_cannot_be_removed_is_named_in_the_error() {
+        // A folder has the name of the new file, so removing it as a file fails.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("notes/topic/d.md")).expect("mkdir");
+        let written = vec![(PathBuf::from("notes/topic/d.md"), None)];
+        let err = undo_writes(dir.path(), &written, io::Error::other("disk full"));
+        assert!(err.to_string().contains("notes/topic/d.md"), "{err}");
+    }
+
+    #[test]
+    fn clean_undo_returns_the_write_error_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = undo_writes(dir.path(), &[], io::Error::other("disk full"));
+        assert_eq!(err.to_string(), "disk full");
     }
 
     #[test]
