@@ -92,7 +92,6 @@ page_id 의 표기(하이픈 포함 여부, 대소문자)도 정해지지 않았
 ## 4. 노트 형식
 
 노트 하나는 회의록 페이지 하나에 대응한다. 아래 필드 외의 공통 필드는 위키 노트 규칙(`wiki-template/CLAUDE.md`, #22)을 따른다.
-이 파일은 이 브랜치에 없다. 원본은 `origin/feat/llm-note-rules` 에 있다.
 회의 전용 키(`meeting_date`, `attendees`, `absent`, `action_items`)는 같은 파일 2절의 `type: meeting` 전용 키 표와 이름, 타입, 허용 값이 같다.
 
 ```markdown
