@@ -603,4 +603,42 @@ mod tests {
         assert_eq!(key.as_deref(), Some("discord:c1:1"));
         assert_eq!(checks.as_deref(), Some("0"));
     }
+
+    #[tokio::test]
+    async fn deletion_is_committed_with_notes_and_last_seq() {
+        let repo = new_repo();
+        let note_rel = SAMPLE_PATH;
+        let note_dir = repo.path().join("notes/decision");
+        std::fs::create_dir_all(&note_dir).expect("mkdir");
+        std::fs::write(repo.path().join(note_rel), SAMPLE_NOTE).expect("write note");
+        let runs_dir = tempfile::tempdir().expect("tempdir");
+        let mut deleted = record(1, SOURCES[0]);
+        deleted.deleted = true;
+        let deps = open_deps(vec![deleted], Vec::new(), runs_dir.path());
+
+        let report = run_once(&deps, &config(repo.path()))
+            .await
+            .expect("run succeeds");
+
+        assert_eq!(report.deletions_applied, 1);
+        assert_eq!(report.to_seq, Some(1));
+        let text = std::fs::read_to_string(repo.path().join(note_rel)).expect("read note");
+        assert!(
+            !text.contains("- discord:900000000000000101"),
+            "deleted source is gone"
+        );
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "1"
+        );
+        let files = git(repo.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            files.contains(note_rel),
+            "commit holds the edited note: {files}"
+        );
+        assert!(
+            files.contains(".llm-wiki/last_seq"),
+            "commit holds last_seq: {files}"
+        );
+    }
 }
