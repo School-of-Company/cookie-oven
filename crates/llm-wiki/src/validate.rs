@@ -1,7 +1,7 @@
 //! Checks one note against the wiki note rules (`CLAUDE.md`, section 11 checklist).
 //!
-//! Implemented checks: 1, 2, 3, 4, 6, 7, 9, 10, 11, 12.
-//! Not implemented yet: checks 5 and 8.
+//! Implemented checks: 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12.
+//! Not implemented yet: check 8.
 //!
 //! Messages name keys, item numbers, line numbers and value kinds only. They never carry note
 //! text, so they are safe to log.
@@ -144,8 +144,8 @@ fn violation(check: u8, message: impl Into<String>) -> Violation {
 ///
 /// Returns every violation found. An empty list means the note passes the implemented checks.
 pub fn validate_note(rel_path: &str, text: &str, ctx: &ValidationContext<'_>) -> Vec<Violation> {
-    // TODO(check 5, 8): check 5 (body source ids match `source`) and check 8 (imperative
-    // sentences, person names outside the allowed fields) are not implemented in this step.
+    // TODO(check 8): imperative sentences and person names outside the allowed fields are not
+    // implemented in this step.
     let mut out = Vec::new();
     let folder = check_path(rel_path, ctx, &mut out);
     let parsed = match parse_note(text) {
@@ -574,26 +574,17 @@ fn check_owner_and_due(fm: &Mapping, out: &mut Vec<Violation>) {
     }
 }
 
-/// Checks the body: check 10 (required `##` headings in order), check 9 (wiki links), and the
-/// `## 액션 아이템` table for checks 7 and 11.
+/// Checks the body: check 10 (required `##` headings in order), check 9 (wiki links), check 5
+/// (source ids in the body), and the `## 액션 아이템` table for checks 7 and 11.
 fn check_body(
     note: &ParsedNote,
     note_type: Option<&str>,
     ctx: &ValidationContext<'_>,
     out: &mut Vec<Violation>,
 ) {
-    // Lines outside code fences, with 1-based line numbers in the body.
-    let mut in_fence = false;
-    let mut lines: Vec<(usize, &str)> = Vec::new();
-    for (i, line) in note.body.lines().enumerate() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence {
-            lines.push((i + 1, line));
-        }
-    }
+    let lines = prose_lines(&note.body);
+
+    check_body_sources(&note.frontmatter, &lines, out);
 
     let headings: Vec<&str> = lines
         .iter()
@@ -644,6 +635,101 @@ fn check_body(
     }
 
     check_action_table(&lines, out);
+}
+
+/// Lines of the body outside code fences, with 1-based line numbers in the body.
+fn prose_lines(body: &str) -> Vec<(usize, &str)> {
+    let mut in_fence = false;
+    let mut lines = Vec::new();
+    for (i, line) in body.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            lines.push((i + 1, line));
+        }
+    }
+    lines
+}
+
+/// Check 5: the source ids cited in the body and the `source` list name the same ids.
+///
+/// Only ids in backticks count. Wiki links and code fences are skipped first.
+fn check_body_sources(fm: &Mapping, lines: &[(usize, &str)], out: &mut Vec<Violation>) {
+    let declared = frontmatter_source_ids(fm);
+    let cited = cited_source_ids(lines);
+    for id in &cited {
+        if !declared.contains(id) {
+            out.push(violation(
+                5,
+                format!("body cites `{id}`, which is not in `source`"),
+            ));
+        }
+    }
+    for id in &declared {
+        if !cited.contains(id) {
+            out.push(violation(
+                5,
+                format!("`source` item `{id}` is not cited in the body"),
+            ));
+        }
+    }
+}
+
+/// The ids of the `source` list that parse. Keeps the order and the duplicates.
+fn frontmatter_source_ids(fm: &Mapping) -> Vec<SourceId> {
+    fm.get("source")
+        .and_then(list_items)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().and_then(SourceId::parse))
+        .collect()
+}
+
+/// Source ids in backticks in the lines, without repeats, in order of first use.
+fn cited_source_ids(lines: &[(usize, &str)]) -> Vec<SourceId> {
+    let mut found: Vec<SourceId> = Vec::new();
+    for (_, line) in lines {
+        let plain = strip_wikilinks(line);
+        // Splitting on backticks: the odd parts are the text inside a code span.
+        for span in plain.split('`').skip(1).step_by(2) {
+            if let Some(id) = code_source_id(span)
+                && !found.contains(&id)
+            {
+                found.push(id);
+            }
+        }
+    }
+    found
+}
+
+/// A code span that is a source id. A source name is lowercase ASCII letters only. This skips
+/// paths such as `crates/a.rs:12` and the placeholder `<source>:<external_id>`.
+fn code_source_id(span: &str) -> Option<SourceId> {
+    let id = SourceId::parse(span)?;
+    id.source
+        .bytes()
+        .all(|b| b.is_ascii_lowercase())
+        .then_some(id)
+}
+
+/// The line with every `[[...]]` link removed. An unclosed `[[` is kept as it is.
+fn strip_wikilinks(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("[[") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("]]") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            None => {
+                rest = &rest[start..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Checks the `## 액션 아이템` table: `담당자` and `기한` cells are `null` (check 7), and the
@@ -1054,7 +1140,8 @@ mod tests {
         assert!(text.contains(old));
         let text = text.replace(old, new);
         let violations = check_with(MEETING_PATH, &text);
-        assert_eq!(checks(&violations), vec![4]);
+        // The body still cites the four ids that `source` no longer lists: check 5.
+        assert_eq!(checks(&violations), vec![4, 5, 5, 5, 5]);
     }
 
     #[test]
@@ -1065,7 +1152,8 @@ mod tests {
         assert!(text.contains(old));
         let text = text.replace(old, new);
         let violations = check_with(MEETING_PATH, &text);
-        assert_eq!(checks(&violations), vec![4]);
+        // `204` is cited in the body but not listed, and `999` is listed but not cited: check 5.
+        assert_eq!(checks(&violations), vec![4, 5, 5]);
     }
 
     #[test]
@@ -1076,7 +1164,8 @@ mod tests {
         assert!(text.contains(old));
         let text = text.replace(old, new);
         let violations = check_with(MEETING_PATH, &text);
-        assert_eq!(checks(&violations), vec![4]);
+        // `204` is cited in the body but not listed: check 5.
+        assert_eq!(checks(&violations), vec![4, 5]);
     }
 
     #[test]
@@ -1355,5 +1444,55 @@ mod tests {
             );
         let facts = facts_of(&text).expect("superseded frontmatter");
         assert_eq!(facts.superseded_by, Some("2026-11-30-other".to_owned()));
+    }
+
+    const SOURCE_204: &str = "  - discord:900000000000000204\n";
+
+    #[test]
+    fn check_5_reports_id_cited_only_in_body() {
+        let text = valid_meeting().replace(SOURCE_204, "");
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![5]);
+        assert!(violations[0].message.contains("900000000000000204"));
+    }
+
+    #[test]
+    fn check_5_reports_id_in_source_only() {
+        let text = valid_meeting().replace(
+            SOURCE_204,
+            &format!("{SOURCE_204}  - kakao:900000000000000301:1\n"),
+        );
+        let violations = check_with(MEETING_PATH, &text);
+        assert_eq!(checks(&violations), vec![5]);
+        assert!(violations[0].message.contains("kakao:900000000000000301:1"));
+    }
+
+    #[test]
+    fn check_5_ignores_ids_inside_code_fences() {
+        let text = format!(
+            "{}\n```\n`discord:900000000000000999`\n```\n",
+            valid_meeting()
+        );
+        assert!(!checks(&check_with(MEETING_PATH, &text)).contains(&5));
+    }
+
+    #[test]
+    fn check_5_ignores_ids_inside_wiki_links() {
+        let text = format!("{}\n`[[discord:900000000000000999]]`\n", valid_meeting());
+        assert!(!checks(&check_with(MEETING_PATH, &text)).contains(&5));
+    }
+
+    #[test]
+    fn check_5_ignores_paths_and_placeholders_in_backticks() {
+        let text = format!(
+            "{}\n`crates/llm-wiki/src/main.rs:12` 와 `<source>:<external_id>`\n",
+            valid_meeting()
+        );
+        assert!(!checks(&check_with(MEETING_PATH, &text)).contains(&5));
+    }
+
+    #[test]
+    fn check_5_passes_when_body_and_source_match() {
+        assert!(checks(&check_with(MEETING_PATH, &valid_meeting())).is_empty());
     }
 }
