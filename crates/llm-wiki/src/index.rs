@@ -466,4 +466,17 @@ superseded_by: null
         let index = WikiIndex::scan(dir.path()).expect("scan");
         assert_eq!(index, WikiIndex::default());
     }
+
+    #[test]
+    fn scan_error_kind_labels_are_fixed_names() {
+        // label 은 항상 고정된 이름만 돌려주고 노트 텍스트는 담지 않는다.
+        assert_eq!(ScanErrorKind::Unreadable.label(), "unreadable");
+        assert_eq!(ScanErrorKind::NotUtf8.label(), "not_utf8");
+        assert_eq!(
+            ScanErrorKind::Frontmatter(NoteParseError::NoFrontmatter).label(),
+            "frontmatter"
+        );
+        assert_eq!(ScanErrorKind::SymbolicLink.label(), "symlink");
+        assert_eq!(ScanErrorKind::DuplicateStem.label(), "duplicate_stem");
+    }
 }

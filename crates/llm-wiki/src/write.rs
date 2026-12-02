@@ -358,4 +358,34 @@ mod tests {
         assert!(matches!(err, WriteError::UnsafePath { .. }));
         assert!(!outside.path().join("a.md").exists());
     }
+
+    #[test]
+    fn pending_read_prefers_planned_text_over_disk() {
+        // 계획된 텍스트가 디스크의 파일 내용보다 먼저 읽힌다.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("notes/topic")).expect("mkdir");
+        fs::write(dir.path().join("notes/topic/a.md"), "disk\n").expect("write disk");
+        let mut p = Pending::default();
+        p.insert(PathBuf::from("notes/topic/a.md"), "planned\n".to_owned());
+        assert_eq!(
+            p.read(dir.path(), Path::new("notes/topic/a.md"))
+                .expect("read"),
+            "planned\n"
+        );
+        assert!(p.read(dir.path(), Path::new("notes/topic/b.md")).is_err());
+    }
+
+    #[test]
+    fn pending_write_all_writes_every_planned_file() {
+        // write_all 은 계획된 모든 파일을 각 경로에 쓴다.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut p = Pending::default();
+        p.insert(PathBuf::from("notes/topic/a.md"), "first\n".to_owned());
+        p.insert(PathBuf::from("notes/decision/b.md"), "second\n".to_owned());
+        p.write_all(dir.path(), |_, e| e).expect("write_all");
+        let a = fs::read_to_string(dir.path().join("notes/topic/a.md")).expect("read a");
+        let b = fs::read_to_string(dir.path().join("notes/decision/b.md")).expect("read b");
+        assert_eq!(a, "first\n");
+        assert_eq!(b, "second\n");
+    }
 }

@@ -93,8 +93,8 @@ impl ChangeSource for JsonlFileSource {
 
 /// Parses the whole export text. Checks every line.
 ///
-/// A leading byte order mark is skipped. A `seq` of 0 is refused, because the export counts from
-/// 1. `seq` uniqueness is checked only for records after `after_seq`: records at or below it are
+/// A leading byte order mark is skipped. A `seq` of 0 is refused, because the export starts at
+/// one. `seq` uniqueness is checked only for records after `after_seq`. Records at or below it are
 /// never read again, so a repeat there must not block every later run.
 fn parse_jsonl(text: &str, after_seq: u64) -> Result<Vec<ChangeRecord>, InputError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
