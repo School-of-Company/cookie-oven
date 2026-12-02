@@ -232,4 +232,58 @@ mod tests {
             "2026-03-01-new.md | topic | active | 최신\n2026-02-01-mid.md | topic | active | 중간\n(1개 더 있음)"
         );
     }
+
+    #[test]
+    fn format_utc_leap_day() {
+        assert_eq!(format_utc(1_709_210_096), "2024-02-29 12:34 UTC");
+    }
+
+    #[test]
+    fn format_utc_before_epoch() {
+        assert_eq!(format_utc(-1), "1969-12-31 23:59 UTC");
+    }
+
+    #[test]
+    fn render_group_indents_continuation_lines() {
+        let g = group_of(vec![record(0, "홍", "첫줄\r\n둘째\n\n셋째")]);
+        let out = render_group(&g);
+        assert!(out.contains("\n  둘째\n  \n  셋째"));
+        assert!(out.contains("[discord:123] 1970-01-01 00:00 UTC 홍: 첫줄"));
+    }
+
+    #[test]
+    fn render_index_empty_says_none() {
+        assert_eq!(render_index(&WikiIndex::default(), 200), "(기존 노트 없음)");
+    }
+
+    #[test]
+    fn render_index_puts_undated_stem_last() {
+        let index = WikiIndex {
+            notes: vec![note("zzz-no-date", "무날짜"), note("2026-01-01-a", "날짜")],
+            errors: Vec::new(),
+        };
+        let out = render_index(&index, 10);
+        assert_eq!(
+            out,
+            "2026-01-01-a.md | topic | active | 날짜\nzzz-no-date.md | topic | active | 무날짜"
+        );
+    }
+
+    #[test]
+    fn render_index_limit_equal_to_count_has_no_more_line() {
+        let index = WikiIndex {
+            notes: vec![note("2026-01-01-a", "첫째"), note("2026-01-02-b", "둘째")],
+            errors: Vec::new(),
+        };
+        let out = render_index(&index, 2);
+        assert!(!out.contains("개 더 있음"));
+        assert_eq!(out.lines().count(), 2);
+    }
+
+    #[test]
+    fn render_group_flattens_newline_in_author() {
+        let g = group_of(vec![record(0, "가\n나", "본문")]);
+        let out = render_group(&g);
+        assert!(out.contains("1970-01-01 00:00 UTC 가 나: 본문"));
+    }
 }

@@ -160,4 +160,79 @@ mod tests {
         assert_eq!(err, ProposalError::NotString { field: "content" });
         assert!(!err.to_string().contains("secret"));
     }
+
+    #[test]
+    fn skip_reason_of_60_chars_is_kept() {
+        let c = call(
+            "skip_group",
+            &json!({"reason": "가".repeat(60)}).to_string(),
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::Skip {
+                reason: "가".repeat(60)
+            })
+        );
+    }
+
+    #[test]
+    fn skip_reason_over_60_chars_is_cut() {
+        let c = call(
+            "skip_group",
+            &json!({"reason": "나".repeat(61)}).to_string(),
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::Skip {
+                reason: "나".repeat(60),
+            })
+        );
+    }
+
+    #[test]
+    fn skip_without_reason_is_reported() {
+        let c = call("skip_group", "{}");
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::MissingField { field: "reason" })
+        );
+    }
+
+    #[test]
+    fn missing_content_field_is_reported() {
+        let c = call("write_note", r#"{"path":"a.md"}"#);
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::MissingField { field: "content" })
+        );
+    }
+
+    #[test]
+    fn array_arguments_are_not_an_object() {
+        let c = call("write_note", "[1,2]");
+        assert_eq!(parse_proposal(&c), Err(ProposalError::NotObject));
+    }
+
+    #[test]
+    fn broken_json_arguments_hide_the_text() {
+        let c = call("write_note", r#"{"path":"secret-body"#);
+        let err = parse_proposal(&c).expect_err("arguments are not valid JSON");
+        assert_eq!(err, ProposalError::NotObject);
+        assert!(!err.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn extra_fields_are_ignored() {
+        let c = call(
+            "write_note",
+            r#"{"path":"a.md","content":"x","owner":"someone"}"#,
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Ok(Proposal::WriteNote {
+                path: "a.md".to_owned(),
+                content: "x".to_owned(),
+            })
+        );
+    }
 }
