@@ -8,6 +8,7 @@
 //! a new note against the rules in `CLAUDE.md` ([`validate`]).
 
 pub mod deletions;
+pub mod edits;
 pub mod frontmatter_edit;
 pub mod generate;
 pub mod gitops;
@@ -27,6 +28,7 @@ pub mod validate;
 pub mod write;
 
 pub use deletions::{DeletionError, DeletionReport, SourceNotes, apply_deletions};
+pub use edits::{EditError, EditReport, apply_edits};
 pub use gitops::{CommitInfo, GitError, commit_wiki};
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
 pub use index::{NoteMeta, ScanError, ScanErrorKind, SourceSet, StemMap, WikiIndex};
