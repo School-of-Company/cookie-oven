@@ -58,3 +58,33 @@ pub(crate) fn line_ending<'a>(line: &str, fallback: &'a str) -> &'a str {
 pub(crate) fn strip_eol(line: &str) -> &str {
     line.trim_end_matches(['\r', '\n'])
 }
+
+/// True when some line after the closing line is `marker`. Trailing spaces are ignored.
+pub(crate) fn carries_line(body: &str, marker: &str) -> bool {
+    body.lines().any(|line| line.trim_end() == marker)
+}
+
+/// Appends `marker` as the last body line, after the closing line `close`. Returns `false` and
+/// changes nothing when the body already has the line. Earlier lines are not changed.
+pub(crate) fn append_body_line(
+    lines: &mut Vec<String>,
+    close: usize,
+    marker: &str,
+    eol: &str,
+) -> bool {
+    let body_start = close + 1;
+    let already = lines[body_start.min(lines.len())..]
+        .iter()
+        .any(|line| line.trim_end() == marker);
+    if already {
+        return false;
+    }
+    if let Some(last) = lines.last_mut().filter(|line| !line.ends_with('\n')) {
+        last.push_str(eol);
+    }
+    if lines.len() > body_start {
+        lines.push(eol.to_owned());
+    }
+    lines.push(format!("{marker}{eol}"));
+    true
+}

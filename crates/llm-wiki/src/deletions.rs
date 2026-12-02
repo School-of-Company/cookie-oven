@@ -6,6 +6,9 @@
 //! When a note loses its last source, its file is kept. The note becomes `status: draft` and gets
 //! one marker line at the end of the body. A `superseded` note keeps its status. It only loses the
 //! source ids. Every edit is checked by parsing the new text before anything is written.
+//!
+//! When a note loses some sources and keeps others, it gets one [`PARTIAL_LINE`] at the end of
+//! the body. Its status becomes `draft` only when it was `active`. The other statuses stay.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -14,18 +17,24 @@ use std::path::{Path, PathBuf};
 use llm_verify::SourceId;
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::frontmatter_edit::{closing_index, line_ending, set_top_key, strip_eol, top_key_index};
+use crate::frontmatter_edit::{
+    append_body_line, carries_line, closing_index, line_ending, set_top_key, strip_eol,
+    top_key_index,
+};
 use crate::index::WikiIndex;
 use crate::note::{NoteParseError, parse_note};
 use crate::write::write_atomic;
 
 const KEY_SOURCE: &str = "source";
-const KEY_STATUS: &str = "status";
-const KEY_UPDATED: &str = "updated";
-const STATUS_DRAFT: &str = "draft";
+pub(crate) const KEY_STATUS: &str = "status";
+pub(crate) const KEY_UPDATED: &str = "updated";
+pub(crate) const STATUS_ACTIVE: &str = "active";
+pub(crate) const STATUS_DRAFT: &str = "draft";
 const STATUS_SUPERSEDED: &str = "superseded";
 /// Marker line added once to the body of a note that has no source left.
 pub const ORPHAN_LINE: &str = "> 출처가 삭제되어 근거가 없습니다.";
+/// Marker line added once to the body of a note that lost some sources and kept others.
+pub const PARTIAL_LINE: &str = "> 출처 일부가 삭제되어 재검토가 필요합니다.";
 
 /// Maps each source id to the notes that cite it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +70,8 @@ pub struct DeletionReport {
     pub edited: Vec<PathBuf>,
     /// The rewritten notes that have no source left. Each one is `draft`, or `superseded`.
     pub orphaned: Vec<PathBuf>,
+    /// The rewritten notes that lost some sources and kept others. Each one has [`PARTIAL_LINE`].
+    pub partial: Vec<PathBuf>,
 }
 
 /// Why deletions could not be applied. No variant carries note text.
@@ -136,7 +147,10 @@ pub fn apply_deletions(
             report.edited.push(rel.clone());
         }
         if edit.orphaned {
-            report.orphaned.push(rel);
+            report.orphaned.push(rel.clone());
+        }
+        if edit.partial {
+            report.partial.push(rel);
         }
     }
     Ok(report)
@@ -146,17 +160,18 @@ pub fn apply_deletions(
 struct NoteEdit {
     text: Option<String>,
     orphaned: bool,
+    partial: bool,
 }
 
 /// Why one note could not be edited. Turned into a [`DeletionError`] with the note path.
-enum EditFault {
+pub(crate) enum EditFault {
     Note(NoteParseError),
     Layout,
     Verify,
 }
 
 impl EditFault {
-    fn at(self, path: &Path) -> DeletionError {
+    pub(crate) fn at(self, path: &Path) -> DeletionError {
         let path = path.to_path_buf();
         match self {
             Self::Note(reason) => DeletionError::Note { path, reason },
@@ -179,10 +194,13 @@ fn edit_note(text: &str, removed: &HashSet<SourceId>, today: &str) -> Result<Not
         return Ok(NoteEdit {
             text: None,
             orphaned: false,
+            partial: false,
         });
     }
     let orphaned = expected.is_empty();
-    let mark_draft = orphaned && status_of(&parsed.frontmatter) != STATUS_SUPERSEDED;
+    let status = status_of(&parsed.frontmatter);
+    let mark_draft = orphaned && status != STATUS_SUPERSEDED;
+    let set_draft = !orphaned && status == STATUS_ACTIVE;
 
     let (bom, rest) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
@@ -197,9 +215,13 @@ fn edit_note(text: &str, removed: &HashSet<SourceId>, today: &str) -> Result<Not
     close = closing_index(&lines).ok_or(EditFault::Layout)?;
 
     close = set_top_key(&mut lines, close, KEY_UPDATED, today, eol);
-    if mark_draft {
-        close = set_top_key(&mut lines, close, KEY_STATUS, STATUS_DRAFT, eol);
-        append_orphan_line(&mut lines, close, eol);
+    if orphaned {
+        if mark_draft {
+            close = set_top_key(&mut lines, close, KEY_STATUS, STATUS_DRAFT, eol);
+            append_body_line(&mut lines, close, ORPHAN_LINE, eol);
+        }
+    } else {
+        flag_lines(&mut lines, close, PARTIAL_LINE, set_draft, eol);
     }
 
     let new_text = format!("{bom}{}", lines.concat());
@@ -207,13 +229,49 @@ fn edit_note(text: &str, removed: &HashSet<SourceId>, today: &str) -> Result<Not
     if source_ids(&checked.frontmatter) != expected {
         return Err(EditFault::Verify);
     }
-    if mark_draft && status_of(&checked.frontmatter) != STATUS_DRAFT {
+    if (mark_draft || set_draft) && status_of(&checked.frontmatter) != STATUS_DRAFT {
+        return Err(EditFault::Verify);
+    }
+    let marker_ok = if orphaned {
+        // A superseded orphan gets no marker.
+        !mark_draft || carries_line(&checked.body, ORPHAN_LINE)
+    } else {
+        carries_line(&checked.body, PARTIAL_LINE)
+    };
+    if !marker_ok {
         return Err(EditFault::Verify);
     }
     Ok(NoteEdit {
         text: Some(new_text),
         orphaned,
+        partial: !orphaned,
     })
+}
+
+/// Marks a note that lost or changed some sources. Sets `draft` when `set_draft`, then appends
+/// `marker` once to the body. Returns the new closing index and whether a line changed.
+pub(crate) fn flag_lines(
+    lines: &mut Vec<String>,
+    close: usize,
+    marker: &str,
+    set_draft: bool,
+    eol: &str,
+) -> (usize, bool) {
+    let mut close = close;
+    let mut changed = false;
+    if set_draft {
+        close = set_top_key(lines, close, KEY_STATUS, STATUS_DRAFT, eol);
+        changed = true;
+    }
+    if append_body_line(lines, close, marker, eol) {
+        changed = true;
+    }
+    (close, changed)
+}
+
+/// The `status` value, or `""` when missing.
+pub(crate) fn status_of(fm: &Mapping) -> &str {
+    fm.get(KEY_STATUS).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Rewrites the `source` key at `at`. Flow lists keep their brackets. Block items are removed.
@@ -265,24 +323,6 @@ fn rewrite_source(
     Ok(())
 }
 
-/// Adds [`ORPHAN_LINE`] once at the end of the body. Earlier lines are not changed.
-fn append_orphan_line(lines: &mut Vec<String>, close: usize, eol: &str) {
-    let body_start = close + 1;
-    let already = lines[body_start.min(lines.len())..]
-        .iter()
-        .any(|line| line.trim_end() == ORPHAN_LINE);
-    if already {
-        return;
-    }
-    if let Some(last) = lines.last_mut().filter(|line| !line.ends_with('\n')) {
-        last.push_str(eol);
-    }
-    if lines.len() > body_start {
-        lines.push(eol.to_owned());
-    }
-    lines.push(format!("{ORPHAN_LINE}{eol}"));
-}
-
 fn is_item_line(line: &str) -> bool {
     line.starts_with(' ') && line.trim_start().starts_with('-')
 }
@@ -307,7 +347,7 @@ fn is_removed(raw: &str, removed: &HashSet<SourceId>) -> bool {
     SourceId::parse(unquote(raw.trim())).is_some_and(|id| removed.contains(&id))
 }
 
-fn source_ids(fm: &Mapping) -> Vec<SourceId> {
+pub(crate) fn source_ids(fm: &Mapping) -> Vec<SourceId> {
     fm.get(KEY_SOURCE)
         .and_then(Value::as_sequence)
         .map(|seq| {
@@ -317,10 +357,6 @@ fn source_ids(fm: &Mapping) -> Vec<SourceId> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn status_of(fm: &Mapping) -> &str {
-    fm.get(KEY_STATUS).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Checks the shape `YYYY-MM-DD` and simple ranges for month and day.
@@ -374,14 +410,15 @@ mod tests {
     const BLOCK: &str = "---\ntitle: a\ntype: topic\nstatus: active\nsource:\n  - discord:1\n  - discord:2\nupdated: 2026-03-01\n---\n# 본문\n";
 
     #[test]
-    fn block_item_is_removed_and_other_lines_kept() {
+    fn block_item_is_removed_and_note_becomes_draft_with_partial_line() {
         let (dir, result) = run(BLOCK, &["discord:1"]);
         let report = result.expect("apply");
         assert_eq!(report.edited, vec![PathBuf::from(PATH)]);
+        assert_eq!(report.partial, vec![PathBuf::from(PATH)]);
         assert!(report.orphaned.is_empty());
         assert_eq!(
             read(&dir),
-            "---\ntitle: a\ntype: topic\nstatus: active\nsource:\n  - discord:2\nupdated: 2026-12-02\n---\n# 본문\n"
+            "---\ntitle: a\ntype: topic\nstatus: draft\nsource:\n  - discord:2\nupdated: 2026-12-02\n---\n# 본문\n\n> 출처 일부가 삭제되어 재검토가 필요합니다.\n"
         );
     }
 
@@ -398,14 +435,14 @@ mod tests {
     }
 
     #[test]
-    fn flow_list_removes_one_item_and_keeps_brackets() {
+    fn flow_list_removes_one_item_keeps_brackets_and_marks_draft() {
         let text = "---\ntitle: a\ntype: topic\nstatus: active\nsource: [discord:1, discord:2]\nupdated: 2026-03-01\n---\n# 본문\n";
         let (dir, result) = run(text, &["discord:1"]);
         let report = result.expect("apply");
         assert!(report.orphaned.is_empty());
         assert_eq!(
             read(&dir),
-            "---\ntitle: a\ntype: topic\nstatus: active\nsource: [discord:2]\nupdated: 2026-12-02\n---\n# 본문\n"
+            "---\ntitle: a\ntype: topic\nstatus: draft\nsource: [discord:2]\nupdated: 2026-12-02\n---\n# 본문\n\n> 출처 일부가 삭제되어 재검토가 필요합니다.\n"
         );
     }
 
@@ -466,8 +503,58 @@ mod tests {
         assert!(report.orphaned.is_empty());
         assert_eq!(
             read(&dir),
-            "---\ntitle: a\ntype: topic\nstatus: active\nsource:\n  - discord:1\n  - discord:3\nupdated: 2026-12-02\n---\n# 본문\n"
+            "---\ntitle: a\ntype: topic\nstatus: draft\nsource:\n  - discord:1\n  - discord:3\nupdated: 2026-12-02\n---\n# 본문\n\n> 출처 일부가 삭제되어 재검토가 필요합니다.\n"
         );
+    }
+
+    #[test]
+    fn superseded_note_losing_one_source_keeps_status_and_gets_partial_line() {
+        let text = "---\ntitle: a\ntype: topic\nstatus: superseded\nsource:\n  - discord:1\n  - discord:2\nsuperseded_by: \"[[2026-03-09-b]]\"\nupdated: 2026-03-01\n---\n# 본문\n";
+        let (dir, result) = run(text, &["discord:1"]);
+        let report = result.expect("apply");
+        assert_eq!(report.partial, vec![PathBuf::from(PATH)]);
+        assert_eq!(
+            read(&dir),
+            "---\ntitle: a\ntype: topic\nstatus: superseded\nsource:\n  - discord:2\nsuperseded_by: \"[[2026-03-09-b]]\"\nupdated: 2026-12-02\n---\n# 본문\n\n> 출처 일부가 삭제되어 재검토가 필요합니다.\n"
+        );
+    }
+
+    #[test]
+    fn draft_note_losing_one_source_stays_draft_and_gets_partial_line() {
+        let text = "---\ntitle: a\ntype: topic\nstatus: draft\nsource: [discord:1, discord:2]\nupdated: 2026-03-01\n---\n# 본문\n";
+        let (dir, result) = run(text, &["discord:2"]);
+        result.expect("apply");
+        assert_eq!(
+            read(&dir),
+            "---\ntitle: a\ntype: topic\nstatus: draft\nsource: [discord:1]\nupdated: 2026-12-02\n---\n# 본문\n\n> 출처 일부가 삭제되어 재검토가 필요합니다.\n"
+        );
+    }
+
+    #[test]
+    fn partial_line_is_added_once_when_deletions_run_twice() {
+        let text = "---\ntitle: a\ntype: topic\nstatus: active\nsource: [discord:1, discord:2]\nupdated: 2026-03-01\n---\n# 본문\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), PATH, text);
+
+        let index = WikiIndex::scan(dir.path()).expect("scan");
+        apply_deletions(dir.path(), &index, &[id("discord:1")], TODAY).expect("first apply");
+        let after_first = read(&dir);
+
+        let index = WikiIndex::scan(dir.path()).expect("second scan");
+        let second =
+            apply_deletions(dir.path(), &index, &[id("discord:1")], TODAY).expect("second apply");
+        assert!(second.edited.is_empty());
+        assert!(second.partial.is_empty());
+        assert_eq!(read(&dir), after_first);
+        assert_eq!(read(&dir).matches(PARTIAL_LINE).count(), 1);
+    }
+
+    #[test]
+    fn partial_line_already_in_body_is_not_repeated() {
+        let text = "---\ntitle: a\ntype: topic\nstatus: draft\nsource: [discord:1, discord:2]\nupdated: 2026-03-01\n---\n# 본문\n\n> 출처 일부가 삭제되어 재검토가 필요합니다.\n";
+        let (dir, result) = run(text, &["discord:1"]);
+        result.expect("apply");
+        assert_eq!(read(&dir).matches(PARTIAL_LINE).count(), 1);
     }
 
     #[test]
