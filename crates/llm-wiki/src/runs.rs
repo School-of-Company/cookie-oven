@@ -107,6 +107,8 @@ pub struct RunSummary {
     pub superseded: u64,
     /// Notes marked `draft` or flagged for a changed source in this run.
     pub flagged: u64,
+    /// Wiki files that the scan skipped or flagged. Zero when the run failed before the scan.
+    pub scan_errors: u64,
     pub outcome: Outcome,
     /// Group key of the failed group, for example `discord:<channel id>`. `None` when none failed.
     pub failure_group_key: Option<String>,
@@ -172,7 +174,7 @@ impl Runs {
             "UPDATE runs SET finished_at = ?2, to_seq = ?3, groups = ?4, notes_written = ?5,
                 groups_skipped = ?6, deletions_applied = ?7, orphaned = ?8, outcome = ?9,
                 failure_group_key = ?10, failure_checks = ?11, error_kind = ?12,
-                superseded = ?13, flagged = ?14
+                superseded = ?13, flagged = ?14, scan_errors = ?15
              WHERE id = ?1 AND outcome IS NULL",
             params![
                 id.0,
@@ -189,6 +191,7 @@ impl Runs {
                 summary.error_kind.map(ErrorKind::as_str),
                 to_i64(summary.superseded)?,
                 to_i64(summary.flagged)?,
+                to_i64(summary.scan_errors)?,
             ],
         )?;
         if changed != 1 {
@@ -217,6 +220,9 @@ fn add_missing_columns(conn: &Connection) -> Result<(), RunsError> {
     }
     if !names.iter().any(|name| name == "flagged") {
         conn.execute_batch("ALTER TABLE runs ADD COLUMN flagged INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !names.iter().any(|name| name == "scan_errors") {
+        conn.execute_batch("ALTER TABLE runs ADD COLUMN scan_errors INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())
 }
@@ -261,12 +267,31 @@ mod tests {
             orphaned: 0,
             superseded: 0,
             flagged: 0,
+            scan_errors: 0,
             outcome,
             failure_group_key: None,
             failure_checks: Vec::new(),
             error_kind: None,
             skips: Vec::new(),
         }
+    }
+
+    #[test]
+    fn scan_error_count_is_stored_in_the_run_row() {
+        let (dir, runs) = open_temp();
+        let id = runs.start("2026-12-02T00:00:00Z", 1).expect("start");
+        let mut s = summary(Outcome::Ok);
+        s.scan_errors = 3;
+        runs.finish(id, &s).expect("finish");
+        let conn = Connection::open(dir.path().join("runs.sqlite")).expect("reopen");
+        let stored: i64 = conn
+            .query_row(
+                "SELECT scan_errors FROM runs WHERE id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )
+            .expect("query");
+        assert_eq!(stored, 3);
     }
 
     #[test]

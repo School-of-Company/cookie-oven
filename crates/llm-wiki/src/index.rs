@@ -86,6 +86,20 @@ pub enum ScanErrorKind {
     DuplicateStem,
 }
 
+impl ScanErrorKind {
+    /// Fixed short name for the log: `unreadable`, `not_utf8`, `frontmatter`, `symlink` or
+    /// `duplicate_stem`. It never carries file text.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotUtf8 => "not_utf8",
+            Self::Frontmatter(_) => "frontmatter",
+            Self::SymbolicLink => "symlink",
+            Self::DuplicateStem => "duplicate_stem",
+        }
+    }
+}
+
 impl fmt::Display for ScanErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

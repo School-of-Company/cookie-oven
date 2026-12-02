@@ -3,8 +3,9 @@
 //! Settings come from environment variables only (see `llm-client` and `llm-budget`). `.env` is
 //! never read. Logs and output never carry message text, note text or the API key.
 //!
-//! Exit codes: `0` success or no input, `1` a group failed (nothing was written), `2` usage,
-//! setup, I/O, lock or git error, `3` model stopped by quota, key or budget.
+//! Exit codes: `0` success or no input, `1` a group failed validation (nothing was written), `2`
+//! usage, setup, I/O, lock or git error, or a model call that failed for a retryable reason
+//! (timeout, server error, network), `3` model stopped by quota, key or budget.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,7 +24,7 @@ const USAGE: &str =
 
 /// Exit code for success or no input.
 pub const EXIT_OK: u8 = 0;
-/// Exit code when a group failed and the run stopped with nothing written.
+/// Exit code when a group failed validation and the run stopped with nothing written.
 pub const EXIT_GROUP_FAILED: u8 = 1;
 /// Exit code for usage, setup, I/O, lock and git errors.
 pub const EXIT_ERROR: u8 = 2;
@@ -103,9 +104,10 @@ fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), UsageError> {
 /// Exit code for a run error. Pure.
 pub fn exit_code_for(err: &RunError) -> u8 {
     match err {
-        RunError::ValidationFailed { .. } | RunError::ModelFailed { .. } => EXIT_GROUP_FAILED,
+        RunError::ValidationFailed { .. } => EXIT_GROUP_FAILED,
         RunError::ModelStopped => EXIT_MODEL_STOPPED,
-        RunError::Lock(_)
+        RunError::ModelFailed { .. }
+        | RunError::Lock(_)
         | RunError::State(_)
         | RunError::Runs(_)
         | RunError::Input(_)
@@ -163,6 +165,26 @@ pub fn report_line(report: &RunReport) -> String {
         ),
         _ => "ok nothing to do".to_owned(),
     }
+}
+
+/// The stderr lines that warn about a finished run: the run log, and each scan problem by path
+/// and kind. Only the fixed kind names and the relative paths are printed. Pure.
+pub fn warn_lines(report: &RunReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.run_log_failed {
+        lines.push("llm-wiki: warn run-log".to_owned());
+    }
+    for problem in &report.scan_problems {
+        lines.push(format!(
+            "llm-wiki: warn scan path={} kind={}",
+            problem.path,
+            problem.kind.label()
+        ));
+    }
+    if report.scan_errors > 0 {
+        lines.push(format!("llm-wiki: warn scan errors={}", report.scan_errors));
+    }
+    lines
 }
 
 /// The stdout line for one skipped group: `skip group=<key> reason=<value>`. Pure.
@@ -246,6 +268,9 @@ fn main() -> ExitCode {
             for (group_key, reason) in &report.skips {
                 println!("{}", skip_line(group_key, *reason));
             }
+            for line in warn_lines(&report) {
+                eprintln!("{line}");
+            }
             ExitCode::from(EXIT_OK)
         }
         Err(CliError::Setup(kind)) => {
@@ -265,7 +290,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm_wiki::{GitError, InputError, LockError, RunsError, WriteError};
+    use llm_wiki::{
+        GitError, InputError, LockError, RunsError, ScanError, ScanErrorKind, WriteError,
+    };
 
     /// Builds the argument words passed to `parse_args`.
     fn to_args(values: &[&str]) -> Vec<String> {
@@ -422,11 +449,51 @@ mod tests {
     }
 
     #[test]
-    fn non_fatal_model_failure_exits_one() {
+    fn model_failure_exits_two_so_it_can_be_retried() {
         let err = RunError::ModelFailed {
             group_key: "k".into(),
         };
-        assert_eq!(exit_code_for(&err), 1);
+        assert_eq!(exit_code_for(&err), EXIT_ERROR);
+    }
+
+    #[test]
+    fn warn_lines_are_empty_for_a_clean_run() {
+        assert!(warn_lines(&RunReport::default()).is_empty());
+    }
+
+    #[test]
+    fn warn_lines_name_run_log_failure() {
+        let report = RunReport {
+            run_log_failed: true,
+            ..RunReport::default()
+        };
+        assert_eq!(warn_lines(&report), vec!["llm-wiki: warn run-log"]);
+    }
+
+    #[test]
+    fn warn_lines_name_each_scan_problem_by_path_and_kind() {
+        let report = RunReport {
+            scan_errors: 2,
+            scan_problems: vec![
+                ScanError {
+                    path: "notes/topic/a.md".to_owned(),
+                    kind: ScanErrorKind::Unreadable,
+                },
+                ScanError {
+                    path: "notes/topic/b.md".to_owned(),
+                    kind: ScanErrorKind::DuplicateStem,
+                },
+            ],
+            ..RunReport::default()
+        };
+        assert_eq!(
+            warn_lines(&report),
+            vec![
+                "llm-wiki: warn scan path=notes/topic/a.md kind=unreadable",
+                "llm-wiki: warn scan path=notes/topic/b.md kind=duplicate_stem",
+                "llm-wiki: warn scan errors=2",
+            ]
+        );
     }
 
     #[test]
@@ -529,6 +596,9 @@ mod tests {
             flagged: 4,
             from_seq: Some(5),
             to_seq: Some(9),
+            scan_errors: 0,
+            scan_problems: Vec::new(),
+            run_log_failed: false,
         };
         assert_eq!(
             report_line(&report),

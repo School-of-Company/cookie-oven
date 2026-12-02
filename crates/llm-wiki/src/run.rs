@@ -31,7 +31,7 @@ use crate::generate::{
 };
 use crate::gitops::{GitError, commit_wiki};
 use crate::group::{Batch, Group, GroupConfig, group};
-use crate::index::WikiIndex;
+use crate::index::{ScanError, WikiIndex};
 use crate::input::{ChangeRecord, ChangeSource, InputError};
 use crate::lock::{LockError, RunLock};
 use crate::model::NoteModel;
@@ -96,6 +96,12 @@ pub struct RunReport {
     pub from_seq: Option<u64>,
     /// Largest `seq` read in this run. `None` when the input was empty.
     pub to_seq: Option<u64>,
+    /// Number of wiki files skipped or flagged by the scan. Same as `scan_problems.len()`.
+    pub scan_errors: u64,
+    /// Each scan problem, sorted by path. Only the path and the kind are kept, never file text.
+    pub scan_problems: Vec<ScanError>,
+    /// `true` when the commit was made but the run log row could not be finished.
+    pub run_log_failed: bool,
 }
 
 /// Why a run stopped. No variant carries message, note or key text.
@@ -157,8 +163,12 @@ pub async fn run_once<S: ChangeSource, M: NoteModel>(
     let last_seq = read_last_seq(&cfg.wiki_root)?;
     let run = deps.runs.start(&(cfg.clock)(), last_seq)?;
     match execute(deps, cfg, last_seq).await {
-        Ok(report) => {
-            deps.runs.finish(run, &success_summary(cfg, &report))?;
+        Ok(mut report) => {
+            // The commit is already made, so a failed run-log write must not fail the run.
+            report.run_log_failed = deps
+                .runs
+                .finish(run, &success_summary(cfg, &report))
+                .is_err();
             Ok(report)
         }
         Err(err) => {
@@ -223,6 +233,9 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         flagged: flagged.len() as u64,
         from_seq,
         to_seq: Some(to_seq),
+        scan_errors: index.errors.len() as u64,
+        scan_problems: index.errors.clone(),
+        run_log_failed: false,
     })
 }
 
@@ -401,6 +414,7 @@ fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
         orphaned: report.orphaned,
         superseded: report.superseded,
         flagged: report.flagged,
+        scan_errors: report.scan_errors,
         outcome: Outcome::Ok,
         failure_group_key: None,
         failure_checks: Vec::new(),
@@ -444,6 +458,8 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         orphaned: 0,
         superseded: 0,
         flagged: 0,
+        // The scan result is not known when the run fails early, so no count is stored.
+        scan_errors: 0,
         outcome,
         failure_group_key: group_key,
         failure_checks: checks,
@@ -653,6 +669,9 @@ mod tests {
             flagged: 4,
             from_seq: Some(1),
             to_seq: Some(9),
+            scan_errors: 0,
+            scan_problems: Vec::new(),
+            run_log_failed: false,
         };
         let expected = RunSummary {
             finished_at: "2026-12-02T00:00:00Z".to_owned(),
@@ -664,6 +683,7 @@ mod tests {
             orphaned: 1,
             superseded: 2,
             flagged: 4,
+            scan_errors: 0,
             outcome: Outcome::Ok,
             failure_group_key: None,
             failure_checks: Vec::new(),
