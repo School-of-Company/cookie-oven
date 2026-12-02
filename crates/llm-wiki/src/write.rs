@@ -1,0 +1,230 @@
+//! Writes proposed notes into the wiki folder.
+//!
+//! Every path is checked before the first file is written. A path must be `notes/<type>/<file>.md`
+//! with normal names only. No `..`, no absolute path, no hidden name, and no symbolic link on the
+//! way. Each note is written to a temporary file in the same folder, then renamed over the target.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::generate::ProposedNote;
+
+/// Why notes could not be written. No variant carries note text.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// The path is not a safe `notes/<type>/<file>.md` path. Nothing was written.
+    #[error("unsafe note path: {path}")]
+    UnsafePath { path: String },
+    /// Two proposals name the same path. Nothing was written.
+    #[error("two proposals use the same path: {path}")]
+    DuplicatePath { path: String },
+    /// A file could not be written or renamed. Notes before it may already be written.
+    #[error("cannot write {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Writes every note under `wiki_root`. Returns the written paths, relative to `wiki_root`.
+///
+/// All paths are checked first. If one is unsafe, no file is touched. An existing file at the
+/// same path is replaced.
+pub fn write_notes(wiki_root: &Path, notes: &[ProposedNote]) -> Result<Vec<PathBuf>, WriteError> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::with_capacity(notes.len());
+    for note in notes {
+        let rel = safe_rel_path(&note.path)?;
+        check_no_symlink(wiki_root, &rel, &note.path)?;
+        if !seen.insert(rel.clone()) {
+            return Err(WriteError::DuplicatePath {
+                path: note.path.clone(),
+            });
+        }
+        targets.push(rel);
+    }
+    let mut written = Vec::with_capacity(targets.len());
+    for (note, rel) in notes.iter().zip(targets) {
+        write_atomic(&wiki_root.join(&rel), note.content.as_bytes()).map_err(|source| {
+            WriteError::Io {
+                path: rel.clone(),
+                source,
+            }
+        })?;
+        written.push(rel);
+    }
+    Ok(written)
+}
+
+/// Writes `bytes` to `path` through a temporary file in the same folder, then renames it.
+/// Creates missing parent folders. The temporary name starts with `.`, so the index skips it.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent folder"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    if let Err(err) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)) {
+        // Best effort: the temporary file may not exist, and the original error is what matters.
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Accepts only `notes/<type>/<file>.md` with plain names. Returns the path as a relative `PathBuf`.
+fn safe_rel_path(raw: &str) -> Result<PathBuf, WriteError> {
+    let unsafe_path = || WriteError::UnsafePath {
+        path: raw.to_owned(),
+    };
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(unsafe_path());
+    }
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.len() != 3 || parts[0] != "notes" {
+        return Err(unsafe_path());
+    }
+    for part in &parts {
+        let plain = !part.is_empty()
+            && !part.starts_with('.')
+            && !part.contains(':')
+            && !part.chars().any(char::is_control);
+        if !plain {
+            return Err(unsafe_path());
+        }
+    }
+    let is_md = Path::new(parts[2])
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    if !is_md {
+        return Err(unsafe_path());
+    }
+    Ok(parts.iter().collect())
+}
+
+/// Fails when a folder or the file on the path is a symbolic link. Missing parts are fine.
+fn check_no_symlink(wiki_root: &Path, rel: &Path, raw: &str) -> Result<(), WriteError> {
+    let mut current = wiki_root.to_path_buf();
+    for part in rel.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(WriteError::UnsafePath {
+                    path: raw.to_owned(),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(WriteError::Io {
+                    path: rel.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(path: &str, content: &str) -> ProposedNote {
+        ProposedNote {
+            path: path.to_owned(),
+            content: content.to_owned(),
+        }
+    }
+
+    #[test]
+    fn writes_note_and_creates_missing_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let written = write_notes(
+            dir.path(),
+            &[note("notes/topic/2026-03-01-a.md", "---\ntitle: a\n---\n")],
+        )
+        .expect("write");
+        assert_eq!(written, vec![PathBuf::from("notes/topic/2026-03-01-a.md")]);
+        let text = fs::read_to_string(dir.path().join("notes/topic/2026-03-01-a.md")).expect("read");
+        assert_eq!(text, "---\ntitle: a\n---\n");
+    }
+
+    #[test]
+    fn existing_file_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_notes(dir.path(), &[note("notes/topic/a.md", "old\n")]).expect("first");
+        write_notes(dir.path(), &[note("notes/topic/a.md", "new\n")]).expect("second");
+        let text = fs::read_to_string(dir.path().join("notes/topic/a.md")).expect("read");
+        assert_eq!(text, "new\n");
+    }
+
+    #[test]
+    fn unsafe_path_is_refused_and_nothing_is_written() {
+        let bad_paths = [
+            "../notes/topic/x.md",
+            "/abs/notes/topic/x.md",
+            "notes/../topic/x.md",
+            "notes/./topic/x.md",
+            "notes/topic/../x.md",
+            "other/topic/x.md",
+            "notes/topic/x.txt",
+            "notes/topic/sub/x.md",
+            "notes/.hidden/x.md",
+            "notes/topic/.x.md",
+            "notes\\topic\\x.md",
+            "notes//x.md",
+            "notes/topic/",
+            "notes/topic/C:x.md",
+            "",
+        ];
+        for bad in bad_paths {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let err = write_notes(
+                dir.path(),
+                &[note("notes/topic/ok.md", "ok\n"), note(bad, "bad\n")],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, WriteError::UnsafePath { .. }),
+                "path {bad:?} should be unsafe, got {err:?}"
+            );
+            assert!(
+                !dir.path().join("notes").exists(),
+                "no folder may be created for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_path_is_refused_and_nothing_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = write_notes(
+            dir.path(),
+            &[note("notes/topic/a.md", "1\n"), note("notes/topic/a.md", "2\n")],
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriteError::DuplicatePath { .. }));
+        assert!(!dir.path().join("notes").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_folder_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::create_dir_all(dir.path().join("notes")).expect("mkdir");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("notes/linked")).expect("link");
+        let err = write_notes(dir.path(), &[note("notes/linked/a.md", "x\n")]).unwrap_err();
+        assert!(matches!(err, WriteError::UnsafePath { .. }));
+        assert!(!outside.path().join("a.md").exists());
+    }
+}

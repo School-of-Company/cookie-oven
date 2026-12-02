@@ -17,6 +17,7 @@ pub mod prompt;
 pub mod state;
 pub mod tools;
 pub mod validate;
+pub mod write;
 
 pub use group::{Batch, Group, GroupConfig, GroupKey, group};
 pub use index::{NoteMeta, ScanError, ScanErrorKind, SourceSet, StemMap, WikiIndex};
@@ -24,6 +25,7 @@ pub use input::{ChangeRecord, ChangeSource, InputError, JsonlFileSource};
 pub use note::{NoteParseError, ParsedNote, parse_note};
 pub use state::{StateError, read_last_seq, write_last_seq};
 pub use validate::{ValidationContext, Violation, validate_note};
+pub use write::{WriteError, write_notes};
 
 pub use generate::{
     CHECK_RESPONSE, GenerateConfig, GenerateError, GroupOutcome, ProposedNote, RunContext,
