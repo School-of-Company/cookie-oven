@@ -21,6 +21,7 @@ write to Hub needs human approval.
 |---|---|---|
 | `crates/common` | library | Config, SQLite store, masking. No Discord types. |
 | `crates/collector-discord` | binary | Long-running Discord gateway bot. Thin shell over `common`. |
+| `crates/collector-notion` | binary | Polls Notion every 10 minutes for the configured project roots. |
 
 ```
 crates/common/src/
@@ -293,6 +294,46 @@ channels are accepted (not forum or announcement channels).
 they are never collected and `시작` refuses them. Older databases get the new columns
 (`channels.purpose`, `messages.parent_channel_id`) from `MIGRATIONS` on open. Thread messages
 stored before `parent_channel_id` existed have no parent and are not removed by `삭제`.
+
+## Notion collector (`crates/collector-notion`)
+
+Settings: `NOTION_TOKEN` (internal integration, read content only), `NOTION_PROJECTS`
+(`<project>:<root page id or url>,...`), `DATABASE_PATH`. Only pages under a configured root
+are collected; the integration should be shared with those root pages only, never with the
+workspace's top page.
+
+```bash
+collector-notion                  # poll every 10 minutes until SIGTERM / Ctrl-C
+collector-notion --once           # one sweep
+collector-notion --list-skipped   # print skipped pages and why; writes nothing
+```
+
+One sweep:
+1. `POST /search` lists every page and database the integration sees, with
+   `last_edited_time`. Block parents (pages inside columns or toggles) are followed with
+   `GET /blocks/{id}`.
+2. `rules::classify` walks each page up to a root. A secret title on the page or any ancestor
+   skips the page and its whole subtree (`rules::secret_title`: `secret`, `.env`, `account`,
+   `password`, `token`, `credential`, `bastion`, `계정`, `접속`, `비밀번호`, ... ).
+3. A page whose stored `edited_at` equals its `last_edited_time` is skipped without a fetch.
+4. Otherwise the body is fetched as Markdown (`rules::block_line`; files and images are never
+   downloaded and become `[첨부 파일]`), with database-row properties as `- name: value` lines.
+5. A body with a secret pattern (`KEY=value` line, AWS key id, private key, GitHub/OpenAI/Notion
+   token) is not stored (`rules::secret_body`). Masking does not cover these.
+6. The page is masked and upserted as `source='notion'`, `external_id` = page id,
+   `channel_id` = root page id, `ts` = the first date property or the creation time,
+   `edited_at` = `last_edited_time`.
+7. A stored page that is gone, moved out, or now secret is tombstoned (`mark_deleted`). A page
+   the search did not list is checked with `GET /pages/{id}` first, because search can lag.
+
+Each root also gets a `channels` row (`source='notion'`, `project` from `NOTION_PROJECTS`), so
+export labels notion pages with their project. Logs carry page ids and counts, never titles or
+bodies (except `--list-skipped`, which prints titles of skipped pages for a person to check).
+Requests are throttled to about 3 per second, wait on 429 `Retry-After`, and pin
+`Notion-Version: 2022-06-28`.
+
+The Notion collector and the Discord collector are separate processes writing the same SQLite
+file. Write transactions start `IMMEDIATE`, so a writer waits for the other instead of failing.
 
 ## Not built yet
 
