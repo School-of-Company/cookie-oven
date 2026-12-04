@@ -299,7 +299,7 @@ stored before `parent_channel_id` existed have no parent and are not removed by 
 ## Talk rooms and `/질문` (`crates/collector-discord/src/talk.rs`)
 
 One channel has one role: a collect channel or a talk room (shown to users as "질문 방").
-`/대화 등록 [채널]` adds a `purpose='talk'` row and posts `talk::TALK_ROOM_NOTICE` (how to ask)
+`/대화 등록 [채널]` adds a `purpose='talk'` row and posts the `talk::TALK_ROOM_GUIDE` card (how to ask)
 in the room. It refuses a collect channel, except a stopped one with no stored messages left
 (after `/읽기 삭제`), which is converted.
 `/대화 해제` removes only a talk row. `/대화 목록` lists talk rooms. Talk rooms are never
@@ -308,7 +308,7 @@ the room.
 
 `/질문 내용:<text>` works only in a talk room or a thread in one. Elsewhere it answers, only to
 the caller, with links to the talk rooms, or how to create one when there is none
-(`talk::wrong_room_text`). `/도움말` shows a short guide to the caller (`talk::HELP_TEXT`). It counts one use in
+(`talk::wrong_room_text`). `/도움말` shows a short guide card to the caller (`talk::HELP_GUIDE`). It counts one use in
 `ask_usage (user_id, day)`, at most `ASK_DAILY_LIMIT` (20) per user per KST day, and refuses
 beyond that. It then defers within 3 seconds ("thinking"), posts a public reply with the asker
 and the quoted question so the room sees it, opens a thread on it named after the question's

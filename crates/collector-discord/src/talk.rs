@@ -3,8 +3,8 @@
 
 use poise::CreateReply;
 use poise::serenity_prelude::{
-    AutoArchiveDuration, ChannelType, CreateAllowedMentions, CreateMessage, CreateThread,
-    GuildChannel,
+    AutoArchiveDuration, ChannelType, CreateAllowedMentions, CreateEmbed, CreateMessage,
+    CreateThread, GuildChannel,
 };
 use tracing::{info, warn};
 
@@ -53,7 +53,7 @@ async fn register(
             info!(channel_id = id, "talk room registered");
             // Tells everyone in the room how to use it.
             let notice = CreateMessage::new()
-                .content(TALK_ROOM_NOTICE)
+                .embed(TALK_ROOM_GUIDE.embed())
                 .allowed_mentions(CreateAllowedMentions::new());
             if let Err(e) = target.id.send_message(ctx, notice).await {
                 warn!(channel_id = id, error = %e, "talk room notice failed");
@@ -62,8 +62,8 @@ async fn register(
         }
         TalkOutcome::AlreadyTalk => format!("<#{id}>은 이미 질문 방이에요"),
         TalkOutcome::CollectChannel => format!(
-            "<#{id}>은 대화 내용을 위키용으로 수집하는 채널이라 질문 방으로 쓸 수 없어요.\n\
-             새 텍스트 채널(예: `질문방`)을 만들고 그 채널에서 `/대화 등록`을 실행해 주세요."
+            "<#{id}>은 위키용으로 수집 중인 채널이라 질문 방이 될 수 없어요.\n\
+             새 채널(예: `질문방`)을 만들고 거기서 `/대화 등록`을 해 주세요."
         ),
     };
     reply(ctx, text).await
@@ -224,36 +224,69 @@ fn answer(_question: &str) -> String {
         .to_owned()
 }
 
+/// A short guide card: a title, a one-line description and `(heading, body)` fields.
+pub struct Guide {
+    pub title: &'static str,
+    pub description: &'static str,
+    pub fields: &'static [(&'static str, &'static str)],
+}
+
+impl Guide {
+    fn embed(&self) -> CreateEmbed {
+        self.fields.iter().fold(
+            CreateEmbed::new()
+                .title(self.title)
+                .description(self.description)
+                .colour(0xC8_8A_4A),
+            |e, (name, value)| e.field(*name, *value, false),
+        )
+    }
+}
+
 /// Posted in a channel when it becomes a talk room, so members learn how to ask.
-pub const TALK_ROOM_NOTICE: &str = "\
-이 채널은 **질문 방**이에요. 쿠키 위키를 근거로 답해 드려요.
-1. 입력창에 `/질문`을 치고 목록에서 **질문**을 눌러요.
-2. `내용` 칸에 질문을 적고 Enter를 눌러요. 예: `박람회 사전등록 인원은 몇 명이야?`
-3. 질문이 이 채널에 올라오고, 그 아래 스레드에 답이 달려요.
-질문과 답은 수집하지 않아요. 한 사람당 하루 20번까지 물을 수 있어요.";
+pub const TALK_ROOM_GUIDE: Guide = Guide {
+    title: "🍪 질문 방",
+    description: "쿠키 위키를 근거로 답해 드려요.",
+    fields: &[
+        ("질문하기", "`/질문` 입력 → **내용**에 질문 → Enter"),
+        ("답은 어디에?", "질문 아래 **스레드**에 달려요"),
+        (
+            "알아 두기",
+            "질문과 답은 저장하지 않아요\n한 사람당 하루 20번",
+        ),
+    ],
+};
 
 /// Shown by `/도움말`, only to the caller.
-pub const HELP_TEXT: &str = "\
-**쿠키 사용법**
-**질문하기** (누구나)
-- 질문 방에서 `/질문`을 치고 `내용`에 질문을 적어요. 답은 스레드로 와요.
-- 질문 방이 어디인지 모르면 아무 채널에서나 `/질문`을 쳐 보세요. 질문 방 링크를 알려 드려요.
-**질문 방 만들기** (운영진, 한 번만)
-- 새 텍스트 채널을 만들고, 그 채널에서 `/대화 등록`을 실행해요.
-- 위키용으로 수집 중인 채널은 질문 방이 될 수 없어요.
-**대화 수집하기** (운영진)
-- 수집할 채널에서 `/읽기 시작`, 멈출 때 `/읽기 중단`, 현황은 `/읽기 상태`.
-- 수집한 채널에는 안내 공지가 올라가요. 메시지 본문은 로그에 남지 않아요.";
+pub const HELP_GUIDE: Guide = Guide {
+    title: "🍪 쿠키 사용법",
+    description: "필요한 명령어는 대부분 `/질문` 하나예요.",
+    fields: &[
+        (
+            "❓ 질문하기 · 누구나",
+            "질문 방에서 `/질문`\n질문 방을 모르면 아무 데서나 `/질문` → 링크를 알려 드려요",
+        ),
+        (
+            "🛠 질문 방 만들기 · 운영진, 한 번만",
+            "새 텍스트 채널 → 그 채널에서 `/대화 등록`\n수집 중인 채널은 질문 방이 될 수 없어요",
+        ),
+        (
+            "📥 대화 수집 · 운영진",
+            "`/읽기 시작` · `/읽기 중단` · `/읽기 상태`",
+        ),
+    ],
+};
 
 /// Reply to `/질문` outside a talk room: where to go instead.
 pub fn wrong_room_text(rooms: &[String]) -> String {
     match rooms {
-        [] => "아직 질문 방이 없어요. 운영진에게 질문 방을 만들어 달라고 해 주세요.\n\
-               (새 텍스트 채널을 만들고 그 채널에서 `/대화 등록`을 실행하면 돼요.)"
-            .to_owned(),
+        [] => {
+            "아직 질문 방이 없어요.\n운영진에게 만들어 달라고 해 주세요. 방법은 `/도움말`에 있어요."
+                .to_owned()
+        }
         [one] => format!("<#{one}>에서 `/질문`을 써 주세요."),
         many => format!(
-            "질문 방에서 `/질문`을 써 주세요: {}",
+            "질문 방에서 `/질문`을 써 주세요 → {}",
             many.iter()
                 .map(|r| format!("<#{r}>"))
                 .collect::<Vec<_>>()
@@ -265,7 +298,13 @@ pub fn wrong_room_text(rooms: &[String]) -> String {
 /// 쿠키 봇 사용법을 알려줘요
 #[poise::command(slash_command, rename = "도움말", ephemeral)]
 pub async fn help(ctx: Ctx<'_>) -> Result<(), Error> {
-    reply(ctx, HELP_TEXT).await
+    ctx.send(
+        CreateReply::default()
+            .embed(HELP_GUIDE.embed())
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
 }
 
 /// The public post the thread hangs on: who asked and the question, quoted, so everyone in the
@@ -303,13 +342,19 @@ mod tests {
 
     #[test]
     fn wrong_room_points_to_the_room() {
-        assert!(wrong_room_text(&[]).contains("`/대화 등록`"));
+        assert!(wrong_room_text(&[]).contains("`/도움말`"));
         assert_eq!(
             wrong_room_text(&["1".into()]),
             "<#1>에서 `/질문`을 써 주세요."
         );
         assert!(wrong_room_text(&["1".into(), "2".into()]).ends_with("<#1>, <#2>"));
-        assert!(HELP_TEXT.chars().count() < 2000 && TALK_ROOM_NOTICE.chars().count() < 2000);
+        // Discord embed limits: title 256, field name 256, field value 1024.
+        for g in [&TALK_ROOM_GUIDE, &HELP_GUIDE] {
+            assert!(g.title.chars().count() <= 256);
+            for (n, v) in g.fields {
+                assert!(n.chars().count() <= 256 && v.chars().count() <= 1024);
+            }
+        }
     }
 
     #[test]
