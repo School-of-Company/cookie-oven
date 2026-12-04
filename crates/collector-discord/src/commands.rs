@@ -26,13 +26,18 @@ pub struct Data {
 }
 
 pub type Error = anyhow::Error;
-type Ctx<'a> = poise::Context<'a, Data, Error>;
+pub(crate) type Ctx<'a> = poise::Context<'a, Data, Error>;
 
 const NOTICE: &str = "이 채널은 쿠키 위키 정리를 위해 수집됩니다.";
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn all() -> Vec<poise::Command<Data, Error>> {
-    vec![read()]
+    vec![
+        read(),
+        crate::talk::talk(),
+        crate::talk::ask(),
+        crate::talk::help(),
+    ]
 }
 
 /// 채널 수집을 관리해요
@@ -82,7 +87,7 @@ async fn start(
             };
             return reply(ctx, text).await;
         }
-        StartCheck::TalkChannel => return reply(ctx, "대화 방으로 등록된 채널이에요").await,
+        StartCheck::TalkChannel => return reply(ctx, "질문 방으로 등록된 채널이에요").await,
         StartCheck::Ready => {}
     }
     // The notice must go out first: a channel is never collected without telling its members.
@@ -320,7 +325,7 @@ async fn backfill(
 
 /// The channel a command acts on: the option, else the current channel. A thread resolves
 /// to its parent, because threads are collected through their parent. Only text channels.
-async fn target_channel(
+pub(crate) async fn target_channel(
     ctx: Ctx<'_>,
     given: Option<GuildChannel>,
 ) -> Result<Option<GuildChannel>, Error> {
@@ -355,7 +360,7 @@ async fn target_channel(
     }
 }
 
-async fn reply(ctx: Ctx<'_>, text: impl Into<String>) -> Result<(), Error> {
+pub(crate) async fn reply(ctx: Ctx<'_>, text: impl Into<String>) -> Result<(), Error> {
     ctx.send(
         CreateReply::default()
             .content(text)
@@ -433,7 +438,7 @@ pub fn status_text(rows: &[ChannelOverview]) -> String {
     out.trim_end().to_owned()
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)

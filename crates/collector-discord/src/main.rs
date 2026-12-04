@@ -1,5 +1,6 @@
 mod commands;
 mod store;
+mod talk;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
