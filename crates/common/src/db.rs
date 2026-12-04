@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS channels (
     project    TEXT,
     PRIMARY KEY (source, channel_id)
 );
+CREATE TABLE IF NOT EXISTS ask_usage (
+    user_id TEXT NOT NULL,
+    day     INTEGER NOT NULL,
+    count   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
 CREATE TABLE IF NOT EXISTS attachments (
     id                  INTEGER PRIMARY KEY,
     source              TEXT NOT NULL,
@@ -620,6 +626,101 @@ impl Db {
     }
 }
 
+/// Result of `/대화 등록`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkOutcome {
+    Registered,
+    AlreadyTalk,
+    /// The channel has a collect row (collecting or stopped); one room has one role.
+    CollectChannel,
+}
+
+/// One row of `/대화 목록`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalkChannel {
+    pub channel_id: String,
+    pub registered_by: Option<String>,
+    pub registered_at: Option<i64>,
+}
+
+impl Db {
+    /// Registers a talk room. A talk room is never collected: `is_collecting` needs `collect`.
+    pub fn register_talk(
+        &self,
+        source: &str,
+        channel_id: &str,
+        name: &str,
+        by: &str,
+        at: i64,
+    ) -> Result<TalkOutcome> {
+        Ok(match self.channel_state(source, channel_id)? {
+            Some((_, purpose)) if purpose == "talk" => TalkOutcome::AlreadyTalk,
+            Some(_) => TalkOutcome::CollectChannel,
+            None => {
+                self.conn.execute(
+                    "INSERT INTO channels (source, channel_id, name, status, purpose, allowed_by, allowed_at)
+                     VALUES (?1, ?2, ?3, 'allowed', 'talk', ?4, ?5)",
+                    params![source, channel_id, name, by, at],
+                )?;
+                TalkOutcome::Registered
+            }
+        })
+    }
+
+    /// Removes a talk room registration. Returns false when the channel is not a talk room.
+    /// Talk rooms store no messages, so nothing else needs cleaning.
+    pub fn unregister_talk(&self, source: &str, channel_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM channels WHERE source = ?1 AND channel_id = ?2 AND purpose = 'talk'",
+            params![source, channel_id],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn is_talk(&self, source: &str, channel_id: &str) -> Result<bool> {
+        Ok(matches!(self.channel_state(source, channel_id)?, Some((_, p)) if p == "talk"))
+    }
+
+    pub fn talk_channels(&self, source: &str) -> Result<Vec<TalkChannel>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_id, allowed_by, allowed_at FROM channels
+             WHERE source = ?1 AND purpose = 'talk' ORDER BY channel_id",
+        )?;
+        let rows = stmt.query_map([source], |r| {
+            Ok(TalkChannel {
+                channel_id: r.get(0)?,
+                registered_by: r.get(1)?,
+                registered_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Counts one `/질문` for `user_id` on `day` if the user is under `limit`. Returns whether
+    /// the question may go ahead. Only counts are stored, never the question.
+    pub fn take_ask_quota(&mut self, user_id: &str, day: i64, limit: u32) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let used: i64 = tx
+            .query_row(
+                "SELECT count FROM ask_usage WHERE user_id = ?1 AND day = ?2",
+                params![user_id, day],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if used >= i64::from(limit) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO ask_usage (user_id, day, count) VALUES (?1, ?2, 1)
+             ON CONFLICT (user_id, day) DO UPDATE SET count = count + 1",
+            params![user_id, day],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,6 +964,48 @@ mod tests {
             vec!["data/attachments/1/a1.png".to_owned()]
         );
         assert!(db.mark_deleted("discord", "100", "1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn talk_rooms_are_separate_from_collect_channels() {
+        let db = Db::open_in_memory().unwrap();
+        db.allow_channel("discord", "100", "c", "7", 1, None)
+            .unwrap();
+        assert_eq!(
+            db.register_talk("discord", "100", "c", "7", 2).unwrap(),
+            TalkOutcome::CollectChannel
+        );
+        assert_eq!(
+            db.register_talk("discord", "300", "t", "7", 2).unwrap(),
+            TalkOutcome::Registered
+        );
+        assert_eq!(
+            db.register_talk("discord", "300", "t", "7", 3).unwrap(),
+            TalkOutcome::AlreadyTalk
+        );
+        assert!(db.is_talk("discord", "300").unwrap());
+        assert!(!db.is_collecting("discord", "300").unwrap());
+        assert_eq!(
+            db.check_start("discord", "300").unwrap(),
+            StartCheck::TalkChannel
+        );
+        assert_eq!(db.talk_channels("discord").unwrap()[0].channel_id, "300");
+        assert_eq!(db.channel_overview("discord").unwrap().len(), 1);
+
+        assert!(!db.unregister_talk("discord", "100").unwrap()); // a collect channel stays
+        assert!(db.unregister_talk("discord", "300").unwrap());
+        assert!(db.talk_channels("discord").unwrap().is_empty());
+        assert!(db.is_collecting("discord", "100").unwrap());
+    }
+
+    #[test]
+    fn ask_quota_is_per_user_per_day() {
+        let mut db = Db::open_in_memory().unwrap();
+        assert!(db.take_ask_quota("7", 100, 2).unwrap());
+        assert!(db.take_ask_quota("7", 100, 2).unwrap());
+        assert!(!db.take_ask_quota("7", 100, 2).unwrap());
+        assert!(db.take_ask_quota("8", 100, 2).unwrap());
+        assert!(db.take_ask_quota("7", 101, 2).unwrap());
     }
 
     #[test]

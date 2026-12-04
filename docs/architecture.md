@@ -33,6 +33,7 @@ crates/common/src/
 crates/collector-discord/src/
   main.rs     startup, shutdown, serenity EventHandler, to_record
   commands.rs /읽기 slash commands (poise), thin over common::Db
+  talk.rs     /대화 talk rooms and /질문 (answer is a stub until #35)
   store.rs    precheck/decide (pure), is_allowed, is_admin, save, Approved
 ```
 
@@ -199,8 +200,9 @@ Keep `RUST_LOG` at `info` or `debug` in production: serenity `trace` logs can in
 
 ### Bot permissions
 
-Invite permissions `68608` = View Channel (1024) + Send Messages (2048) +
-Read Message History (65536). Developer Portal: enable **Message Content Intent**.
+Invite permissions `309237713920` = View Channel (1024) + Send Messages (2048) +
+Read Message History (65536) + Create Public Threads (34359738368) + Send Messages in Threads
+(274877906944). The thread permissions are for `/질문`. Developer Portal: enable **Message Content Intent**.
 Re-authorizing the invite link on a server where the bot already is updates its permissions.
 
 ### Upload feedback and limits
@@ -289,14 +291,29 @@ A registration failure is logged and collection keeps running.
 The channel option defaults to the current channel. A thread resolves to its parent. Only text
 channels are accepted (not forum or announcement channels).
 
-`channels.purpose` is `'collect'` (default) or `'talk'`. Nothing creates `'talk'` channels yet;
+`channels.purpose` is `'collect'` (default) or `'talk'`. `/대화 등록` creates `'talk'` rows;
 they are never collected and `시작` refuses them. Older databases get the new columns
 (`channels.purpose`, `messages.parent_channel_id`) from `MIGRATIONS` on open. Thread messages
 stored before `parent_channel_id` existed have no parent and are not removed by `삭제`.
 
+## Talk rooms and `/질문` (`crates/collector-discord/src/talk.rs`)
+
+One channel has one role: a collect channel or a talk room. `/대화 등록 [채널]` adds a
+`purpose='talk'` row and refuses a channel that has a collect row (collecting or stopped).
+`/대화 해제` removes only a talk row. `/대화 목록` lists talk rooms. Talk rooms are never
+collected, because `is_collecting` requires `purpose='collect'`; threads in a talk room follow
+the room.
+
+`/질문 내용:<text>` works only in a talk room or a thread in one. It counts one use in
+`ask_usage (user_id, day)`, at most `ASK_DAILY_LIMIT` (20) per user per KST day, and refuses
+beyond that. It then defers within 3 seconds ("thinking"), posts a short reply, opens a thread
+on it named after the question's first line, and posts the answer there. The question and
+the answer are never stored or logged; logs carry channel and thread ids only. The answer is
+a stub until the answer module (#35) exists.
+
 ## Not built yet
 
-Image OCR or masking, files other than images and `.txt`/`.csv`, talk channels, forum channels,
+Image OCR or masking, files other than images and `.txt`/`.csv`, the `/질문` answer module (#35), forum channels,
 per-project wiki folders and consumer scoping, thread backfill and thread catch-up, wiki and Notion
 export, Dockerfile, CI/CD.
 

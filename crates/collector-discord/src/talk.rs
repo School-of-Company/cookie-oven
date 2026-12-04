@@ -1,0 +1,259 @@
+//! Talk rooms and `/질문`. A talk room is registered with `purpose = 'talk'` and is never
+//! collected. Questions and answers are never stored; only a per-user daily count is.
+
+use poise::CreateReply;
+use poise::serenity_prelude::{
+    AutoArchiveDuration, ChannelType, CreateAllowedMentions, CreateMessage, CreateThread,
+    GuildChannel,
+};
+use tracing::{info, warn};
+
+use common::TalkOutcome;
+
+use crate::commands::{Ctx, Error, now, reply, target_channel};
+use crate::store::{SOURCE, lock};
+
+// shortcut: fixed daily limit per user; move to Config when the LLM budget (#27) sets one.
+pub const ASK_DAILY_LIMIT: u32 = 20;
+
+/// 질문용 대화 방을 관리해요
+#[poise::command(
+    slash_command,
+    rename = "대화",
+    guild_only,
+    subcommands("register", "unregister", "list"),
+    subcommand_required
+)]
+pub async fn talk(_: Ctx<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// 이 채널(또는 지정한 채널)을 질문용 대화 방으로 등록해요
+#[poise::command(slash_command, rename = "등록", guild_only, ephemeral)]
+async fn register(
+    ctx: Ctx<'_>,
+    #[rename = "채널"]
+    #[description = "대상 채널 (생략하면 지금 채널)"]
+    #[channel_types("Text", "PublicThread", "PrivateThread")]
+    channel: Option<GuildChannel>,
+) -> Result<(), Error> {
+    let Some(target) = target_channel(ctx, channel).await? else {
+        return Ok(());
+    };
+    let id = target.id.to_string();
+    let outcome = lock(&ctx.data().db).register_talk(
+        SOURCE,
+        &id,
+        &target.name,
+        &ctx.author().id.to_string(),
+        now(),
+    )?;
+    let text = match outcome {
+        TalkOutcome::Registered => {
+            info!(channel_id = id, "talk room registered");
+            format!("<#{id}>을 대화 방으로 등록했어요. 이 채널의 메시지는 수집하지 않아요.")
+        }
+        TalkOutcome::AlreadyTalk => format!("<#{id}>은 이미 대화 방이에요"),
+        TalkOutcome::CollectChannel => {
+            format!("<#{id}>은 수집 채널로 등록되어 있어요. 한 채널은 한 가지 역할만 해요.")
+        }
+    };
+    reply(ctx, text).await
+}
+
+/// 대화 방 등록을 해제해요
+#[poise::command(slash_command, rename = "해제", guild_only, ephemeral)]
+async fn unregister(
+    ctx: Ctx<'_>,
+    #[rename = "채널"]
+    #[description = "대상 채널 (생략하면 지금 채널)"]
+    #[channel_types("Text", "PublicThread", "PrivateThread")]
+    channel: Option<GuildChannel>,
+) -> Result<(), Error> {
+    let Some(target) = target_channel(ctx, channel).await? else {
+        return Ok(());
+    };
+    let id = target.id.to_string();
+    let removed = lock(&ctx.data().db).unregister_talk(SOURCE, &id)?;
+    let text = if removed {
+        info!(channel_id = id, "talk room unregistered");
+        format!("<#{id}> 대화 방 등록을 해제했어요")
+    } else {
+        format!("<#{id}>은 대화 방이 아니에요")
+    };
+    reply(ctx, text).await
+}
+
+/// 등록된 대화 방을 보여줘요
+#[poise::command(slash_command, rename = "목록", guild_only, ephemeral)]
+async fn list(ctx: Ctx<'_>) -> Result<(), Error> {
+    let rooms = lock(&ctx.data().db).talk_channels(SOURCE)?;
+    let text = if rooms.is_empty() {
+        "등록된 대화 방이 없어요".to_owned()
+    } else {
+        let mut out = String::from("**대화 방**");
+        for r in &rooms {
+            out.push_str(&format!("\n- <#{}>", r.channel_id));
+            if let Some(by) = &r.registered_by {
+                out.push_str(&format!(" · <@{by}>"));
+            }
+            if let Some(at) = r.registered_at {
+                out.push_str(&format!(" · <t:{at}:f>"));
+            }
+        }
+        out
+    };
+    reply(ctx, text).await
+}
+
+/// 위키를 근거로 질문에 답해요 (대화 방에서만)
+#[poise::command(slash_command, rename = "질문", guild_only)]
+pub async fn ask(
+    ctx: Ctx<'_>,
+    #[rename = "내용"]
+    #[description = "질문 내용"]
+    #[max_length = 1000]
+    question: String,
+) -> Result<(), Error> {
+    let channel_id = ctx.channel_id().to_string();
+    // A thread inside a talk room counts as the room.
+    let room = match ctx.guild_channel().await {
+        Some(c)
+            if matches!(
+                c.kind,
+                ChannelType::PublicThread | ChannelType::PrivateThread
+            ) =>
+        {
+            c.parent_id.map(|p| p.to_string())
+        }
+        Some(c) => Some(c.id.to_string()),
+        None => None,
+    };
+    let in_talk_room = match &room {
+        Some(r) => lock(&ctx.data().db).is_talk(SOURCE, r)?,
+        None => false,
+    };
+    if !in_talk_room {
+        return private(
+            ctx,
+            "`/질문`은 대화 방에서만 쓸 수 있어요. `/대화 목록`으로 확인해 주세요.",
+        )
+        .await;
+    }
+    let allowed = lock(&ctx.data().db).take_ask_quota(
+        &ctx.author().id.to_string(),
+        kst_day(now()),
+        ASK_DAILY_LIMIT,
+    )?;
+    if !allowed {
+        return private(
+            ctx,
+            format!("오늘 질문 한도({ASK_DAILY_LIMIT}회)를 다 썼어요. 내일 다시 질문해 주세요."),
+        )
+        .await;
+    }
+
+    // Answers the interaction within 3 seconds with Discord's "thinking" state.
+    ctx.defer().await?;
+    let handle = ctx
+        .send(
+            CreateReply::default()
+                .content("질문을 받았어요. 아래 스레드에서 답할게요.")
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await?;
+    let anchor = handle.message().await?.id;
+    let thread = ctx
+        .channel_id()
+        .create_thread_from_message(
+            ctx,
+            anchor,
+            CreateThread::new(thread_name(&question))
+                .auto_archive_duration(AutoArchiveDuration::OneDay),
+        )
+        .await;
+    let thread = match thread {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(channel_id, error = %e, "ask thread create failed");
+            handle
+                .edit(
+                    ctx,
+                    CreateReply::default().content(
+                        "스레드를 만들지 못했어요. 봇의 스레드 만들기 권한을 확인해 주세요.",
+                    ),
+                )
+                .await?;
+            return Ok(());
+        }
+    };
+    let answer = CreateMessage::new()
+        .content(answer(&question))
+        .allowed_mentions(CreateAllowedMentions::new());
+    if let Err(e) = thread.id.send_message(ctx, answer).await {
+        warn!(channel_id, error = %e, "ask answer send failed");
+    }
+    info!(channel_id, thread_id = %thread.id, "question answered");
+    Ok(())
+}
+
+async fn private(ctx: Ctx<'_>, text: impl Into<String>) -> Result<(), Error> {
+    ctx.send(
+        CreateReply::default()
+            .content(text)
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
+}
+
+// shortcut: stub until the answer module (#35) exists; then call it here and keep the
+// "no source, say so" rule from #35.
+fn answer(_question: &str) -> String {
+    "아직 답변 모듈이 준비되지 않았어요(#35). 위키 기반 답변은 곧 연결돼요. 질문 내용은 저장하지 않았어요."
+        .to_owned()
+}
+
+/// Thread title: the question's first line, at most 80 characters (Discord allows 100).
+pub fn thread_name(question: &str) -> String {
+    let first = question
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("질문")
+        .trim();
+    let mut name: String = first.chars().take(80).collect();
+    if first.chars().count() > 80 {
+        name.push('…');
+    }
+    name
+}
+
+/// Day number in KST, for the daily question count.
+pub fn kst_day(unix: i64) -> i64 {
+    (unix + 9 * 3600).div_euclid(86_400)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_names_are_short_first_lines() {
+        assert_eq!(
+            thread_name("로그인 방식이 뭐야?\n자세히"),
+            "로그인 방식이 뭐야?"
+        );
+        assert_eq!(thread_name("\n\n  "), "질문");
+        let long = "가".repeat(90);
+        assert_eq!(thread_name(&long).chars().count(), 81);
+    }
+
+    #[test]
+    fn kst_day_rolls_over_at_kst_midnight() {
+        // 2026-12-01 00:00 KST = 1796050800
+        let midnight = 1_796_050_800;
+        assert_eq!(kst_day(midnight - 1) + 1, kst_day(midnight));
+        assert_eq!(kst_day(midnight), kst_day(midnight + 86_399));
+    }
+}
