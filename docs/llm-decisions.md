@@ -153,7 +153,7 @@ LLM 담당 작업(#21~#28, #43, #44, #47)을 하면서 내린 결정과 그 근�
 | 혼자 빌드되지 않는 정리 커밋은 push 전에 앞 커밋에 합친다 | 담당자 | 이 저장소는 merge 커밋으로 머지해서 개별 커밋이 `main` 에 남는다 |
 | Orca 워커는 Haiku(`claude-haiku-5-5`)로 띄운다 | 담당자 | |
 | 기계적인 작업은 로컬 Qwen(`delegate-worker`)에 맡긴다. 슬롯이 1개라 `mkdir` 잠금으로 한 번에 하나만 보낸다 | 담당자 | 동시 호출이 시간 초과로 끝났다 |
-| Gemini 를 작업에 쓴다. Antigravity CLI(`agy`)로 부른다. 비밀값, 실제 대화 데이터, 개인정보는 보내지 않는다 | 담당자(전송 제한은 구현) | 2026-12-04 담당자 지시. 기존 `gemini` CLI 는 개인 계정 지원이 끝나 실패했다 |
+| 주력은 Claude 이고 Gemini 를 보조로 함께 쓴다. Antigravity CLI(`agy`)로 부른다. 비밀값, 실제 대화 데이터, 개인정보는 보내지 않는다 | 담당자(전송 제한은 구현) | 2026-12-04 담당자 지시. 기존 `gemini` CLI 는 개인 계정 지원이 끝나 실패했다 |
 | BE 소유 파일(`common`, `collector-discord`, `docs/architecture.md`)과 `.env.example` 은 고치지 않는다 | 담당자 | |
 
 ## 7. 보류한 작업
