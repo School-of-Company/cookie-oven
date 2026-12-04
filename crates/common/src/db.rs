@@ -645,6 +645,8 @@ pub struct TalkChannel {
 
 impl Db {
     /// Registers a talk room. A talk room is never collected: `is_collecting` needs `collect`.
+    /// A stopped collect channel with no stored messages left (after `/읽기 삭제`) may become a
+    /// talk room; any other collect channel is refused.
     pub fn register_talk(
         &self,
         source: &str,
@@ -655,6 +657,17 @@ impl Db {
     ) -> Result<TalkOutcome> {
         Ok(match self.channel_state(source, channel_id)? {
             Some((_, purpose)) if purpose == "talk" => TalkOutcome::AlreadyTalk,
+            Some((status, _))
+                if status == "blocked" && self.scoped_message_count(channel_id)? == 0 =>
+            {
+                self.conn.execute(
+                    "UPDATE channels SET purpose = 'talk', status = 'allowed', name = ?3,
+                            allowed_by = ?4, allowed_at = ?5, project = NULL, cursor = NULL
+                     WHERE source = ?1 AND channel_id = ?2",
+                    params![source, channel_id, name, by, at],
+                )?;
+                TalkOutcome::Registered
+            }
             Some(_) => TalkOutcome::CollectChannel,
             None => {
                 self.conn.execute(
@@ -991,6 +1004,26 @@ mod tests {
         );
         assert_eq!(db.talk_channels("discord").unwrap()[0].channel_id, "300");
         assert_eq!(db.channel_overview("discord").unwrap().len(), 1);
+
+        // A stopped channel with stored messages stays a collect channel.
+        let mut db = db;
+        db.upsert_message(&in_channel("m1", "100")).unwrap();
+        db.block_channel("discord", "100").unwrap();
+        assert_eq!(
+            db.register_talk("discord", "100", "c", "7", 4).unwrap(),
+            TalkOutcome::CollectChannel
+        );
+        // Once its data is deleted, it may become a talk room.
+        db.delete_blocked_channel("discord", "100").unwrap();
+        assert_eq!(
+            db.register_talk("discord", "100", "c", "7", 5).unwrap(),
+            TalkOutcome::Registered
+        );
+        assert!(db.is_talk("discord", "100").unwrap());
+        assert!(!db.is_collecting("discord", "100").unwrap());
+        assert!(db.unregister_talk("discord", "100").unwrap());
+        db.allow_channel("discord", "100", "c", "7", 6, None)
+            .unwrap();
 
         assert!(!db.unregister_talk("discord", "100").unwrap()); // a collect channel stays
         assert!(db.unregister_talk("discord", "300").unwrap());

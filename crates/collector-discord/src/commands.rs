@@ -32,7 +32,12 @@ const NOTICE: &str = "이 채널은 쿠키 위키 정리를 위해 수집됩니�
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn all() -> Vec<poise::Command<Data, Error>> {
-    vec![read(), crate::talk::talk(), crate::talk::ask()]
+    vec![
+        read(),
+        crate::talk::talk(),
+        crate::talk::ask(),
+        crate::talk::help(),
+    ]
 }
 
 /// 채널 수집을 관리해요
@@ -82,7 +87,7 @@ async fn start(
             };
             return reply(ctx, text).await;
         }
-        StartCheck::TalkChannel => return reply(ctx, "대화 방으로 등록된 채널이에요").await,
+        StartCheck::TalkChannel => return reply(ctx, "질문 방으로 등록된 채널이에요").await,
         StartCheck::Ready => {}
     }
     // The notice must go out first: a channel is never collected without telling its members.

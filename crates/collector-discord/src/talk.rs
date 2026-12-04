@@ -16,7 +16,7 @@ use crate::store::{SOURCE, lock};
 // shortcut: fixed daily limit per user; move to Config when the LLM budget (#27) sets one.
 pub const ASK_DAILY_LIMIT: u32 = 20;
 
-/// 질문용 대화 방을 관리해요
+/// 질문 방을 관리해요
 #[poise::command(
     slash_command,
     rename = "대화",
@@ -28,7 +28,7 @@ pub async fn talk(_: Ctx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// 이 채널(또는 지정한 채널)을 질문용 대화 방으로 등록해요
+/// 이 채널(또는 지정한 채널)을 질문 방으로 등록해요
 #[poise::command(slash_command, rename = "등록", guild_only, ephemeral)]
 async fn register(
     ctx: Ctx<'_>,
@@ -51,17 +51,25 @@ async fn register(
     let text = match outcome {
         TalkOutcome::Registered => {
             info!(channel_id = id, "talk room registered");
-            format!("<#{id}>을 대화 방으로 등록했어요. 이 채널의 메시지는 수집하지 않아요.")
+            // Tells everyone in the room how to use it.
+            let notice = CreateMessage::new()
+                .content(TALK_ROOM_NOTICE)
+                .allowed_mentions(CreateAllowedMentions::new());
+            if let Err(e) = target.id.send_message(ctx, notice).await {
+                warn!(channel_id = id, error = %e, "talk room notice failed");
+            }
+            format!("<#{id}>을 질문 방으로 등록했어요. 이 채널의 메시지는 수집하지 않아요.")
         }
-        TalkOutcome::AlreadyTalk => format!("<#{id}>은 이미 대화 방이에요"),
-        TalkOutcome::CollectChannel => {
-            format!("<#{id}>은 수집 채널로 등록되어 있어요. 한 채널은 한 가지 역할만 해요.")
-        }
+        TalkOutcome::AlreadyTalk => format!("<#{id}>은 이미 질문 방이에요"),
+        TalkOutcome::CollectChannel => format!(
+            "<#{id}>은 대화 내용을 위키용으로 수집하는 채널이라 질문 방으로 쓸 수 없어요.\n\
+             새 텍스트 채널(예: `질문방`)을 만들고 그 채널에서 `/대화 등록`을 실행해 주세요."
+        ),
     };
     reply(ctx, text).await
 }
 
-/// 대화 방 등록을 해제해요
+/// 질문 방 등록을 해제해요
 #[poise::command(slash_command, rename = "해제", guild_only, ephemeral)]
 async fn unregister(
     ctx: Ctx<'_>,
@@ -77,21 +85,21 @@ async fn unregister(
     let removed = lock(&ctx.data().db).unregister_talk(SOURCE, &id)?;
     let text = if removed {
         info!(channel_id = id, "talk room unregistered");
-        format!("<#{id}> 대화 방 등록을 해제했어요")
+        format!("<#{id}> 질문 방 등록을 해제했어요")
     } else {
-        format!("<#{id}>은 대화 방이 아니에요")
+        format!("<#{id}>은 질문 방이 아니에요")
     };
     reply(ctx, text).await
 }
 
-/// 등록된 대화 방을 보여줘요
+/// 등록된 질문 방을 보여줘요
 #[poise::command(slash_command, rename = "목록", guild_only, ephemeral)]
 async fn list(ctx: Ctx<'_>) -> Result<(), Error> {
     let rooms = lock(&ctx.data().db).talk_channels(SOURCE)?;
     let text = if rooms.is_empty() {
-        "등록된 대화 방이 없어요".to_owned()
+        "등록된 질문 방이 없어요".to_owned()
     } else {
-        let mut out = String::from("**대화 방**");
+        let mut out = String::from("**질문 방**");
         for r in &rooms {
             out.push_str(&format!("\n- <#{}>", r.channel_id));
             if let Some(by) = &r.registered_by {
@@ -106,7 +114,7 @@ async fn list(ctx: Ctx<'_>) -> Result<(), Error> {
     reply(ctx, text).await
 }
 
-/// 위키를 근거로 질문에 답해요 (대화 방에서만)
+/// 위키를 근거로 질문에 답해요 (질문 방에서만)
 #[poise::command(slash_command, rename = "질문", guild_only)]
 pub async fn ask(
     ctx: Ctx<'_>,
@@ -134,11 +142,12 @@ pub async fn ask(
         None => false,
     };
     if !in_talk_room {
-        return private(
-            ctx,
-            "`/질문`은 대화 방에서만 쓸 수 있어요. `/대화 목록`으로 확인해 주세요.",
-        )
-        .await;
+        let rooms: Vec<String> = lock(&ctx.data().db)
+            .talk_channels(SOURCE)?
+            .into_iter()
+            .map(|r| r.channel_id)
+            .collect();
+        return private(ctx, wrong_room_text(&rooms)).await;
     }
     let allowed = lock(&ctx.data().db).take_ask_quota(
         &ctx.author().id.to_string(),
@@ -215,6 +224,50 @@ fn answer(_question: &str) -> String {
         .to_owned()
 }
 
+/// Posted in a channel when it becomes a talk room, so members learn how to ask.
+pub const TALK_ROOM_NOTICE: &str = "\
+이 채널은 **질문 방**이에요. 쿠키 위키를 근거로 답해 드려요.
+1. 입력창에 `/질문`을 치고 목록에서 **질문**을 눌러요.
+2. `내용` 칸에 질문을 적고 Enter를 눌러요. 예: `박람회 사전등록 인원은 몇 명이야?`
+3. 질문이 이 채널에 올라오고, 그 아래 스레드에 답이 달려요.
+질문과 답은 수집하지 않아요. 한 사람당 하루 20번까지 물을 수 있어요.";
+
+/// Shown by `/도움말`, only to the caller.
+pub const HELP_TEXT: &str = "\
+**쿠키 사용법**
+**질문하기** (누구나)
+- 질문 방에서 `/질문`을 치고 `내용`에 질문을 적어요. 답은 스레드로 와요.
+- 질문 방이 어디인지 모르면 아무 채널에서나 `/질문`을 쳐 보세요. 질문 방 링크를 알려 드려요.
+**질문 방 만들기** (운영진, 한 번만)
+- 새 텍스트 채널을 만들고, 그 채널에서 `/대화 등록`을 실행해요.
+- 위키용으로 수집 중인 채널은 질문 방이 될 수 없어요.
+**대화 수집하기** (운영진)
+- 수집할 채널에서 `/읽기 시작`, 멈출 때 `/읽기 중단`, 현황은 `/읽기 상태`.
+- 수집한 채널에는 안내 공지가 올라가요. 메시지 본문은 로그에 남지 않아요.";
+
+/// Reply to `/질문` outside a talk room: where to go instead.
+pub fn wrong_room_text(rooms: &[String]) -> String {
+    match rooms {
+        [] => "아직 질문 방이 없어요. 운영진에게 질문 방을 만들어 달라고 해 주세요.\n\
+               (새 텍스트 채널을 만들고 그 채널에서 `/대화 등록`을 실행하면 돼요.)"
+            .to_owned(),
+        [one] => format!("<#{one}>에서 `/질문`을 써 주세요."),
+        many => format!(
+            "질문 방에서 `/질문`을 써 주세요: {}",
+            many.iter()
+                .map(|r| format!("<#{r}>"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// 쿠키 봇 사용법을 알려줘요
+#[poise::command(slash_command, rename = "도움말", ephemeral)]
+pub async fn help(ctx: Ctx<'_>) -> Result<(), Error> {
+    reply(ctx, HELP_TEXT).await
+}
+
 /// The public post the thread hangs on: who asked and the question, quoted, so everyone in the
 /// room sees it. Mentions are disabled on send, so `<@id>` shows the name without a ping.
 pub fn question_post(author_id: u64, question: &str) -> String {
@@ -247,6 +300,17 @@ pub fn kst_day(unix: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrong_room_points_to_the_room() {
+        assert!(wrong_room_text(&[]).contains("`/대화 등록`"));
+        assert_eq!(
+            wrong_room_text(&["1".into()]),
+            "<#1>에서 `/질문`을 써 주세요."
+        );
+        assert!(wrong_room_text(&["1".into(), "2".into()]).ends_with("<#1>, <#2>"));
+        assert!(HELP_TEXT.chars().count() < 2000 && TALK_ROOM_NOTICE.chars().count() < 2000);
+    }
 
     #[test]
     fn question_post_shows_asker_and_quoted_question() {
