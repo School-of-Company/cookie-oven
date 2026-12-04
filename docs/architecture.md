@@ -306,9 +306,10 @@ the room.
 
 `/질문 내용:<text>` works only in a talk room or a thread in one. It counts one use in
 `ask_usage (user_id, day)`, at most `ASK_DAILY_LIMIT` (20) per user per KST day, and refuses
-beyond that. It then defers within 3 seconds ("thinking"), posts a short reply, opens a thread
-on it named after the question's first line, and posts the answer there. The question and
-the answer are never stored or logged; logs carry channel and thread ids only. The answer is
+beyond that. It then defers within 3 seconds ("thinking"), posts a public reply with the asker
+and the quoted question so the room sees it, opens a thread on it named after the question's
+first line, and posts the answer there. The question and
+the answer are shown in Discord but never stored in the DB or logged; logs carry channel and thread ids only. The answer is
 a stub until the answer module (#35) exists.
 
 ## Not built yet

@@ -158,7 +158,7 @@ pub async fn ask(
     let handle = ctx
         .send(
             CreateReply::default()
-                .content("질문을 받았어요. 아래 스레드에서 답할게요.")
+                .content(question_post(ctx.author().id.get(), &question))
                 .allowed_mentions(CreateAllowedMentions::new()),
         )
         .await?;
@@ -215,6 +215,16 @@ fn answer(_question: &str) -> String {
         .to_owned()
 }
 
+/// The public post the thread hangs on: who asked and the question, quoted, so everyone in the
+/// room sees it. Mentions are disabled on send, so `<@id>` shows the name without a ping.
+pub fn question_post(author_id: u64, question: &str) -> String {
+    let quoted: Vec<String> = question.trim().lines().map(|l| format!("> {l}")).collect();
+    format!(
+        "<@{author_id}>님의 질문\n{}\n\n아래 스레드에서 답할게요.",
+        quoted.join("\n")
+    )
+}
+
 /// Thread title: the question's first line, at most 80 characters (Discord allows 100).
 pub fn thread_name(question: &str) -> String {
     let first = question
@@ -237,6 +247,16 @@ pub fn kst_day(unix: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_post_shows_asker_and_quoted_question() {
+        assert_eq!(
+            question_post(7, " 로그인 방식이 뭐야?\n자세히 "),
+            "<@7>님의 질문\n> 로그인 방식이 뭐야?\n> 자세히\n\n아래 스레드에서 답할게요."
+        );
+        // 1000 characters (the option limit) still fit in a 2000-character message.
+        assert!(question_post(u64::MAX, &"가".repeat(1000)).chars().count() < 2000);
+    }
 
     #[test]
     fn thread_names_are_short_first_lines() {
