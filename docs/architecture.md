@@ -248,22 +248,29 @@ the last `seq` it processed in the wiki repo, committed with the notes it wrote 
 option 다안).
 
 ```bash
-cookie-export --after <seq> [--limit 500] [--channel <id>] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
+cookie-export --after <seq> [--limit 500] [--channel <id>] [--project <name>] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
 cookie-export --ids <file>        # one source_id per line; current state, unknown ids omitted
 # --db <path> or env DATABASE_PATH; default data/cookie.db. Opens read-only.
 ```
 
-`--after` prints one JSON object per message in `seq` order, then
-`{"next_after": <seq>, "more": <bool>}`. Fields are `FeedRow`: `seq`, `source_id`
+`--after` prints one JSON object per message in `seq` order on stdout; stdout carries
+nothing else. It prints `{"next_after": <seq>, "more": <bool>}` to stderr. Fields are `FeedRow`: `seq`, `source_id`
 (`<source>:<external_id>`, what notes cite), `source`, `channel_id`, `parent_channel_id`,
 `channel_name`, `author_name`, `ts`, `edited_at` (UTC unix seconds), `deleted`, `text` (masked;
-empty when deleted), `url`, `batch_id`, `attachments` (`filename`, `content_type`, masked
+empty when deleted), `url`, `batch_id`, `project`, `attachments` (`filename`, `content_type`, masked
 `text` for non-chat text files; images never carry content). The JSON shape is the contract:
 change it only with a version bump announced on #21. `--channel` includes the channel's
 threads. A filtered run needs its own `last_seq`. `--ids` is for the source verifier (#24).
 
 The DB must have been opened once by the collector (which adds `seq`) before
-`cookie-export` can read it. `project` is not in the feed yet; per-project split is undecided.
+`cookie-export` can read it.
+
+`project` is a free string on `channels.project`. `/읽기 시작 프로젝트:<이름>` sets it; without
+the option the channel's Discord category name is used, and no category leaves it empty. On an
+already collecting channel the same command changes only the project. Export reads the project
+through the channel row (the parent channel for a thread) at export time, so changing a
+channel's project relabels its old messages too, without new `seq` values; a reader that
+already processed them keeps the old label until it re-reads.
 
 ## Slash commands (`crates/collector-discord/src/commands.rs`)
 
@@ -273,7 +280,7 @@ A registration failure is logged and collection keeps running.
 
 | Command | Rule (in `common::Db`) |
 |---|---|
-| `시작 [채널]` | `check_start`: already collecting -> no-op; `purpose='talk'` -> refused. Then the notice "이 채널은 쿠키 위키 정리를 위해 수집됩니다." is posted; if that fails nothing is recorded. Then `allow_channel` (`allowed_by`, `allowed_at`). A blocked channel can be allowed again. |
+| `시작 [채널] [프로젝트]` | `check_start`: already collecting -> no-op, or only `set_channel_project` when `프로젝트` is given; `purpose='talk'` -> refused. Then the notice "이 채널은 쿠키 위키 정리를 위해 수집됩니다." is posted; if that fails nothing is recorded. Then `allow_channel` (`allowed_by`, `allowed_at`, `project`). A blocked channel can be allowed again. |
 | `중단 [채널]` | `block_channel` -> `status='blocked'`; messages stay. Never-allowed -> message only. |
 | `상태` | `channel_overview`: collecting and stopped channels, counts incl. threads, who/when. No message text. |
 | `과거 [건수] [채널]` | Only a collecting channel. Newest first, 100 per request, default 1000, max 50000 (`store::backfill_count`). Each message goes through `ingest` as `History`; a re-run adds nothing. Replies with checked and new counts. Threads of the channel are not fetched. |
@@ -290,7 +297,7 @@ stored before `parent_channel_id` existed have no parent and are not removed by 
 ## Not built yet
 
 Image OCR or masking, files other than images and `.txt`/`.csv`, talk channels, forum channels,
-project split of channels and the feed, thread backfill and thread catch-up, wiki and Notion
+per-project wiki folders and consumer scoping, thread backfill and thread catch-up, wiki and Notion
 export, Dockerfile, CI/CD.
 
 ## Verify a change

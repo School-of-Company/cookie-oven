@@ -1,11 +1,12 @@
 //! Prints collected messages as JSONL for the wiki generator. Reads the DB only; needs no token.
 //!
-//!   cookie-export --after <seq> [--limit 500] [--channel <id>] [--since <date>] [--until <date>]
+//!   cookie-export --after <seq> [--limit 500] [--channel <id>] [--project <name>] [--since <date>] [--until <date>]
 //!   cookie-export --ids <file>      # one `<source>:<external_id>` per line
 //!
 //! `--db <path>` or env `DATABASE_PATH` picks the database (default `data/cookie.db`).
 //! Dates are `YYYY-MM-DD` (KST midnight) or unix seconds.
-//! `--after` mode ends with `{"next_after": <seq>, "more": <bool>}`.
+//! stdout is pure JSONL, one message per line. `--after` mode also prints
+//! `{"next_after": <seq>, "more": <bool>}` to stderr, so a reader of stdout never sees it.
 
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -30,6 +31,7 @@ enum Mode {
 #[derive(Debug, Default, PartialEq)]
 struct FeedFilterArgs {
     channel: Option<String>,
+    project: Option<String>,
     since: Option<i64>,
     until: Option<i64>,
 }
@@ -53,6 +55,7 @@ fn parse(args: &[String]) -> Result<Args> {
             "--after" => after = Some(value()?.parse().context("--after must be a number")?),
             "--limit" => limit = value()?.parse().context("--limit must be a number")?,
             "--channel" => filter.channel = Some(value()?.clone()),
+            "--project" => filter.project = Some(value()?.clone()),
             "--since" => filter.since = Some(parse_time(value()?)?),
             "--until" => filter.until = Some(parse_time(value()?)?),
             "--ids" => ids = Some(PathBuf::from(value()?)),
@@ -105,6 +108,7 @@ fn run(args: Args) -> Result<()> {
         } => {
             let filter = FeedFilter {
                 channel: filter.channel,
+                project: filter.project,
                 since: filter.since,
                 until: filter.until,
             };
@@ -116,7 +120,7 @@ fn run(args: Args) -> Result<()> {
             let next_after = rows.last().map_or(after, |r| r.seq);
             let trailer =
                 serde_json::json!({ "next_after": next_after, "more": rows.len() == limit });
-            writeln!(out, "{trailer}")?;
+            eprintln!("{trailer}");
         }
         Mode::Ids(file) => {
             let list = std::fs::read_to_string(&file)
@@ -159,7 +163,7 @@ mod tests {
     #[test]
     fn parses_after_mode_with_filters() {
         let got = parse(&a(
-            "--after 10 --limit 50 --channel 100 --since 2026-12-01 --until 1797000000",
+            "--after 10 --limit 50 --channel 100 --project gwangsan --since 2026-12-01 --until 1797000000",
         ))
         .unwrap();
         assert_eq!(
@@ -169,6 +173,7 @@ mod tests {
                 limit: 50,
                 filter: FeedFilterArgs {
                     channel: Some("100".into()),
+                    project: Some("gwangsan".into()),
                     // 2026-12-01 00:00 KST = 2026-11-30 15:00 UTC
                     since: Some(1_796_050_800),
                     until: Some(1_797_000_000),

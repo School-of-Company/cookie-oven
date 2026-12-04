@@ -291,7 +291,7 @@ mod tests {
 
     fn db_allowing(channel_id: &str) -> Mutex<Db> {
         let db = Db::open_in_memory().unwrap();
-        db.allow_channel(SOURCE, channel_id, "general", "7", 1)
+        db.allow_channel(SOURCE, channel_id, "general", "7", 1, None)
             .unwrap();
         Mutex::new(db)
     }
@@ -356,7 +356,9 @@ mod tests {
     #[test]
     fn thread_follows_its_parent_channel() {
         let db = db_allowing("100");
-        lock(&db).allow_channel(SOURCE, "200", "x", "7", 1).unwrap();
+        lock(&db)
+            .allow_channel(SOURCE, "200", "x", "7", 1, None)
+            .unwrap();
         lock(&db).block_channel(SOURCE, "200").unwrap();
         let check = |target| decide(&user_post(), target, |id| is_allowed(&db, id));
 
@@ -479,7 +481,9 @@ mod tests {
         let d = decide(&user_post(), ch200, |id| is_allowed(&db, id));
         assert_eq!(d, Decision::Skip(SkipReason::NotAllowed));
         // A blocked channel is skipped the same way.
-        lock(&db).allow_channel(SOURCE, "200", "x", "7", 2).unwrap();
+        lock(&db)
+            .allow_channel(SOURCE, "200", "x", "7", 2, None)
+            .unwrap();
         lock(&db).block_channel(SOURCE, "200").unwrap();
         let d = decide(&user_post(), ch200, |id| is_allowed(&db, id));
         assert_eq!(d, Decision::Skip(SkipReason::NotAllowed));
