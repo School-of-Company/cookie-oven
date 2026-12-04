@@ -19,7 +19,7 @@ write to Hub needs human approval.
 
 | Crate | Kind | Role |
 |---|---|---|
-| `crates/common` | library | Config, SQLite store, masking. No Discord types. |
+| `crates/common` | library | Config, SQLite store, masking, KakaoTalk parser, wiki feed (`cookie-export`). No Discord or Notion types. |
 | `crates/collector-discord` | binary | Long-running Discord gateway bot. Thin shell over `common`. |
 | `crates/collector-notion` | binary | Polls Notion every 10 minutes for the configured project roots. |
 
@@ -316,15 +316,22 @@ One sweep:
    skips the page and its whole subtree (`rules::secret_title`: `secret`, `.env`, `account`,
    `password`, `token`, `credential`, `bastion`, `계정`, `접속`, `비밀번호`, ... ).
 3. A page whose stored `edited_at` equals its `last_edited_time` is skipped without a fetch.
-4. Otherwise the body is fetched as Markdown (`rules::block_line`; files and images are never
-   downloaded and become `[첨부 파일]`), with database-row properties as `- name: value` lines.
+4. Otherwise the body is fetched as Markdown (`rules::block_line`; a file block becomes
+   `[첨부 파일: name]`), with database-row properties as `- name: value` lines.
 5. A body with a secret pattern (`KEY=value` line, AWS key id, private key, GitHub/OpenAI/Notion
    token) is not stored (`rules::secret_body`). Masking does not cover these.
 6. The page is masked and upserted as `source='notion'`, `external_id` = page id,
    `channel_id` = root page id, `ts` = the first date property or the creation time,
    `edited_at` = `last_edited_time`.
-7. A stored page that is gone, moved out, or now secret is tombstoned (`mark_deleted`). A page
-   the search did not list is checked with `GET /pages/{id}` first, because search can lag.
+7. Uploaded files of a stored page (`rules::file_action`), each once (`has_attachment`):
+   images are downloaded to `data/attachments/<page id>/<block id>.<ext>` and not masked;
+   `.txt`/`.md`/`.csv` are downloaded, checked with `secret_body`, and kept masked in
+   `attachments.text`; key and config files and every other type (PDF included) are recorded by
+   name only. Notion file URLs expire in about an hour, so files are fetched right after the
+   page. External links are never downloaded. Limits: images 25 MB, text 20 MB.
+8. A stored page that is gone, moved out, or now secret is tombstoned (`mark_deleted`) and its
+   image files are removed. A page the search did not list is checked with `GET /pages/{id}`
+   first, because search can lag.
 
 Each root also gets a `channels` row (`source='notion'`, `project` from `NOTION_PROJECTS`), so
 export labels notion pages with their project. Logs carry page ids and counts, never titles or

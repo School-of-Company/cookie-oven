@@ -10,21 +10,24 @@ mod notion;
 mod rules;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use common::{Db, Message, UpsertOutcome, mask_sensitive};
+use common::{Attachment, Db, Message, UpsertOutcome, mask_sensitive};
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use notion::Notion;
-use rules::{Node, Place, ProjectRoot};
+use rules::{FileAction, Node, NotionFile, Place, ProjectRoot};
 
 const SOURCE: &str = "notion";
 const INTERVAL: Duration = Duration::from_secs(600);
+// Same limits as Discord attachments.
+const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -37,6 +40,8 @@ struct Settings {
     token: String,
     roots: Vec<ProjectRoot>,
     db_path: PathBuf,
+    /// Next to the DB, shared with the Discord collector: `<page id>/<block id>.<ext>`.
+    attachments_dir: PathBuf,
 }
 
 /// Reads settings from env; errors name the key, never a value.
@@ -52,13 +57,18 @@ fn settings() -> Result<Settings> {
         get("NOTION_TOKEN").context("missing or empty environment variable: NOTION_TOKEN")?;
     let roots = rules::parse_projects(&get("NOTION_PROJECTS").unwrap_or_default())
         .map_err(anyhow::Error::msg)?;
-    let db_path = get("DATABASE_PATH")
+    let db_path: PathBuf = get("DATABASE_PATH")
         .unwrap_or_else(|| "data/cookie.db".to_owned())
         .into();
+    let attachments_dir = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("attachments");
     Ok(Settings {
         token,
         roots,
         db_path,
+        attachments_dir,
     })
 }
 
@@ -77,9 +87,16 @@ struct Summary {
     skipped_secret: usize,
     removed: usize,
     failed: usize,
+    files_kept: usize,
+    files_name_only: usize,
 }
 
-async fn sweep(api: &Notion, db: Option<&mut Db>, roots: &[ProjectRoot]) -> Result<Summary> {
+async fn sweep(
+    api: &Notion,
+    db: Option<&mut Db>,
+    roots: &[ProjectRoot],
+    attachments_dir: &Path,
+) -> Result<Summary> {
     let found = api.search_all().await?;
     let mut nodes: HashMap<String, Node> = HashMap::new();
     let mut items: HashMap<String, Item> = HashMap::new();
@@ -154,7 +171,7 @@ async fn sweep(api: &Notion, db: Option<&mut Db>, roots: &[ProjectRoot]) -> Resu
             s.unchanged += 1;
             continue;
         }
-        let body = match api.page_markdown(id).await {
+        let (body, files) = match api.page_markdown(id).await {
             Ok(b) => b,
             Err(e) => {
                 warn!(page = %id, error = %e, "page body fetch failed");
@@ -217,9 +234,17 @@ async fn sweep(api: &Notion, db: Option<&mut Db>, roots: &[ProjectRoot]) -> Resu
             Err(e) => {
                 warn!(page = %id, error = %e, "store failed");
                 s.failed += 1;
+                continue;
             }
         }
         keep.insert(id.clone());
+        for f in &files {
+            match store_file(api, db, attachments_dir, id, f).await {
+                Ok(true) => s.files_kept += 1,
+                Ok(false) => s.files_name_only += 1,
+                Err(e) => warn!(page = %id, block = %f.block_id, error = %e, "attachment failed"),
+            }
+        }
     }
 
     // Stored pages that are no longer collectable: deleted, moved out, or now secret.
@@ -241,12 +266,95 @@ async fn sweep(api: &Notion, db: Option<&mut Db>, roots: &[ProjectRoot]) -> Resu
                     }
                 }
             }
-            db.mark_deleted(SOURCE, "", &id)?;
+            let paths = db.mark_deleted(SOURCE, "", &id)?;
+            remove_files(attachments_dir, &paths);
             s.removed += 1;
             info!(page = %id, "page removed from collection");
         }
     }
     Ok(s)
+}
+
+/// Stores one uploaded file of a page. Returns whether content was kept (`false`: name only).
+/// A file already recorded is not downloaded again.
+async fn store_file(
+    api: &Notion,
+    db: &mut Db,
+    dir: &Path,
+    page_id: &str,
+    f: &NotionFile,
+) -> Result<bool> {
+    if db.has_attachment(SOURCE, &f.block_id)? {
+        return Ok(true);
+    }
+    let mut row = Attachment {
+        source: SOURCE.into(),
+        attachment_id: f.block_id.clone(),
+        message_external_id: page_id.to_owned(),
+        filename: f.name.clone(),
+        content_type: None,
+        size: 0,
+        local_path: None,
+        text: None,
+    };
+    let kept = match rules::file_action(f) {
+        FileAction::KeepImage => {
+            let bytes = api.download(&f.url, MAX_IMAGE_BYTES).await?;
+            let ext: String = f
+                .name
+                .rsplit_once('.')
+                .map_or("", |(_, e)| e)
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(8)
+                .collect::<String>()
+                .to_lowercase();
+            let folder = dir.join(page_id);
+            let path = folder.join(if ext.is_empty() {
+                f.block_id.clone()
+            } else {
+                format!("{}.{ext}", f.block_id)
+            });
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(&path, &bytes)?;
+            row.size = bytes.len() as i64;
+            row.local_path = Some(path.display().to_string());
+            true
+        }
+        FileAction::ReadText => {
+            let bytes = api.download(&f.url, MAX_TEXT_BYTES).await?;
+            row.size = bytes.len() as i64;
+            let text = String::from_utf8_lossy(&bytes);
+            match rules::secret_body(&text) {
+                Some(reason) => {
+                    info!(page = %page_id, block = %f.block_id, reason, "attachment text not stored: secret-looking");
+                    false
+                }
+                None => {
+                    row.text = Some(mask_sensitive(&text));
+                    true
+                }
+            }
+        }
+        FileAction::NameOnly(reason) => {
+            debug!(page = %page_id, block = %f.block_id, reason, "attachment name only");
+            false
+        }
+    };
+    db.insert_attachment(&row)?;
+    Ok(kept)
+}
+
+/// Removes image files of deleted pages, only under `dir`.
+fn remove_files(dir: &Path, paths: &[String]) {
+    for p in paths.iter().map(Path::new).filter(|p| p.starts_with(dir)) {
+        if std::fs::remove_file(p).is_ok()
+            && let Some(parent) = p.parent()
+        {
+            // Removed only once empty; an error means it is not.
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
 }
 
 /// Pages inside columns or toggles have a block parent the search does not list. Follow
@@ -325,7 +433,7 @@ async fn main() -> ExitCode {
     };
 
     if mode == Mode::ListSkipped {
-        return match sweep(&api, None, &cfg.roots).await {
+        return match sweep(&api, None, &cfg.roots, &cfg.attachments_dir).await {
             Ok(s) => {
                 println!(
                     "collectable pages: {} | skipped as secret: {}",
@@ -348,7 +456,7 @@ async fn main() -> ExitCode {
         }
     };
     loop {
-        match sweep(&api, Some(&mut db), &cfg.roots).await {
+        match sweep(&api, Some(&mut db), &cfg.roots, &cfg.attachments_dir).await {
             Ok(s) => info!(
                 seen = s.seen,
                 stored = s.stored,
@@ -356,6 +464,8 @@ async fn main() -> ExitCode {
                 skipped_secret = s.skipped_secret,
                 removed = s.removed,
                 failed = s.failed,
+                files_kept = s.files_kept,
+                files_name_only = s.files_name_only,
                 "sweep done"
             ),
             // A failed sweep (network, Notion down) is retried at the next interval.

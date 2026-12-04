@@ -174,10 +174,106 @@ pub fn block_line(block: &Value) -> Option<String> {
             .map(|row| format!("| {row} |"))?,
         "child_page" => format!("[하위 페이지: {}]", body["title"].as_str().unwrap_or("")),
         "child_database" => format!("[하위 DB: {}]", body["title"].as_str().unwrap_or("")),
-        "image" | "file" | "pdf" | "video" | "audio" => "[첨부 파일]".to_owned(),
+        "image" | "file" | "pdf" | "video" | "audio" => {
+            format!("[첨부 파일: {}]", file_name(block).unwrap_or_default())
+        }
         "bookmark" | "embed" | "link_preview" => body["url"].as_str().unwrap_or("").to_owned(),
         _ => return None,
     })
+}
+
+/// A file block that Notion hosts (uploaded, not an external link): its id, name and a
+/// short-lived download URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotionFile {
+    pub block_id: String,
+    pub kind: String,
+    pub name: String,
+    pub url: String,
+}
+
+/// The uploaded file of a file-like block. External links are not files we may fetch.
+pub fn notion_file(block: &Value) -> Option<NotionFile> {
+    let kind = block["type"].as_str()?;
+    if !matches!(kind, "image" | "file" | "pdf" | "video" | "audio") {
+        return None;
+    }
+    let body = &block[kind];
+    if body["type"] != "file" {
+        return None;
+    }
+    Some(NotionFile {
+        block_id: block["id"].as_str()?.to_owned(),
+        kind: kind.to_owned(),
+        name: file_name(block)?,
+        url: body["file"]["url"].as_str()?.to_owned(),
+    })
+}
+
+/// The name a file block shows: its `name`, else the last URL path segment.
+fn file_name(block: &Value) -> Option<String> {
+    let kind = block["type"].as_str()?;
+    let body = &block[kind];
+    if let Some(n) = body["name"].as_str().filter(|n| !n.is_empty()) {
+        return Some(n.to_owned());
+    }
+    let url = body["file"]["url"]
+        .as_str()
+        .or(body["external"]["url"].as_str())?;
+    let path = url.split(['?', '#']).next()?;
+    path.rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// What to do with an uploaded file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    /// Download and keep the file (`data/attachments/`). Images are not masked.
+    KeepImage,
+    /// Download, check for secrets, mask, store the text.
+    ReadText,
+    /// Record only the file name.
+    NameOnly(&'static str),
+}
+
+const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "heic"];
+const TEXT_EXT: &[&str] = &["txt", "md", "csv"];
+/// Config and key files: the usual home of secrets. Never downloaded.
+const KEY_EXT: &[&str] = &[
+    "json",
+    "pem",
+    "p12",
+    "pfx",
+    "key",
+    "env",
+    "properties",
+    "yml",
+    "yaml",
+    "jks",
+    "keystore",
+    "crt",
+    "cer",
+    "der",
+    "plist",
+    "p8",
+    "mobileprovision",
+    "ppk",
+];
+
+pub fn file_action(file: &NotionFile) -> FileAction {
+    let lower = file.name.to_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, e)| e);
+    if secret_title(&file.name).is_some() || KEY_EXT.contains(&ext) || lower.starts_with(".env") {
+        FileAction::NameOnly("key or config file")
+    } else if file.kind == "image" || IMAGE_EXT.contains(&ext) {
+        FileAction::KeepImage
+    } else if TEXT_EXT.contains(&ext) {
+        FileAction::ReadText
+    } else {
+        FileAction::NameOnly("unsupported type")
+    }
 }
 
 /// A page's title from its `properties` (the one property of type `title`).
@@ -419,8 +515,12 @@ mod tests {
             "| a | b |"
         );
         assert_eq!(
-            block_line(&b("file", json!({"file": {"url": "https://example"}}))).unwrap(),
-            "[첨부 파일]"
+            block_line(&b(
+                "file",
+                json!({"type": "file", "name": "회의.txt", "file": {"url": "https://s3/x"}})
+            ))
+            .unwrap(),
+            "[첨부 파일: 회의.txt]"
         );
         assert_eq!(block_line(&b("unsupported", json!({}))), None);
     }
@@ -492,6 +592,49 @@ mod tests {
             parent_id(&json!({"parent": {"type": "workspace", "workspace": true}})),
             None
         );
+    }
+
+    #[test]
+    fn files_are_sorted_by_risk() {
+        let file = |kind: &str, name: &str| NotionFile {
+            block_id: "b".into(),
+            kind: kind.into(),
+            name: name.into(),
+            url: "u".into(),
+        };
+        assert_eq!(
+            file_action(&file("image", "스크린샷.PNG")),
+            FileAction::KeepImage
+        );
+        assert_eq!(file_action(&file("image", "image")), FileAction::KeepImage);
+        assert_eq!(
+            file_action(&file("file", "회의록.md")),
+            FileAction::ReadText
+        );
+        for name in [
+            "google-services.json",
+            "key.p8",
+            "app.yml",
+            ".env.local",
+            "secret.txt",
+            "인증키.txt",
+        ] {
+            assert!(
+                matches!(file_action(&file("file", name)), FileAction::NameOnly(_)),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            file_action(&file("pdf", "기획서.pdf")),
+            FileAction::NameOnly(_)
+        ));
+
+        let hosted = json!({"id": "b1", "type": "file", "file": {"type": "file", "name": "a.txt", "file": {"url": "https://s3/a.txt?sig=1"}}});
+        assert_eq!(notion_file(&hosted).unwrap().name, "a.txt");
+        let unnamed = json!({"id": "b2", "type": "image", "image": {"type": "file", "file": {"url": "https://s3/dir/shot.png?sig=1"}}});
+        assert_eq!(notion_file(&unnamed).unwrap().name, "shot.png");
+        let external = json!({"id": "b3", "type": "image", "image": {"type": "external", "external": {"url": "https://x/y.png"}}});
+        assert_eq!(notion_file(&external), None);
     }
 
     #[test]

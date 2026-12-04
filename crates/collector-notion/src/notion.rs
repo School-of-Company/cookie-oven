@@ -128,10 +128,32 @@ impl Notion {
 
     /// A page body as Markdown, nested blocks indented under their parent. Child pages and
     /// databases are not inlined (they are pages of their own); files are never downloaded.
-    pub async fn page_markdown(&self, page_id: &str) -> Result<String> {
+    pub async fn page_markdown(
+        &self,
+        page_id: &str,
+    ) -> Result<(String, Vec<crate::rules::NotionFile>)> {
         let mut lines = Vec::new();
-        self.collect(page_id.to_owned(), 0, &mut lines).await?;
-        Ok(lines.join("\n"))
+        let mut files = Vec::new();
+        self.collect(page_id.to_owned(), 0, &mut lines, &mut files)
+            .await?;
+        Ok((lines.join("\n"), files))
+    }
+
+    /// Downloads a Notion-hosted file. Signed URLs need no token and expire in about an hour,
+    /// so this runs right after the block was read. Stops at `max` bytes.
+    pub async fn download(&self, url: &str, max: usize) -> Result<Vec<u8>> {
+        let resp = self.http.get(url).send().await?;
+        if !resp.status().is_success() {
+            bail!("file download: HTTP {}", resp.status());
+        }
+        if resp.content_length().is_some_and(|n| n as usize > max) {
+            bail!("file too large");
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max {
+            bail!("file too large");
+        }
+        Ok(bytes.to_vec())
     }
 
     fn collect<'a>(
@@ -139,11 +161,15 @@ impl Notion {
         id: String,
         depth: usize,
         out: &'a mut Vec<String>,
+        files: &'a mut Vec<crate::rules::NotionFile>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             for b in self.children(&id).await? {
                 if let Some(line) = crate::rules::block_line(&b) {
                     out.push(format!("{}{line}", "  ".repeat(depth)));
+                }
+                if let Some(f) = crate::rules::notion_file(&b) {
+                    files.push(f);
                 }
                 let kind = b["type"].as_str().unwrap_or("");
                 if b["has_children"] == true
@@ -152,7 +178,7 @@ impl Notion {
                     && depth < 4
                 {
                     let child = b["id"].as_str().unwrap_or_default().to_owned();
-                    self.collect(child, depth + 1, out).await?;
+                    self.collect(child, depth + 1, out, files).await?;
                 }
             }
             Ok(())

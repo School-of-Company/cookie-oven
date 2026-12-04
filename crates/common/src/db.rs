@@ -223,6 +223,19 @@ impl Db {
         Ok(outcome)
     }
 
+    /// Whether an attachment is already recorded, so a poller can skip the download.
+    pub fn has_attachment(&self, source: &str, attachment_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM attachments WHERE source = ?1 AND attachment_id = ?2",
+                params![source, attachment_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Records an attachment once. Returns false when it was already recorded.
     pub fn insert_attachment(&self, a: &Attachment) -> Result<bool> {
         let n = self.conn.execute(
@@ -752,8 +765,10 @@ mod tests {
             local_path: Some("data/attachments/1/9_a.png".into()),
             text: None,
         };
+        assert!(!db.has_attachment("discord", "9").unwrap());
         assert!(db.insert_attachment(&a).unwrap());
         assert!(!db.insert_attachment(&a).unwrap());
+        assert!(db.has_attachment("discord", "9").unwrap());
     }
 
     #[test]
