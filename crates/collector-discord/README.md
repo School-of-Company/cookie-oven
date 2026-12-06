@@ -19,7 +19,13 @@ In Discord:
 | `/읽기 과거 [건수] [채널]` | Backfill, newest first, default 1000, max 50000. Re-runs add nothing. |
 | `/읽기 삭제 [채널]` | Only a stopped channel. Confirm button, 30 s. Tombstones its messages and removes its files. |
 
-Any member can run `/읽기` (owner's decision; `docs/architecture.md` invariant 11).
+| `/대화 등록 [채널]` | Makes the channel a question room ("질문 방") and posts a how-to card. Collecting channels are refused. |
+| `/대화 해제 [채널]`, `/대화 목록` | Removes a question room; lists them. |
+| `/질문 내용:<text>` | In a question room: posts the question publicly and answers in a thread. Elsewhere: points to the room. 20 per user per day. The answer is a stub until #35. |
+| `/도움말` | A short guide card, only to the caller. |
+
+Any member can run `/읽기` (owner's decision; `docs/architecture.md` invariant 11). Questions
+and answers are never stored or logged. `/질문` needs the thread permissions (see Bot permissions).
 
 ## Behavior
 

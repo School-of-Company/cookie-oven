@@ -7,7 +7,7 @@ pub mod mask;
 pub use config::{Config, ConfigError};
 pub use db::{
     Attachment, ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, Message,
-    StartCheck, StopOutcome, UpsertOutcome,
+    StartCheck, StopOutcome, TalkChannel, TalkOutcome, UpsertOutcome,
 };
 pub use export::{FeedAttachment, FeedFilter, FeedRow};
 pub use kakao::{KakaoMessage, parse_kakao};
