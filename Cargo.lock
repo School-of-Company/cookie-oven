@@ -205,6 +205,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "collector-github"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "dotenvy",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "collector-notion"
 version = "0.1.0"
 dependencies = [

@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+pub use common::secret::secret_body;
+pub use common::time::parse_time;
 use serde_json::Value;
 
 /// One configured project root: every page under `root_id` belongs to `project`.
@@ -82,59 +84,6 @@ pub fn secret_title(title: &str) -> Option<&'static str> {
     lower
         .split(|c: char| !c.is_alphanumeric())
         .find_map(|t| TITLE_TOKENS.iter().find(|w| **w == t).copied())
-}
-
-/// Why a page body looks like it holds secrets, if it does. Masking does not cover keys or
-/// passwords, so such pages are not stored at all.
-pub fn secret_body(text: &str) -> Option<&'static str> {
-    for line in text.lines() {
-        // Before list markers are stripped: the marker is made of dashes too.
-        if line.contains("-----BEGIN") && line.contains("KEY") {
-            return Some("private key");
-        }
-        let l = line.trim().trim_start_matches(['-', '*', ' ']);
-        if is_env_assignment(l) {
-            return Some("KEY=value line");
-        }
-        for word in l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
-            if is_aws_key_id(word) {
-                return Some("AWS access key");
-            }
-            if (word.starts_with("ghp_") || word.starts_with("github_pat_")) && word.len() >= 30 {
-                return Some("GitHub token");
-            }
-            if word.starts_with("sk-") && word.len() >= 30 {
-                return Some("API secret key");
-            }
-            if word.starts_with("ntn_") && word.len() >= 40 {
-                return Some("Notion token");
-            }
-        }
-    }
-    None
-}
-
-fn is_aws_key_id(word: &str) -> bool {
-    word.len() == 20
-        && word.starts_with("AKIA")
-        && word[4..]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
-/// `DB_PASSWORD=abc`, `export API_KEY = "x"`: an upper-case name, `=`, and a value.
-fn is_env_assignment(line: &str) -> bool {
-    let line = line.strip_prefix("export ").unwrap_or(line);
-    let Some((name, value)) = line.split_once('=') else {
-        return false;
-    };
-    let name = name.trim();
-    name.len() >= 3
-        && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        && !value.trim().is_empty()
 }
 
 /// Plain text of a rich-text array.
@@ -300,38 +249,6 @@ pub fn page_ts(page: &Value) -> Option<i64> {
     }
 }
 
-/// `2026-10-16` (KST midnight, the team's day), `2026-10-16T09:30:00.000Z` or
-/// `2026-10-16T09:30:00.000+09:00` to unix seconds.
-pub fn parse_time(s: &str) -> Option<i64> {
-    let date = s.get(..10)?;
-    let rest = &s[10..];
-    let mut d = date.split('-').map(str::parse::<u32>);
-    let (y, m, dd) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let midnight_kst = common::kakao::kst_midnight(i64::from(y), m, dd);
-    if rest.is_empty() {
-        return Some(midnight_kst);
-    }
-    let rest = rest.strip_prefix('T')?;
-    let hms: Vec<u32> = rest
-        .get(..8)?
-        .split(':')
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let [h, mi, se] = hms[..] else { return None };
-    let utc_midnight = midnight_kst + 9 * 3600;
-    let mut t = utc_midnight + i64::from(h * 3600 + mi * 60 + se);
-    // Offset after the time and an optional fraction: `Z`, `+09:00`, `-05:00`.
-    let tz = rest[8..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    if let Some(off) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
-        let sign = if tz.starts_with('+') { 1 } else { -1 };
-        let mut p = off.split(':').map(str::parse::<i64>);
-        let (oh, om) = (p.next()?.ok()?, p.next().and_then(Result::ok).unwrap_or(0));
-        t -= sign * (oh * 3600 + om * 60);
-    }
-    Some(t)
-}
-
 /// What the search result says about one page, database or block: its parent and title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -476,18 +393,6 @@ mod tests {
         ] {
             assert_eq!(secret_title(t), None, "{t}");
         }
-    }
-
-    #[test]
-    fn secret_bodies_are_caught() {
-        let aws = format!("키: {}{} 입니다", "AKIA", "IOSFODNN7EXAMPLE");
-        assert!(secret_body("DB_PASSWORD=hunter2").is_some());
-        assert!(secret_body("- export API_KEY = \"x\"").is_some());
-        assert!(secret_body(&aws).is_some());
-        assert!(secret_body("-----BEGIN RSA PRIVATE KEY-----").is_some());
-        assert!(secret_body(&format!("토큰 ghp_{}", "a".repeat(36))).is_some());
-        assert!(secret_body("회의 결과: 1차 = 프론트 UI 변경").is_none());
-        assert!(secret_body("a=b 는 소문자라 아님\nURL=").is_none());
     }
 
     #[test]
