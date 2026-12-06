@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -176,7 +176,9 @@ impl Db {
 
     /// Inserts a new message or applies an edit. A deleted message stays deleted.
     pub fn upsert_message(&mut self, m: &Message) -> Result<UpsertOutcome> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<(String, Option<i64>, bool)> = tx
             .query_row(
                 "SELECT text, edited_at, deleted FROM messages WHERE source = ?1 AND external_id = ?2",
@@ -227,6 +229,19 @@ impl Db {
         Ok(outcome)
     }
 
+    /// Whether an attachment is already recorded, so a poller can skip the download.
+    pub fn has_attachment(&self, source: &str, attachment_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM attachments WHERE source = ?1 AND attachment_id = ?2",
+                params![source, attachment_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Records an attachment once. Returns false when it was already recorded.
     pub fn insert_attachment(&self, a: &Attachment) -> Result<bool> {
         let n = self.conn.execute(
@@ -258,7 +273,9 @@ impl Db {
         channel_id: &str,
         external_id: &str,
     ) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = next_seq(&tx)?;
         tx.execute(
             "INSERT INTO messages (source, channel_id, channel_name, author_id, author_name,
@@ -295,6 +312,28 @@ impl Db {
             params![source, channel_id, message_id],
         )?;
         Ok(())
+    }
+
+    /// `edited_at` of a stored, non-deleted message: `None` when there is no such row.
+    /// Pollers use it to skip sources that did not change.
+    pub fn stored_edited_at(&self, source: &str, external_id: &str) -> Result<Option<Option<i64>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT edited_at FROM messages WHERE source = ?1 AND external_id = ?2 AND deleted = 0",
+                params![source, external_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// External ids of the non-deleted messages of one source.
+    pub fn live_external_ids(&self, source: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id FROM messages WHERE source = ?1 AND deleted = 0 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([source], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// `(channel_id, cursor)` of every collecting channel that has a cursor.
@@ -544,7 +583,9 @@ impl Db {
             !channel_id.trim().is_empty(),
             "channel id is required to delete"
         );
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let blocked = tx
             .query_row(
                 "SELECT 1 FROM channels WHERE source = ?1 AND channel_id = ?2 AND status = 'blocked'",
@@ -712,7 +753,9 @@ impl Db {
     /// Counts one `/질문` for `user_id` on `day` if the user is under `limit`. Returns whether
     /// the question may go ahead. Only counts are stored, never the question.
     pub fn take_ask_quota(&mut self, user_id: &str, day: i64, limit: u32) -> Result<bool> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let used: i64 = tx
             .query_row(
                 "SELECT count FROM ask_usage WHERE user_id = ?1 AND day = ?2",
@@ -838,8 +881,10 @@ mod tests {
             local_path: Some("data/attachments/1/9_a.png".into()),
             text: None,
         };
+        assert!(!db.has_attachment("discord", "9").unwrap());
         assert!(db.insert_attachment(&a).unwrap());
         assert!(!db.insert_attachment(&a).unwrap());
+        assert!(db.has_attachment("discord", "9").unwrap());
     }
 
     #[test]
@@ -935,6 +980,30 @@ mod tests {
                 [channel],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn stored_edit_time_and_live_ids_ignore_deleted_rows() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_message(&Message {
+            source: "notion".into(),
+            edited_at: Some(50),
+            ..in_channel("p1", "root")
+        })
+        .unwrap();
+        db.upsert_message(&Message {
+            source: "notion".into(),
+            ..in_channel("p2", "root")
+        })
+        .unwrap();
+        assert_eq!(db.stored_edited_at("notion", "p1").unwrap(), Some(Some(50)));
+        assert_eq!(db.stored_edited_at("notion", "p9").unwrap(), None);
+        db.mark_deleted("notion", "root", "p2").unwrap();
+        assert_eq!(db.stored_edited_at("notion", "p2").unwrap(), None);
+        assert_eq!(
+            db.live_external_ids("notion").unwrap(),
+            vec!["p1".to_owned()]
+        );
     }
 
     #[test]
