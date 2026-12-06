@@ -22,6 +22,7 @@ write to Hub needs human approval.
 | `crates/common` | library | Config, SQLite store, masking, KakaoTalk parser, wiki feed (`cookie-export`). No Discord or Notion types. |
 | `crates/collector-discord` | binary | Long-running Discord gateway bot. Thin shell over `common`. |
 | `crates/collector-notion` | binary | Polls Notion every 10 minutes for the configured project roots. |
+| `crates/collector-github` | binary | Polls GitHub every 10 minutes for issues, PRs and commits of the configured repositories. |
 
 ```
 crates/common/src/
@@ -364,9 +365,32 @@ Requests are throttled to about 3 per second, wait on 429 `Retry-After`, and pin
 The Notion collector and the Discord collector are separate processes writing the same SQLite
 file. Write transactions start `IMMEDIATE`, so a writer waits for the other instead of failing.
 
+## GitHub collector (`crates/collector-github`)
+
+Settings: `GITHUB_TOKEN` (read-only), `GITHUB_REPOS` (`<project>:<owner>/<repo>,...`),
+`DATABASE_PATH`. One sweep per repository:
+
+1. `allow_channel('github', owner/repo, ..., project)`, so export labels rows with the project.
+2. `GET /repos/{repo}/issues?state=all&sort=updated&direction=asc&since=<cursor>` (issues and
+   PRs, up to 500). The cursor is the newest stored `edited_at` with id prefix `owner/repo#`
+   (`Db::latest_edited_at`); no extra state is kept. An item whose `updated_at` equals its stored
+   `edited_at` is skipped. A PR's changed paths come from `/pulls/{n}/files`; the patch text in
+   that response is dropped.
+3. `GET /repos/{repo}/commits?since=<cursor>` (default branch, up to 5000 listed), sorted oldest
+   first; up to 300 new commits get `/commits/{sha}` for their paths. A stored commit is never
+   fetched again. The commit cursor is the committer date, kept in `edited_at`.
+4. Text: `rules::issue_text` / `rules::commit_text`, at most 200 paths, masked. A body that
+   `common::secret::secret_body` flags becomes `[본문 생략: ...]`.
+
+`common::secret::secret_body` is shared with the Notion collector. It flags a `NAME=value` line,
+a mid-line assignment whose upper-case name mentions `KEY`, `SECRET`, `TOKEN`, `PASSWORD` and
+the like, a real PEM private-key header, an AWS key id, and GitHub, OpenAI and Notion tokens.
+Placeholder values (`value`, `...`, `<x>`, `$X`, `{x}`) do not count, so docs that describe
+these patterns are kept.
+
 ## Not built yet
 
-Image OCR or masking, files other than images and `.txt`/`.csv`, the `/질문` answer module (#35), forum channels,
+Image OCR or masking, GitHub issue and review comments, files other than images and `.txt`/`.csv`, the `/질문` answer module (#35), forum channels,
 per-project wiki folders and consumer scoping, thread backfill and thread catch-up, PDF text from Notion
 attachments, Dockerfile, CI/CD.
 

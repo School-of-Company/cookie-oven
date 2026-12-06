@@ -327,6 +327,22 @@ impl Db {
             .optional()?)
     }
 
+    /// Latest `edited_at` among one channel's messages whose `external_id` starts with
+    /// `id_prefix`. Pollers ask the source only for what changed after it.
+    pub fn latest_edited_at(
+        &self,
+        source: &str,
+        channel_id: &str,
+        id_prefix: &str,
+    ) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(edited_at) FROM messages
+             WHERE source = ?1 AND channel_id = ?2 AND substr(external_id, 1, length(?3)) = ?3",
+            params![source, channel_id, id_prefix],
+            |r| r.get(0),
+        )?)
+    }
+
     /// External ids of the non-deleted messages of one source.
     pub fn live_external_ids(&self, source: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
@@ -980,6 +996,33 @@ mod tests {
                 [channel],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn latest_edit_time_per_channel_and_prefix() {
+        let mut db = Db::open_in_memory().unwrap();
+        for (id, ch, at) in [
+            ("o/r#1", "o/r", 10),
+            ("o/r#2", "o/r", 30),
+            ("o/r@abc", "o/r", 50),
+            ("o/x#1", "o/x", 90),
+        ] {
+            db.upsert_message(&Message {
+                source: "github".into(),
+                edited_at: Some(at),
+                ..in_channel(id, ch)
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            db.latest_edited_at("github", "o/r", "o/r#").unwrap(),
+            Some(30)
+        );
+        assert_eq!(
+            db.latest_edited_at("github", "o/r", "o/r@").unwrap(),
+            Some(50)
+        );
+        assert_eq!(db.latest_edited_at("github", "o/y", "o/y#").unwrap(), None);
     }
 
     #[test]
