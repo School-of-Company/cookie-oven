@@ -53,11 +53,13 @@ pub struct FeedFilter {
 }
 
 // A message's project comes from its channel row; a thread uses its parent channel's row.
+// KakaoTalk lines live in the Discord channel they were uploaded to.
 const FROM: &str = "SELECT m.seq, m.source, m.external_id, m.channel_id, m.parent_channel_id,
                            m.channel_name, m.author_name, m.ts, m.edited_at, m.deleted, m.text,
                            m.url, m.batch_id, c.project
                     FROM messages m
-                    LEFT JOIN channels c ON c.source = 'discord'
+                    LEFT JOIN channels c
+                         ON c.source = CASE m.source WHEN 'kakao' THEN 'discord' ELSE m.source END
                          AND c.channel_id = COALESCE(m.parent_channel_id, m.channel_id)";
 
 impl Db {
@@ -306,6 +308,23 @@ mod tests {
             .unwrap();
         assert_eq!(ids[0].project.as_deref(), Some("gwangsan"));
         assert_eq!(ids[1].project.as_deref(), Some("gwangtalfae"));
+    }
+
+    #[test]
+    fn notion_pages_take_the_project_of_their_notion_root() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.allow_channel("notion", "root", "박람회", "config", 1, Some("expo"))
+            .unwrap();
+        db.allow_channel("discord", "root", "same id", "7", 1, Some("other"))
+            .unwrap();
+        db.upsert_message(&Message {
+            source: "notion".into(),
+            ..msg("page-1", "root", 10)
+        })
+        .unwrap();
+        let row = &db.export_after(0, 10, &FeedFilter::default()).unwrap()[0];
+        assert_eq!(row.source_id, "notion:page-1");
+        assert_eq!(row.project.as_deref(), Some("expo"));
     }
 
     #[test]
