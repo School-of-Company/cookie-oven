@@ -364,7 +364,12 @@ pub(crate) async fn target_channel(
             Ok(None)
         }
         None => {
-            reply(ctx, "채널 정보를 가져오지 못했어요").await?;
+            // Almost always: the bot has no View Channel permission there.
+            reply(
+                ctx,
+                "쿠키가 이 채널을 볼 수 없어요. 채널 설정 → 권한에서 쿠키에게 `채널 보기`와 `메시지 기록 보기`를 주세요",
+            )
+            .await?;
             Ok(None)
         }
     }
