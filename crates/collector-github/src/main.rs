@@ -1,5 +1,6 @@
-//! GitHub collector: every 10 minutes, stores issues, pull requests and default-branch commits
-//! of the configured repositories. Changed file paths are stored; diffs never are.
+//! GitHub collector: every 10 minutes, stores issues, pull requests, default-branch commits and
+//! documentation files (root `README*`, `docs/**/*.md`) of the configured repositories.
+//! Changed file paths are stored; diffs and code never are.
 //!
 //!   collector-github          poll every 10 minutes until SIGTERM or Ctrl-C
 //!   collector-github --once   one sweep, then exit
@@ -11,6 +12,7 @@
 mod github;
 mod rules;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -75,6 +77,7 @@ struct Summary {
     stored: usize,
     unchanged: usize,
     failed: usize,
+    removed: usize,
 }
 
 impl Summary {
@@ -88,6 +91,80 @@ impl Summary {
             }
         }
     }
+}
+
+/// Root `README*` and `docs/**/*.md` of the default branch, one record per file (#73).
+/// `doc_shas` (blob sha per stored doc, this process only) avoids refetching unchanged files.
+/// A file gone from the tree, or now secret-looking, becomes a tombstone.
+async fn sweep_docs(
+    api: &GitHub,
+    db: &mut Db,
+    t: &RepoTarget,
+    s: &mut Summary,
+    doc_shas: &mut HashMap<String, String>,
+) -> Result<()> {
+    let Some(files) = api.files(&t.repo).await? else {
+        warn!(repo = %t.repo, "file tree truncated; docs skipped this sweep");
+        return Ok(());
+    };
+    let docs = files
+        .into_iter()
+        .filter(|(path, _, size)| rules::is_doc_path(path) && *size <= rules::MAX_DOC_BYTES)
+        .take(rules::MAX_DOCS);
+    let mut keep = HashSet::new();
+    for (path, sha, _) in docs {
+        let id = rules::doc_id(&t.repo, &path);
+        if doc_shas.get(&id) == Some(&sha) {
+            keep.insert(id);
+            s.unchanged += 1;
+            continue;
+        }
+        let content = match api.blob_text(&t.repo, &sha).await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(id, error = %e, "doc fetch failed");
+                keep.insert(id);
+                s.failed += 1;
+                continue;
+            }
+        };
+        let Some(text) = rules::doc_text(&path, &content) else {
+            info!(id, "doc skipped: secret-looking content");
+            continue;
+        };
+        let record = Message {
+            source: SOURCE.into(),
+            channel_id: t.repo.clone(),
+            channel_name: t.repo.clone(),
+            author_id: String::new(),
+            author_name: String::new(),
+            ts: now(),
+            text: mask_sensitive(&text),
+            url: format!("https://github.com/{}/blob/HEAD/{path}", t.repo),
+            external_id: id.clone(),
+            // None: an unchanged text then stays Unchanged across restarts.
+            edited_at: None,
+            batch_id: None,
+            parent_channel_id: None,
+        };
+        s.count(db.upsert_message(&record), &id);
+        doc_shas.insert(id.clone(), sha);
+        keep.insert(id);
+    }
+    let prefix = format!("{}:", t.repo);
+    let gone: Vec<String> = db
+        .live_external_ids(SOURCE)?
+        .into_iter()
+        .filter(|id| id.starts_with(&prefix) && !keep.contains(id))
+        .collect();
+    // shortcut: a tombstone is never revived, so a doc deleted and re-added under the same path
+    // stays out; give re-added files a new id if that happens often.
+    for id in gone {
+        db.mark_deleted(SOURCE, &t.repo, &id)?;
+        doc_shas.remove(&id);
+        s.removed += 1;
+    }
+    Ok(())
 }
 
 async fn sweep_repo(api: &GitHub, db: &mut Db, t: &RepoTarget, s: &mut Summary) -> Result<()> {
@@ -247,6 +324,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut doc_shas = HashMap::new();
     let mut db = match Db::open(&cfg.db_path) {
         Ok(db) => db,
         Err(e) => {
@@ -285,6 +363,18 @@ async fn main() -> ExitCode {
                 ),
                 // Network, permissions or rate limits: the next sweep retries.
                 Err(e) => warn!(repo = %t.repo, stored = s.stored, "repo sweep failed: {e:#}"),
+            }
+            let mut d = Summary::default();
+            match sweep_docs(&api, &mut db, t, &mut d, &mut doc_shas).await {
+                Ok(()) => info!(
+                    repo = %t.repo,
+                    stored = d.stored,
+                    unchanged = d.unchanged,
+                    removed = d.removed,
+                    failed = d.failed,
+                    "docs sweep done"
+                ),
+                Err(e) => warn!(repo = %t.repo, "docs sweep failed: {e:#}"),
             }
         }
         if once {

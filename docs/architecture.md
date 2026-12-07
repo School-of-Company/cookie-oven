@@ -388,7 +388,13 @@ again each sweep, project = first word of the name, `rules::project_of`), `DATAB
 3. `GET /repos/{repo}/commits?since=<cursor>` (default branch, up to 5000 listed), sorted oldest
    first; up to 300 new commits get `/commits/{sha}` for their paths. A stored commit is never
    fetched again. The commit cursor is the committer date, kept in `edited_at`.
-4. Text: `rules::issue_text` / `rules::commit_text`, at most 200 paths, masked. A body that
+4. Docs (#73): `GET /repos/{repo}` for the default branch, then `git/trees/{branch}?recursive=1`.
+   Root `README*` and `docs/**/*.md(x)` up to 200 KB, at most 300 per repo, are fetched as raw
+   blobs (`rules::is_doc_path`) and stored as `owner/repo:<path>` with `edited_at = NULL`. A
+   blob sha seen earlier in this process is not fetched again. A line `secret_body` flags is replaced with
+   `[줄 생략: ...]`; a file with a private key is skipped whole (key lines are not each flagged). A stored doc that is gone from the tree or now secret is tombstoned; a truncated
+   tree skips docs for that sweep. A tombstoned path that comes back stays deleted (shortcut).
+5. Text: `rules::issue_text` / `rules::commit_text`, at most 200 paths, masked. A body that
    `common::secret::secret_body` flags becomes `[본문 생략: ...]`.
 
 `common::secret::secret_body` is shared with the Notion collector. It flags a `NAME=value` line,
