@@ -16,7 +16,7 @@ pub use db::{
     Attachment, ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, Message,
     StartCheck, StopOutcome, TalkChannel, TalkOutcome, UpsertOutcome,
 };
-pub use export::{FeedAttachment, FeedFilter, FeedRow};
+pub use export::{FeedAttachment, FeedFilter, FeedRow, ProjectCount};
 pub use kakao::{KakaoMessage, parse_kakao};
 pub use mask::mask_sensitive;
 pub use todo::{NewTodo, TodoCandidate, TodoStatus};
