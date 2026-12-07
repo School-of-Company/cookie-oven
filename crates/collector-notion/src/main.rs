@@ -4,7 +4,8 @@
 //!   collector-notion --once          one sweep, then exit
 //!   collector-notion --list-skipped  print what would be skipped and why; writes nothing
 //!
-//! Env: NOTION_TOKEN, NOTION_PROJECTS (`project:<page id or url>,...`), DATABASE_PATH.
+//! Env: NOTION_TOKEN, NOTION_PROJECTS (optional `project:<page id or url>,...`; without it every
+//! top page the integration sees is a project named by its title), DATABASE_PATH.
 
 mod notion;
 mod rules;
@@ -127,6 +128,14 @@ async fn sweep(
     let mut user_names: HashMap<String, String> = HashMap::new();
     let list_only = db.is_none();
     let mut db = db;
+    let auto;
+    let (roots, by) = if roots.is_empty() {
+        auto = rules::auto_roots(&nodes);
+        info!(roots = auto.len(), "project roots found (NOTION_PROJECTS unset)");
+        (auto.as_slice(), "auto")
+    } else {
+        (roots, "NOTION_PROJECTS")
+    };
     if let Some(db) = db.as_deref_mut() {
         for root in roots {
             let name = nodes.get(&root.root_id).map_or("", |n| n.title.as_str());
@@ -137,7 +146,7 @@ async fn sweep(
                 SOURCE,
                 &root.root_id,
                 name,
-                "NOTION_PROJECTS",
+                by,
                 now(),
                 Some(&root.project),
             )?;

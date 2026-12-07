@@ -15,8 +15,9 @@ Run `--list-skipped` after every new root or sharing change, and have a person r
 
 ## Behavior
 
-- Only pages under a `NOTION_PROJECTS` root are collected. Share the integration with those
-  root pages, never with the workspace's top page.
+- With `NOTION_PROJECTS`, only pages under its roots are collected. Without it, every titled
+  page or database with no titled ancestor that the integration sees is a root, and its title is
+  the project. Share the integration only with pages the team may collect.
 - A page whose title, or any ancestor's title, looks secret is skipped with its subtree
   (`.env`, `secret`, `account`, `token`, `계정`, `접속`, `비밀번호`, ...). A page whose body
   holds a `KEY=value` line, a private key or a known token format is not stored.
@@ -35,7 +36,7 @@ Details: `docs/architecture.md` (Notion collector).
 | Key | Required | Note |
 |---|---|---|
 | `NOTION_TOKEN` | yes | Internal integration of the club workspace; capability "read content" only. |
-| `NOTION_PROJECTS` | yes | `<project>:<root page id or url>,...`, e.g. `expo:https://www.notion.so/...`. Use the same project names as Discord `/읽기 시작 프로젝트:`. |
+| `NOTION_PROJECTS` | no | `<project>:<root page id or url>,...`, e.g. `expo:https://www.notion.so/...`. Use the same project names as Discord `/읽기 시작 프로젝트:`. Unset: top pages, named by title. |
 | `DATABASE_PATH` | no | Default `data/cookie.db`. Attachments go next to it in `attachments/`. |
 
 ## Test

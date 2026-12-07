@@ -44,10 +44,19 @@ pub fn parse_repos(raw: &str) -> Result<Vec<RepoTarget>, String> {
             }
         }
     }
-    if out.is_empty() {
-        return Err("GITHUB_REPOS is empty".to_owned());
-    }
     Ok(out)
+}
+
+/// The project of an org repo found without `GITHUB_REPOS`: the first word of its name,
+/// lower-cased, after an org-name prefix. `Expo-Client` → `expo`,
+/// `school-of-company-team-server` → `team`, `cookie-oven` → `cookie`.
+pub fn project_of(name: &str) -> String {
+    let n = name.to_ascii_lowercase();
+    let n = n.strip_prefix("school-of-company-").unwrap_or(&n);
+    n.split(['-', '_', '.'])
+        .find(|w| !w.is_empty())
+        .unwrap_or(n)
+        .to_owned()
 }
 
 /// `owner/name#12` for issues and pull requests (they share numbers).
@@ -149,6 +158,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn projects_from_repo_names() {
+        for (name, want) in [
+            ("Expo-Client", "expo"),
+            ("Gwangju-talent-festival-Server-V2", "gwangju"),
+            ("school-of-company-team-server", "team"),
+            ("cookie-oven", "cookie"),
+            (".github", "github"),
+            ("JoyCenter-client", "joycenter"),
+        ] {
+            assert_eq!(project_of(name), want, "{name}");
+        }
+    }
+
+    #[test]
     fn repos_accept_names_and_urls() {
         let got = parse_repos(
             "expo:School-of-Company/Expo-Client, cookie:https://github.com/School-of-Company/cookie-oven.git",
@@ -157,8 +180,8 @@ mod tests {
         assert_eq!(got[0].repo, "School-of-Company/Expo-Client");
         assert_eq!(got[1].project, "cookie");
         assert_eq!(got[1].repo, "School-of-Company/cookie-oven");
+        assert!(parse_repos("").unwrap().is_empty());
         for bad in [
-            "",
             "expo",
             "expo:noslash",
             ":o/r",
