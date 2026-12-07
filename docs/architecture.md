@@ -271,7 +271,10 @@ threads. A filtered run needs its own `last_seq`. `--ids` is for the source veri
 The DB must have been opened once by the collector (which adds `seq`) before
 `cookie-export` can read it.
 
-`project` is a free string on `channels.project`. `/읽기 시작 프로젝트:<이름>` sets it; without
+`project` is a free string on `channels.project`. Every write of it goes through
+`common::project::canonical`: `config/project-aliases.txt` (`다른 이름 = 프로젝트`) maps a Notion
+top-page title, a repo-derived name or a category name to one shared name (case-insensitive;
+read once per process, so collectors restart after an edit). `/읽기 시작 프로젝트:<이름>` sets it; without
 the option the channel's Discord category name is used, and no category leaves it empty. On an
 already collecting channel the same command changes only the project. Export reads the project
 through the channel row (the parent channel for a thread) at export time, so changing a
