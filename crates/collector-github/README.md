@@ -18,6 +18,9 @@ collector-github          # poll every 10 minutes until SIGTERM / Ctrl-C
 - Issues and PRs: `owner/repo#<number>`. Text is the title, state (`open`, `closed`,
   `merged`), labels, body and, for a PR, its changed file paths. `edited_at` is `updated_at`, so
   an edited issue is stored again.
+- Docs: `owner/repo:<path>` for the root `README*` and `docs/**/*.md(x)` of the default branch,
+  at most 300 files of 200 KB each. A line that looks secret is replaced; a file with a private key is left out whole; a file removed
+  from the branch, or now secret, becomes a tombstone. Code and config files are never stored.
 - Commits: `owner/repo@<sha>`. Text is the message and the changed file paths. A commit is
   stored once.
 - Only what changed since the newest stored item is requested (`since`, from the DB itself).

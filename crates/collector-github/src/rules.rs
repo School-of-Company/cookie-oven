@@ -130,6 +130,40 @@ fn push_files(text: &mut String, files: &[String]) {
     }
 }
 
+/// Documentation files kept per repository: the root `README*` and Markdown under `docs/`.
+/// Code, config and key files never are.
+pub fn is_doc_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let root_readme = !lower.contains('/') && lower.starts_with("readme");
+    let in_docs = lower.starts_with("docs/") && (lower.ends_with(".md") || lower.ends_with(".mdx"));
+    root_readme || in_docs
+}
+
+/// Largest doc file stored; bigger ones are generated or pasted dumps.
+pub const MAX_DOC_BYTES: u64 = 200 * 1024;
+/// Doc files stored per repository.
+pub const MAX_DOCS: usize = 300;
+
+/// `owner/name:path` for documentation files.
+pub fn doc_id(repo: &str, path: &str) -> String {
+    format!("{repo}:{path}")
+}
+
+/// The stored text of a doc file. Docs often show `NAME=value` examples, so a flagged line is
+/// replaced, not the whole file dropped. A private key spans lines a line check cannot see
+/// (only its header is flagged), so a file with one is left out whole: None.
+pub fn doc_text(path: &str, content: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in content.trim().lines() {
+        match secret_body(line) {
+            Some("private key") => return None,
+            Some(reason) => lines.push(format!("[줄 생략: 비밀로 보이는 내용 ({reason})]")),
+            None => lines.push(line.to_owned()),
+        }
+    }
+    Some(format!("# 문서 {path}\n\n{}", lines.join("\n")))
+}
+
 /// Unix seconds to `YYYY-MM-DDTHH:MM:SSZ`, the form of GitHub's `since` parameter.
 pub fn iso_utc(unix: i64) -> String {
     let days = unix.div_euclid(86_400);
@@ -158,6 +192,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn doc_paths_and_secret_docs() {
+        for ok in [
+            "README.md",
+            "readme",
+            "README.ko.md",
+            "docs/api.md",
+            "docs/a/b.mdx",
+        ] {
+            assert!(is_doc_path(ok), "{ok}");
+        }
+        for no in [
+            "src/README.md",
+            "docs/a.json",
+            ".env",
+            "docs",
+            "main.rs",
+            "doc/a.md",
+        ] {
+            assert!(!is_doc_path(no), "{no}");
+        }
+        assert_eq!(
+            doc_text("README.md", " 소개 ").unwrap(),
+            "# 문서 README.md\n\n소개"
+        );
+        let t = doc_text("docs/env.md", "설정\nDB_PASSWORD=hunter2\n끝").unwrap();
+        assert!(!t.contains("hunter2") && t.contains("설정") && t.contains("끝"));
+        assert!(doc_text("docs/k.md", "-----BEGIN RSA PRIVATE KEY-----\nMIIE").is_none());
+    }
+
+    #[test]
     fn projects_from_repo_names() {
         for (name, want) in [
             ("Expo-Client", "expo"),
@@ -181,13 +245,7 @@ mod tests {
         assert_eq!(got[1].project, "cookie");
         assert_eq!(got[1].repo, "School-of-Company/cookie-oven");
         assert!(parse_repos("").unwrap().is_empty());
-        for bad in [
-            "expo",
-            "expo:noslash",
-            ":o/r",
-            "expo:o/r/x",
-            "expo:o/r?x",
-        ] {
+        for bad in ["expo", "expo:noslash", ":o/r", "expo:o/r/x", "expo:o/r?x"] {
             assert!(parse_repos(bad).is_err(), "{bad}");
         }
     }

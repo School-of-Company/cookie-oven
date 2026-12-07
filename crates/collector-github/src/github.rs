@@ -85,6 +85,57 @@ impl GitHub {
         Ok(out)
     }
 
+    /// `(path, blob sha, size)` of every file on the default branch, or None when GitHub
+    /// truncated the tree (then deletions cannot be told apart from missing entries).
+    pub async fn files(&self, repo: &str) -> Result<Option<Vec<(String, String, u64)>>> {
+        let branch = self.get(&format!("/repos/{repo}")).await?["default_branch"]
+            .as_str()
+            .unwrap_or("main")
+            .to_owned();
+        let tree = self
+            .get(&format!("/repos/{repo}/git/trees/{branch}?recursive=1"))
+            .await?;
+        if tree["truncated"] == true {
+            return Ok(None);
+        }
+        Ok(Some(
+            tree["tree"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|e| e["type"] == "blob")
+                        .filter_map(|e| {
+                            Some((
+                                e["path"].as_str()?.to_owned(),
+                                e["sha"].as_str()?.to_owned(),
+                                e["size"].as_u64().unwrap_or(0),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// A blob's raw bytes as text. One try; the next sweep retries a failure.
+    pub async fn blob_text(&self, repo: &str, sha: &str) -> Result<String> {
+        let path = format!("/repos/{repo}/git/blobs/{sha}");
+        let resp = self
+            .http
+            .get(format!("{API}{path}"))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/vnd.github.raw+json")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .send()
+            .await
+            .with_context(|| format!("github {path}"))?;
+        if !resp.status().is_success() {
+            bail!("github {path}: HTTP {}", resp.status());
+        }
+        let bytes = resp.bytes().await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// `owner/name` of the org's repositories this token can read, archived and forks left out.
     pub async fn org_repos(&self, org: &str) -> Result<Vec<String>> {
         Ok(self
