@@ -40,6 +40,16 @@ pub struct FeedAttachment {
     pub text: Option<String>,
 }
 
+/// One row of `Db::project_counts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCount {
+    pub project: Option<String>,
+    pub source: String,
+    pub records: u64,
+    /// Unix seconds of the newest live message.
+    pub newest: Option<i64>,
+}
+
 /// Optional narrowing for `export_after`. A filtered run needs its own `last_seq`.
 #[derive(Debug, Default, Clone)]
 pub struct FeedFilter {
@@ -103,6 +113,54 @@ impl Db {
             out.extend(self.feed_rows(&sql, params![source, external_id])?);
         }
         Ok(out)
+    }
+
+    /// Live messages whose text holds every word of `query` (case-insensitive for ASCII),
+    /// newest first, at most `limit`. Optional `project` narrows by the channel's project.
+    /// shortcut: LIKE scan, fine for tens of thousands of rows; move to FTS5 when it gets slow.
+    pub fn search_feed(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FeedRow>> {
+        let mut sql = format!("{FROM} WHERE m.deleted = 0");
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        for word in query.split_whitespace() {
+            sql.push_str(" AND m.text LIKE ? ESCAPE '\\'");
+            let escaped = word
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            args.push(Box::new(format!("%{escaped}%")));
+        }
+        if let Some(p) = project {
+            sql.push_str(" AND c.project = ?");
+            args.push(Box::new(p.to_owned()));
+        }
+        sql.push_str(" ORDER BY m.ts DESC LIMIT ?");
+        args.push(Box::new(limit as i64));
+        self.feed_rows(
+            &sql,
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+        )
+    }
+
+    /// Live messages per project and source.
+    pub fn project_counts(&self) -> Result<Vec<ProjectCount>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT project, source, count(*), max(ts) FROM ({FROM} WHERE m.deleted = 0)
+             GROUP BY project, source ORDER BY project, source"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProjectCount {
+                project: r.get(0)?,
+                source: r.get(1)?,
+                records: r.get::<_, i64>(2)? as u64,
+                newest: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn feed_rows(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<FeedRow>> {
