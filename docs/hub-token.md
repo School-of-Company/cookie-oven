@@ -6,13 +6,17 @@ A token acts as its owner, with the owner's current rights. Contract: team-serve
 
 ## Account
 
-Issue the tokens from a club-owned Hub account, not a person's account. Tasks the bot creates
-show the token owner as the actor, and the tokens must survive a member leaving.
+The tokens are issued from a member's own Hub account; there is no club account (decided
+2026-12-07). Hub has no bot principal, so a token acts as its owner:
 
-- The account needs WORK rights: onboarding approved and Discord linked. Before that, Hub answers
-  `403 ONBOARDING_REQUIRED` to the token screen and `401 INVALID_TOKEN` to MCP calls.
-- If the account loses WORK rights (suspended, Discord unlinked), every token stops with
-  `401 INVALID_TOKEN`.
+- Hub shows the owner as the actor of tasks the bot creates or changes, marked "에이전트로
+  변경" (`viaAgent`). The bot also ends each description with `쿠키 봇 등록 · 승인: <name>` (or
+  `수정`), the Discord name of the person who clicked, so the real decider is on record.
+- The token sees and writes only what its owner can. Use a member with rights on every
+  project the bot registers into.
+- If the owner leaves or loses WORK rights (suspended, Discord unlinked, onboarding not done),
+  every token stops with `401 INVALID_TOKEN`. The failing card says so; another member issues
+  new tokens (Renewal below).
 
 ## Tokens and env
 
@@ -33,7 +37,7 @@ account, 120 calls per minute per token.
 
 ## Renewal
 
-1. Log in to Hub as the club account. Token settings → new token, same scope, a name with the
+1. Log in to Hub as the token owner (or the member taking over). Token settings → new token, same scope, a name with the
    date (`cookie-write-2027-03`). Copy the `hub_pat_…` value: it is shown once.
 2. On the server, open `.env` and replace `HUB_WRITE_TOKEN` (or `HUB_READ_TOKEN`) and its
    `_EXPIRES` date. Never paste a token in chat, issues, commits or logs.

@@ -133,7 +133,7 @@ fn parse_click(custom_id: &str) -> Option<Click> {
 }
 
 /// The Hub task: no assignee, due date and source in the description.
-fn new_task(t: &TodoCandidate, project_key: &str) -> NewTask {
+fn new_task(t: &TodoCandidate, project_key: &str, approver: &str) -> NewTask {
     NewTask {
         project_key: project_key.to_owned(),
         title: hub_title(&t.title),
@@ -141,6 +141,7 @@ fn new_task(t: &TodoCandidate, project_key: &str) -> NewTask {
             &t.description,
             t.due.as_deref(),
             &t.source_note,
+            &format!("쿠키 봇 등록 · 승인: {approver}"),
         )),
         ..Default::default()
     }
@@ -150,14 +151,29 @@ pub(crate) fn hub_title(title: &str) -> String {
     title.chars().take(HUB_TITLE_MAX).collect()
 }
 
-/// The Hub description: the text, then the due date and the source note.
-pub(crate) fn hub_description(description: &str, due: Option<&str>, note: &str) -> String {
+/// The Hub description: the text, then the due date, the source note and who decided. Hub
+/// shows the token owner as the actor, so the approver is written here.
+pub(crate) fn hub_description(
+    description: &str,
+    due: Option<&str>,
+    note: &str,
+    by: &str,
+) -> String {
     let mut d = description.to_owned();
     if let Some(due) = due {
         d.push_str(&format!("\n\n기한: {due}"));
     }
-    d.push_str(&format!("\n출처: {note}"));
+    d.push_str(&format!("\n출처: {note}\n{by}"));
     d.trim().to_owned()
+}
+
+/// The clicker's server nickname, else display name, else user name.
+pub(crate) fn display_name(c: &ComponentInteraction) -> String {
+    c.member
+        .as_ref()
+        .and_then(|m| m.nick.clone())
+        .or_else(|| c.user.global_name.clone())
+        .unwrap_or_else(|| c.user.name.clone())
 }
 
 pub(crate) fn embed(t: &TodoCandidate, state: &str) -> CreateEmbed {
@@ -433,7 +449,7 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
     };
     edit(ctx, c, &t, &state).await;
     if let Some((hub, key)) = target {
-        let state = register(data, hub, &key, &t).await;
+        let state = register(data, hub, &key, &t, &display_name(c)).await;
         edit(ctx, c, &t, &format!("{state} ({who})")).await;
     }
     true
@@ -460,7 +476,13 @@ pub(crate) async fn followup(ctx: &Context, c: &ComponentInteraction, text: &str
 }
 
 /// approved → registering → registered | failed. Returns the state line to show.
-async fn register(data: &Data, hub: &HubClient, key: &str, t: &TodoCandidate) -> String {
+async fn register(
+    data: &Data,
+    hub: &HubClient,
+    key: &str,
+    t: &TodoCandidate,
+    approver: &str,
+) -> String {
     let started = with_db(data, |db| {
         db.move_todo(
             t.id,
@@ -474,7 +496,7 @@ async fn register(data: &Data, hub: &HubClient, key: &str, t: &TodoCandidate) ->
     if !matches!(started, Some(true)) {
         return "승인됨, 등록 시작 실패: 운영자 확인 필요".into();
     }
-    match hub.create_task(&new_task(t, key)).await {
+    match hub.create_task(&new_task(t, key, approver)).await {
         Ok(out) => {
             // Hub shows the id when a task has no key (`label` in the server's MCP code).
             let task = &out.structured["task"];
@@ -572,11 +594,12 @@ mod tests {
             channel_id: None,
             message_id: None,
         };
-        let n = new_task(&t, "EXPO");
+        let n = new_task(&t, "EXPO", "홍길동");
         assert_eq!(n.project_key, "EXPO");
         assert_eq!(n.title.chars().count(), HUB_TITLE_MAX);
         let d = n.description.unwrap();
         assert!(d.contains("기한: 2026-12-20") && d.contains("notes/decision/a.md"));
+        assert!(d.ends_with("쿠키 봇 등록 · 승인: 홍길동"));
         assert!(n.assignee_ids.is_empty());
     }
 }
