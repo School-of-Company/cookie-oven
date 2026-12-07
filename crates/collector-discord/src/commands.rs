@@ -87,7 +87,10 @@ async fn start(
                     lock(&ctx.data().db).set_channel_project(SOURCE, &id, p)?;
                     info!(channel_id = id, "channel project changed");
                     audit(ctx, "프로젝트 변경", Some(&id));
-                    format!("<#{id}>은 이미 수집 중이에요. 프로젝트를 `{p}`(으)로 바꿨어요")
+                    format!(
+                        "<#{id}>은 이미 수집 중이에요. 프로젝트를 `{}`(으)로 바꿨어요",
+                        common::project::canonical(p)
+                    )
                 }
                 None => format!("<#{id}>은 이미 수집 중이에요"),
             };
@@ -128,7 +131,10 @@ async fn start(
     )?;
     info!(channel_id = id, "channel allowed");
     audit(ctx, "수집 시작", Some(&id));
-    let label = project.map_or_else(|| "없음".to_owned(), |p| format!("`{p}`"));
+    let label = project.map_or_else(
+        || "없음".to_owned(),
+        |p| format!("`{}`", common::project::canonical(&p)),
+    );
     reply(ctx, format!("<#{id}> 수집을 시작했어요. 프로젝트: {label}")).await
 }
 
