@@ -35,6 +35,8 @@ and answers are never stored or logged. `/질문` needs the thread permissions (
 - On start, each collecting channel is caught up from `channels.cursor` (at most 5000 per run).
 - Attachments: images are kept under `data/attachments/`; `.txt`/`.csv` are parsed as
   KakaoTalk exports or kept as masked text; the bot replies with a per-file report.
+- To-do candidates (#32) are posted to `TODO_CHANNEL_ID` with 승인/거절 buttons; only an
+  approved one goes to Hub `create_task`. A run stopped mid-registration is reported, not retried.
 - Logs carry ids and counts, never message text.
 
 Details: `docs/architecture.md` (Message flow, Bot runtime, Slash commands, Operations).
@@ -47,6 +49,9 @@ Details: `docs/architecture.md` (Message flow, Bot runtime, Slash commands, Oper
 | `DATABASE_PATH` | no | Default `data/cookie.db`. |
 | `DEV_GUILD_ID` | no | Registers commands in this guild only (instant). Without it: global. |
 | `ADMIN_USER_IDS` | no | Parsed but unused. |
+| `TODO_CHANNEL_ID` | no | To-do review channel. Unset: to-do approval off. |
+| `HUB_PROJECTS` | no | `project:HUBKEY,...`, cookie project → Hub project key. |
+| `HUB_BASE_URL`, `HUB_READ_TOKEN`, `HUB_WRITE_TOKEN` | no | Hub client (`crates/hub-client`). Approval needs the write token. |
 
 Invite permissions: `docs/architecture.md` (Bot permissions).
 

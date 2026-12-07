@@ -23,6 +23,8 @@ use crate::store::{self, SOURCE, lock};
 pub struct Data {
     pub db: Arc<Mutex<Db>>,
     pub attachments_dir: std::path::PathBuf,
+    /// To-do approval; None when `TODO_CHANNEL_ID` is unset.
+    pub todo: Option<Arc<crate::todo::Todo>>,
 }
 
 pub type Error = anyhow::Error;
