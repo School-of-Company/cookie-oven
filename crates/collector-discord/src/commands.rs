@@ -378,14 +378,16 @@ pub(crate) fn audit(ctx: Ctx<'_>, action: &str, channel_id: Option<&str>) {
     }
 }
 
-/// 봇 가동 시간, 채널별 마지막 메시지 시각, DB 크기를 보여줘요
+/// 봇 가동 시간, DB 크기, Hub 토큰 만료일, 채널별 마지막 메시지 시각을 보여줘요
 #[poise::command(slash_command, rename = "점검", guild_only, ephemeral)]
 async fn check(ctx: Ctx<'_>) -> Result<(), Error> {
     let (rows, size) = {
         let db = lock(&ctx.data().db);
         (db.channel_overview(SOURCE)?, db.size_bytes()?)
     };
-    reply(ctx, check_text(ctx.data().started_at, now(), size, &rows)).await
+    let mut lines = crate::hub_token::status_lines(&ctx.data().todo.tokens, now());
+    lines.push(check_text(ctx.data().started_at, now(), size, &rows));
+    reply(ctx, cap(lines.join("\n"))).await
 }
 
 pub fn check_text(started: i64, now: i64, size: i64, rows: &[ChannelOverview]) -> String {

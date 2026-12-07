@@ -1,4 +1,5 @@
 mod commands;
+mod hub_token;
 mod store;
 mod talk;
 mod todo;

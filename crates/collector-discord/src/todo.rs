@@ -36,6 +36,8 @@ const HUB_TITLE_MAX: usize = 200;
 
 pub struct Todo {
     hub: Option<HubClient>,
+    /// Hub token expiry dates from env (#33).
+    pub(crate) tokens: Vec<crate::hub_token::TokenExpiry>,
     /// cookie project → Hub project key, for names that differ. Others match by name.
     projects: HashMap<String, String>,
     started: AtomicBool,
@@ -50,6 +52,7 @@ impl Todo {
         let projects = parse_projects(&get("HUB_PROJECTS").unwrap_or_default());
         Arc::new(Self {
             hub,
+            tokens: crate::hub_token::from_env(),
             projects,
             started: AtomicBool::new(false),
         })
@@ -76,7 +79,9 @@ impl Todo {
             .await
             .map_err(|e| {
                 warn!(error = %e, "hub list_projects failed");
-                "Hub 프로젝트 목록을 읽지 못했습니다. 잠시 뒤 다시 눌러 주세요.".to_owned()
+                crate::hub_token::auth_hint(&e)
+                    .unwrap_or("Hub 프로젝트 목록을 읽지 못했습니다. 잠시 뒤 다시 눌러 주세요.")
+                    .to_owned()
             })?;
         match_project(&listed.structured, project).map(|k| (hub, k)).ok_or_else(|| {
             format!(
@@ -128,7 +133,7 @@ fn parse_click(custom_id: &str) -> Option<Click> {
 }
 
 /// The Hub task: no assignee, due date and source in the description.
-fn new_task(t: &TodoCandidate, project_key: &str) -> NewTask {
+fn new_task(t: &TodoCandidate, project_key: &str, approver: &str) -> NewTask {
     NewTask {
         project_key: project_key.to_owned(),
         title: hub_title(&t.title),
@@ -136,6 +141,7 @@ fn new_task(t: &TodoCandidate, project_key: &str) -> NewTask {
             &t.description,
             t.due.as_deref(),
             &t.source_note,
+            &format!("쿠키 봇 등록 · 승인: {approver}"),
         )),
         ..Default::default()
     }
@@ -145,14 +151,29 @@ pub(crate) fn hub_title(title: &str) -> String {
     title.chars().take(HUB_TITLE_MAX).collect()
 }
 
-/// The Hub description: the text, then the due date and the source note.
-pub(crate) fn hub_description(description: &str, due: Option<&str>, note: &str) -> String {
+/// The Hub description: the text, then the due date, the source note and who decided. Hub
+/// shows the token owner as the actor, so the approver is written here.
+pub(crate) fn hub_description(
+    description: &str,
+    due: Option<&str>,
+    note: &str,
+    by: &str,
+) -> String {
     let mut d = description.to_owned();
     if let Some(due) = due {
         d.push_str(&format!("\n\n기한: {due}"));
     }
-    d.push_str(&format!("\n출처: {note}"));
+    d.push_str(&format!("\n출처: {note}\n{by}"));
     d.trim().to_owned()
+}
+
+/// The clicker's server nickname, else display name, else user name.
+pub(crate) fn display_name(c: &ComponentInteraction) -> String {
+    c.member
+        .as_ref()
+        .and_then(|m| m.nick.clone())
+        .or_else(|| c.user.global_name.clone())
+        .unwrap_or_else(|| c.user.name.clone())
 }
 
 pub(crate) fn embed(t: &TodoCandidate, state: &str) -> CreateEmbed {
@@ -249,8 +270,19 @@ pub fn start(data: &Data, ctx: &Context) {
     let (data, ctx) = (data.clone(), ctx.clone());
     tokio::spawn(async move {
         let mut reported = false;
+        let mut alerted_day = None;
         loop {
             if let Some(ch) = channel(&data) {
+                // Token expiry, once per KST day.
+                let day = (now() + 9 * 3600).div_euclid(86_400);
+                if alerted_day != Some(day) {
+                    alerted_day = Some(day);
+                    for text in crate::hub_token::alerts(&todo.tokens, now()) {
+                        if let Err(e) = ch.say(&ctx.http, text).await {
+                            warn!(error = %e, "token expiry notice failed");
+                        }
+                    }
+                }
                 if !reported {
                     report_stuck(&data, ch, &ctx).await;
                     reported = true;
@@ -417,7 +449,7 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
     };
     edit(ctx, c, &t, &state).await;
     if let Some((hub, key)) = target {
-        let state = register(data, hub, &key, &t).await;
+        let state = register(data, hub, &key, &t, &display_name(c)).await;
         edit(ctx, c, &t, &format!("{state} ({who})")).await;
     }
     true
@@ -444,7 +476,13 @@ pub(crate) async fn followup(ctx: &Context, c: &ComponentInteraction, text: &str
 }
 
 /// approved → registering → registered | failed. Returns the state line to show.
-async fn register(data: &Data, hub: &HubClient, key: &str, t: &TodoCandidate) -> String {
+async fn register(
+    data: &Data,
+    hub: &HubClient,
+    key: &str,
+    t: &TodoCandidate,
+    approver: &str,
+) -> String {
     let started = with_db(data, |db| {
         db.move_todo(
             t.id,
@@ -458,7 +496,7 @@ async fn register(data: &Data, hub: &HubClient, key: &str, t: &TodoCandidate) ->
     if !matches!(started, Some(true)) {
         return "승인됨, 등록 시작 실패: 운영자 확인 필요".into();
     }
-    match hub.create_task(&new_task(t, key)).await {
+    match hub.create_task(&new_task(t, key, approver)).await {
         Ok(out) => {
             // Hub shows the id when a task has no key (`label` in the server's MCP code).
             let task = &out.structured["task"];
@@ -495,7 +533,11 @@ async fn register(data: &Data, hub: &HubClient, key: &str, t: &TodoCandidate) ->
                     now(),
                 )
             });
-            "Hub 등록 실패: Hub에 생겼는지 확인 후 직접 등록해 주세요".into()
+            match crate::hub_token::auth_hint(&e) {
+                // Refused at the door: nothing was created.
+                Some(hint) => format!("Hub 등록 안 됨: {hint}"),
+                None => "Hub 등록 실패: Hub에 생겼는지 확인 후 직접 등록해 주세요".into(),
+            }
         }
     }
 }
@@ -552,11 +594,12 @@ mod tests {
             channel_id: None,
             message_id: None,
         };
-        let n = new_task(&t, "EXPO");
+        let n = new_task(&t, "EXPO", "홍길동");
         assert_eq!(n.project_key, "EXPO");
         assert_eq!(n.title.chars().count(), HUB_TITLE_MAX);
         let d = n.description.unwrap();
         assert!(d.contains("기한: 2026-12-20") && d.contains("notes/decision/a.md"));
+        assert!(d.ends_with("쿠키 봇 등록 · 승인: 홍길동"));
         assert!(n.assignee_ids.is_empty());
     }
 }

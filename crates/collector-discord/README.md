@@ -18,7 +18,7 @@ In Discord:
 | `/읽기 상태` | Collecting and stopped channels, counts, project. No message text. |
 | `/읽기 과거 [건수] [채널]` | Backfill, newest first, default 1000, max 50000. Re-runs add nothing. |
 | `/읽기 삭제 [채널]` | Only a stopped channel. Confirm button, 30 s. Tombstones its messages and removes its files. |
-| `/읽기 점검` | Uptime, DB size, newest message time per collecting channel. No message text. |
+| `/읽기 점검` | Uptime, DB size, Hub token expiry, newest message time per collecting channel. No message text. |
 | `/읽기 이력` | Last 20 settings changes: who, what, which channel. |
 | `/투두 등록` | This channel becomes the to-do approval channel (one at most). A collecting channel is refused. Keep it private. |
 | `/투두 해제` | Clears it; new candidates wait until a channel is set again. |
@@ -57,6 +57,7 @@ Details: `docs/architecture.md` (Message flow, Bot runtime, Slash commands, Oper
 | `ADMIN_USER_IDS` | no | Parsed but unused. |
 | `HUB_PROJECTS` | no | `project:HUBKEY,...`. Only for names that differ: otherwise the Hub project whose key or name equals the cookie project is used. |
 | `HUB_BASE_URL`, `HUB_READ_TOKEN`, `HUB_WRITE_TOKEN` | no | Hub client (`crates/hub-client`). Approval needs the write token. |
+| `HUB_READ_TOKEN_EXPIRES`, `HUB_WRITE_TOKEN_EXPIRES` | no | `YYYY-MM-DD` from the issue screen. The bot warns in the to-do channel from 14 days before, once a day; `/읽기 점검` shows them. Renewal: `docs/hub-token.md`. |
 
 Invite permissions: `docs/architecture.md` (Bot permissions).
 

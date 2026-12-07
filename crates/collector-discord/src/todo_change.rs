@@ -13,7 +13,7 @@ use serenity::all::{
 use tracing::{info, warn};
 
 use crate::commands::{Data, now};
-use crate::todo::{channel, followup, hub_description, hub_title, with_db};
+use crate::todo::{channel, display_name, followup, hub_description, hub_title, with_db};
 
 const PREFIX: &str = "todochg:";
 
@@ -249,13 +249,21 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
     let args = serde_json::json!({
         "key": t.hub_task_key,
         "title": hub_title(&change.title),
-        "description": hub_description(&change.description, change.due.as_deref(), &t.source_note),
+        "description": hub_description(
+            &change.description,
+            change.due.as_deref(),
+            &t.source_note,
+            &format!("쿠키 봇 수정 · 승인: {}", display_name(c)),
+        ),
     });
     let (to, state) = match hub.call(Scope::Write, "update_task", args).await {
         Ok(_) => (ChangeStatus::Applied, "Hub 작업 수정 완료"),
         Err(e) => {
             // The call may still have landed (timeout): failed, and a person checks.
             warn!(id, error = %e, "hub update_task failed");
+            if let Some(hint) = crate::hub_token::auth_hint(&e) {
+                followup(ctx, c, hint).await;
+            }
             (
                 ChangeStatus::Failed,
                 "수정 실패: Hub에서 직접 확인하고 고쳐 주세요",
