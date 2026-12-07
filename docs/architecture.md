@@ -22,6 +22,7 @@ write to Hub needs human approval.
 | `crates/common` | library | Config, SQLite store, masking, KakaoTalk parser, wiki feed (`cookie-export`). No Discord or Notion types. |
 | `crates/collector-discord` | binary | Long-running Discord gateway bot. Thin shell over `common`. |
 | `crates/collector-notion` | binary | Polls Notion every 10 minutes for the configured project roots. |
+| `crates/wiki-publish` | binary | Pushes the wiki's new commits to GitHub after each generator run; never forces. |
 | `crates/hub-client` | library | Hub MCP client (`team-server` `POST /mcp`) with separate read and write tokens. |
 | `crates/collector-github` | binary | Polls GitHub every 10 minutes for issues, PRs and commits of the configured repositories. |
 
