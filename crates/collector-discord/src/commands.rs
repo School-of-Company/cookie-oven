@@ -25,8 +25,8 @@ pub struct Data {
     pub attachments_dir: std::path::PathBuf,
     /// Process start (unix seconds), for `/읽기 점검`.
     pub started_at: i64,
-    /// To-do approval; None when `TODO_CHANNEL_ID` is unset.
-    pub todo: Option<Arc<crate::todo::Todo>>,
+    /// To-do approval (Hub client and project overrides).
+    pub todo: Arc<crate::todo::Todo>,
 }
 
 pub type Error = anyhow::Error;
@@ -41,6 +41,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
         crate::talk::talk(),
         crate::talk::ask(),
         crate::talk::help(),
+        crate::todo::todo_cmd(),
     ]
 }
 
