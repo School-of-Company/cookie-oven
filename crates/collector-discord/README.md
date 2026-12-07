@@ -20,6 +20,8 @@ In Discord:
 | `/읽기 삭제 [채널]` | Only a stopped channel. Confirm button, 30 s. Tombstones its messages and removes its files. |
 | `/읽기 점검` | Uptime, DB size, newest message time per collecting channel. No message text. |
 | `/읽기 이력` | Last 20 settings changes: who, what, which channel. |
+| `/투두 등록` | This channel becomes the to-do approval channel (one at most). A collecting channel is refused. Keep it private. |
+| `/투두 해제` | Clears it; new candidates wait until a channel is set again. |
 
 | `/대화 등록 [채널]` | Makes the channel a question room ("질문 방") and posts a how-to card. Collecting channels are refused. |
 | `/대화 해제 [채널]`, `/대화 목록` | Removes a question room; lists them. |
@@ -37,7 +39,7 @@ and answers are never stored or logged. `/질문` needs the thread permissions (
 - On start, each collecting channel is caught up from `channels.cursor` (at most 5000 per run).
 - Attachments: images are kept under `data/attachments/`; `.txt`/`.csv` are parsed as
   KakaoTalk exports or kept as masked text; the bot replies with a per-file report.
-- To-do candidates (#32) are posted to `TODO_CHANNEL_ID` with 승인/거절 buttons; only an
+- To-do candidates (#32) are posted to the channel set with `/투두 등록` with 승인/거절 buttons; only an
   approved one goes to Hub `create_task`. A run stopped mid-registration is reported, not retried.
 - Logs carry ids and counts, never message text.
 
@@ -51,7 +53,6 @@ Details: `docs/architecture.md` (Message flow, Bot runtime, Slash commands, Oper
 | `DATABASE_PATH` | no | Default `data/cookie.db`. |
 | `DEV_GUILD_ID` | no | Registers commands in this guild only (instant). Without it: global. |
 | `ADMIN_USER_IDS` | no | Parsed but unused. |
-| `TODO_CHANNEL_ID` | no | To-do review channel. Unset: to-do approval off. |
 | `HUB_PROJECTS` | no | `project:HUBKEY,...`. Only for names that differ: otherwise the Hub project whose key or name equals the cookie project is used. |
 | `HUB_BASE_URL`, `HUB_READ_TOKEN`, `HUB_WRITE_TOKEN` | no | Hub client (`crates/hub-client`). Approval needs the write token. |
 

@@ -395,7 +395,8 @@ these patterns are kept.
 ## To-do approval (`crates/common/src/todo.rs`, `crates/collector-discord/src/todo.rs`)
 
 `todo_candidates` holds drafts from the wiki (#36 writes them with `Db::add_todo_candidate`;
-`UNIQUE(source_note, title)` drops duplicates). The bot posts each new one to `TODO_CHANNEL_ID`
+`UNIQUE(source_note, title)` drops duplicates). The bot posts each new one to the channel set with `/투두 등록`
+(`todo_settings`, one row; none means approval is off)
 with 승인/거절 buttons. States: `candidate → approved → registering → registered | failed`, or
 `candidate → rejected`. Each move is one conditional UPDATE (`Db::move_todo`), so a second click
 loses. A click is acknowledged at once; then, before approving, the bot checks the Hub write

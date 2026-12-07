@@ -1,4 +1,5 @@
-//! To-do approval (#32): candidates from the wiki are posted to one review channel with
+//! To-do approval (#32): candidates from the wiki are posted to the channel set with
+//! `/투두 등록` (none: approval is off), with
 //! 승인/거절 buttons. Only an approved candidate is sent to Hub `create_task`; nothing else
 //! registers. A run that stopped mid-registration is reported, never retried.
 //!
@@ -6,7 +7,7 @@
 //! (case-insensitive, from `list_projects`); `HUB_PROJECTS` (`project:HUBKEY,...`) overrides
 //! names that differ.
 //!
-//! Env: `TODO_CHANNEL_ID` (feature off when unset), `HUB_PROJECTS` (optional), and the
+//! Env: `HUB_PROJECTS` (optional) and the
 //! hub-client vars (`HUB_BASE_URL`, `HUB_READ_TOKEN`, `HUB_WRITE_TOKEN`).
 //! Logs carry candidate ids and counts, never titles or descriptions.
 
@@ -24,7 +25,8 @@ use serenity::all::{
 };
 use tracing::{info, warn};
 
-use crate::commands::{Data, now};
+use crate::commands::{Ctx, Data, Error, audit, now, reply as reply_cmd};
+use crate::store::{SOURCE, lock};
 
 const POLL: Duration = Duration::from_secs(60);
 const PREFIX: &str = "todo:";
@@ -32,7 +34,6 @@ const PREFIX: &str = "todo:";
 const HUB_TITLE_MAX: usize = 200;
 
 pub struct Todo {
-    channel: ChannelId,
     hub: Option<HubClient>,
     /// cookie project → Hub project key, for names that differ. Others match by name.
     projects: HashMap<String, String>,
@@ -40,26 +41,17 @@ pub struct Todo {
 }
 
 impl Todo {
-    /// None when `TODO_CHANNEL_ID` is unset. Bad values are logged by key name, never value.
-    pub fn from_env() -> Option<Arc<Self>> {
+    pub fn from_env() -> Arc<Self> {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let channel = match get("TODO_CHANNEL_ID")?.trim().parse::<u64>() {
-            Ok(id) if id != 0 => ChannelId::new(id),
-            _ => {
-                warn!("TODO_CHANNEL_ID is not a channel id; to-do approval off");
-                return None;
-            }
-        };
         let hub = HubClient::from_env()
             .inspect_err(|e| warn!("hub client unavailable; approvals cannot register: {e}"))
             .ok();
         let projects = parse_projects(&get("HUB_PROJECTS").unwrap_or_default());
-        Some(Arc::new(Self {
-            channel,
+        Arc::new(Self {
             hub,
             projects,
             started: AtomicBool::new(false),
-        }))
+        })
     }
 
     /// The Hub client and project key for `project`, or why an approval cannot register.
@@ -172,24 +164,79 @@ fn buttons(id: i64) -> Vec<CreateActionRow> {
     ])]
 }
 
+/// 투두 후보 승인 채널을 관리해요
+#[poise::command(
+    slash_command,
+    rename = "투두",
+    guild_only,
+    subcommands("set_channel", "clear_channel"),
+    subcommand_required
+)]
+pub async fn todo_cmd(_: Ctx<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// 이 채널을 투두 승인 채널로 정해요 (비공개 채널을 권장해요)
+#[poise::command(slash_command, rename = "등록", guild_only, ephemeral)]
+async fn set_channel(ctx: Ctx<'_>) -> Result<(), Error> {
+    let id = ctx.channel_id().to_string();
+    let collecting = lock(&ctx.data().db).is_collecting(SOURCE, &id)?;
+    if collecting {
+        return reply_cmd(ctx, "수집 중인 채널은 투두 승인 채널이 될 수 없어요").await;
+    }
+    lock(&ctx.data().db).set_todo_channel(Some(&id))?;
+    info!(channel_id = id, "todo channel set");
+    audit(ctx, "투두 채널 등록", Some(&id));
+    reply_cmd(
+        ctx,
+        format!("<#{id}>을 투두 승인 채널로 정했어요. 새 후보가 1분 안에 여기 올라와요. 채널을 볼 수 있는 사람은 누구나 승인할 수 있어요."),
+    )
+    .await
+}
+
+/// 투두 승인 채널 지정을 풀어요 (승인이 꺼져요)
+#[poise::command(slash_command, rename = "해제", guild_only, ephemeral)]
+async fn clear_channel(ctx: Ctx<'_>) -> Result<(), Error> {
+    lock(&ctx.data().db).set_todo_channel(None)?;
+    info!("todo channel cleared");
+    audit(ctx, "투두 채널 해제", None);
+    reply_cmd(
+        ctx,
+        "투두 승인 채널을 해제했어요. 새 후보는 다시 등록할 때까지 올라오지 않아요.",
+    )
+    .await
+}
+
 /// Runs `f` on the database. Any lock or query error is None; the guard never outlives this.
 fn with_db<T>(data: &Data, f: impl FnOnce(&common::Db) -> anyhow::Result<T>) -> Option<T> {
     data.db.lock().ok().and_then(|db| f(&db).ok())
 }
 
+/// The approval channel from `/투두 등록`, if set.
+fn channel(data: &Data) -> Option<ChannelId> {
+    with_db(data, |db| db.todo_channel())
+        .flatten()
+        .and_then(|c| c.parse().ok())
+        .map(ChannelId::new)
+}
+
 /// Starts the poster once per process (ready fires again after reconnects).
 pub fn start(data: &Data, ctx: &Context) {
-    let Some(todo) = data.todo.clone() else {
-        return;
-    };
+    let todo = data.todo.clone();
     if todo.started.swap(true, Ordering::SeqCst) {
         return;
     }
     let (data, ctx) = (data.clone(), ctx.clone());
     tokio::spawn(async move {
-        report_stuck(&data, &todo, &ctx).await;
+        let mut reported = false;
         loop {
-            post_new(&data, &todo, &ctx).await;
+            if let Some(ch) = channel(&data) {
+                if !reported {
+                    report_stuck(&data, ch, &ctx).await;
+                    reported = true;
+                }
+                post_new(&data, ch, &ctx).await;
+            }
             tokio::time::sleep(POLL).await;
         }
     });
@@ -197,7 +244,7 @@ pub fn start(data: &Data, ctx: &Context) {
 
 /// Rows left approved or registering by an earlier run. The Hub call may have landed, so a
 /// person checks Hub; nothing retries.
-async fn report_stuck(data: &Data, todo: &Todo, ctx: &Context) {
+async fn report_stuck(data: &Data, channel: ChannelId, ctx: &Context) {
     let stuck = match with_db(data, |db| db.stuck_todo_candidates()) {
         Some(s) => s,
         _ => return warn!("stuck to-do lookup failed"),
@@ -214,12 +261,12 @@ async fn report_stuck(data: &Data, todo: &Todo, ctx: &Context) {
         "⚠️ 등록 도중 멈춘 투두 후보가 있습니다: {}\nHub에 이미 생겼는지 확인해 주세요. 자동으로 다시 등록하지 않습니다.",
         ids.join(", ")
     );
-    if let Err(e) = todo.channel.say(&ctx.http, text).await {
+    if let Err(e) = channel.say(&ctx.http, text).await {
         warn!(error = %e, "stuck to-do notice failed");
     }
 }
 
-async fn post_new(data: &Data, todo: &Todo, ctx: &Context) {
+async fn post_new(data: &Data, channel: ChannelId, ctx: &Context) {
     let new = match with_db(data, |db| db.unposted_todo_candidates()) {
         Some(n) => n,
         _ => return warn!("to-do candidate lookup failed"),
@@ -228,10 +275,10 @@ async fn post_new(data: &Data, todo: &Todo, ctx: &Context) {
         let msg = CreateMessage::new()
             .embed(embed(&t, "승인 대기"))
             .components(buttons(t.id));
-        match todo.channel.send_message(&ctx.http, msg).await {
+        match channel.send_message(&ctx.http, msg).await {
             Ok(m) => {
                 let saved = with_db(data, |db| {
-                    db.set_todo_posted(t.id, &todo.channel.to_string(), &m.id.to_string())
+                    db.set_todo_posted(t.id, &channel.to_string(), &m.id.to_string())
                 });
                 if !matches!(saved, Some(())) {
                     warn!(id = t.id, "to-do posted but not marked; it may post again");
@@ -259,12 +306,9 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
     let Some(click) = parse_click(&c.data.custom_id) else {
         return false;
     };
-    let Some(todo) = data.todo.clone() else {
-        reply(ctx, c, "투두 승인이 꺼져 있습니다.").await;
-        return true;
-    };
-    if c.channel_id != todo.channel {
-        reply(ctx, c, "투두 승인 채널에서만 누를 수 있습니다.").await;
+    let todo = data.todo.clone();
+    if channel(data) != Some(c.channel_id) {
+        reply(ctx, c, "지금 투두 승인 채널에서만 누를 수 있습니다.").await;
         return true;
     }
     // Answer within Discord's 3 seconds; the Hub calls come after.

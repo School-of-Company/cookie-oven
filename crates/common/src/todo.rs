@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS todo_candidates (
     updated_at   INTEGER NOT NULL,
     UNIQUE (source_note, title)
 );
+CREATE TABLE IF NOT EXISTS todo_settings (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    channel_id TEXT NOT NULL
+);
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,31 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<TodoCandidate> {
 }
 
 impl Db {
+    /// The channel where candidates are posted (`/투두 등록`). None: approval is off.
+    pub fn todo_channel(&self) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT channel_id FROM todo_settings WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets (Some) or clears (None) the approval channel. There is one at most.
+    pub fn set_todo_channel(&self, channel_id: Option<&str>) -> Result<()> {
+        match channel_id {
+            Some(c) => self.conn.execute(
+                "INSERT INTO todo_settings (id, channel_id) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET channel_id = excluded.channel_id",
+                [c],
+            )?,
+            None => self.conn.execute("DELETE FROM todo_settings", [])?,
+        };
+        Ok(())
+    }
+
     /// Stores a candidate. Returns false when the same note already gave the same title.
     pub fn add_todo_candidate(&self, t: &NewTodo, at: i64) -> Result<bool> {
         let n = self.conn.execute(
@@ -191,6 +220,17 @@ mod tests {
             due: Some("2026-12-20".into()),
             source_note: "notes/decision/a.md".into(),
         }
+    }
+
+    #[test]
+    fn one_approval_channel() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.todo_channel().unwrap(), None);
+        db.set_todo_channel(Some("1")).unwrap();
+        db.set_todo_channel(Some("2")).unwrap();
+        assert_eq!(db.todo_channel().unwrap().as_deref(), Some("2"));
+        db.set_todo_channel(None).unwrap();
+        assert_eq!(db.todo_channel().unwrap(), None);
     }
 
     #[test]
