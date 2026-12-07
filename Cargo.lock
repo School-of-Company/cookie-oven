@@ -199,6 +199,7 @@ dependencies = [
  "common",
  "hub-client",
  "poise",
+ "serde_json",
  "serenity",
  "tokio",
  "tracing",

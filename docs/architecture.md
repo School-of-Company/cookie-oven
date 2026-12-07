@@ -398,8 +398,10 @@ these patterns are kept.
 `UNIQUE(source_note, title)` drops duplicates). The bot posts each new one to `TODO_CHANNEL_ID`
 with 승인/거절 buttons. States: `candidate → approved → registering → registered | failed`, or
 `candidate → rejected`. Each move is one conditional UPDATE (`Db::move_todo`), so a second click
-loses. Before approving, the bot checks the Hub write token and the `HUB_PROJECTS` key, so an
-approval never stalls for missing config. `registering` is written right before `create_task`.
+loses. A click is acknowledged at once; then, before approving, the bot checks the Hub write
+token and finds the Hub project: `HUB_PROJECTS` if it names the cookie project, else the one
+project from `list_projects` whose key, then name, equals it (case-insensitive). If none
+matches, the clicker is told and nothing moves, so an approval never stalls for missing config. `registering` is written right before `create_task`.
 The task has no assignee; the due date and source note go into the description. Rows left
 `approved` or `registering` at start, and `failed` rows, are never retried: the call may have
 landed, so the bot posts a notice and a person checks Hub. Anyone who can see the channel can

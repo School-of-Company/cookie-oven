@@ -52,7 +52,7 @@ Details: `docs/architecture.md` (Message flow, Bot runtime, Slash commands, Oper
 | `DEV_GUILD_ID` | no | Registers commands in this guild only (instant). Without it: global. |
 | `ADMIN_USER_IDS` | no | Parsed but unused. |
 | `TODO_CHANNEL_ID` | no | To-do review channel. Unset: to-do approval off. |
-| `HUB_PROJECTS` | no | `project:HUBKEY,...`, cookie project → Hub project key. |
+| `HUB_PROJECTS` | no | `project:HUBKEY,...`. Only for names that differ: otherwise the Hub project whose key or name equals the cookie project is used. |
 | `HUB_BASE_URL`, `HUB_READ_TOKEN`, `HUB_WRITE_TOKEN` | no | Hub client (`crates/hub-client`). Approval needs the write token. |
 
 Invite permissions: `docs/architecture.md` (Bot permissions).
