@@ -256,6 +256,9 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
         Err(e) => {
             // The call may still have landed (timeout): failed, and a person checks.
             warn!(id, error = %e, "hub update_task failed");
+            if let Some(hint) = crate::hub_token::auth_hint(&e) {
+                followup(ctx, c, hint).await;
+            }
             (
                 ChangeStatus::Failed,
                 "수정 실패: Hub에서 직접 확인하고 고쳐 주세요",

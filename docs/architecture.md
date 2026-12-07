@@ -408,6 +408,8 @@ The task has no assignee; the due date and source note go into the description. 
 landed, so the bot posts a notice and a person checks Hub. Anyone who can see the channel can
 click; keep it private.
 
+Hub tokens: account, expiry warnings and renewal are in `docs/hub-token.md`.
+
 ### Requirement changes (`crates/common/src/todo_judgment.rs`, `crates/collector-discord/src/todo_change.rs`)
 
 When a note changes, the generator (#36) judges each item against the note's existing

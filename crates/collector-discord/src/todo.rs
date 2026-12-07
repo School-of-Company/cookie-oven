@@ -36,6 +36,8 @@ const HUB_TITLE_MAX: usize = 200;
 
 pub struct Todo {
     hub: Option<HubClient>,
+    /// Hub token expiry dates from env (#33).
+    pub(crate) tokens: Vec<crate::hub_token::TokenExpiry>,
     /// cookie project → Hub project key, for names that differ. Others match by name.
     projects: HashMap<String, String>,
     started: AtomicBool,
@@ -50,6 +52,7 @@ impl Todo {
         let projects = parse_projects(&get("HUB_PROJECTS").unwrap_or_default());
         Arc::new(Self {
             hub,
+            tokens: crate::hub_token::from_env(),
             projects,
             started: AtomicBool::new(false),
         })
@@ -76,7 +79,9 @@ impl Todo {
             .await
             .map_err(|e| {
                 warn!(error = %e, "hub list_projects failed");
-                "Hub 프로젝트 목록을 읽지 못했습니다. 잠시 뒤 다시 눌러 주세요.".to_owned()
+                crate::hub_token::auth_hint(&e)
+                    .unwrap_or("Hub 프로젝트 목록을 읽지 못했습니다. 잠시 뒤 다시 눌러 주세요.")
+                    .to_owned()
             })?;
         match_project(&listed.structured, project).map(|k| (hub, k)).ok_or_else(|| {
             format!(
@@ -249,8 +254,19 @@ pub fn start(data: &Data, ctx: &Context) {
     let (data, ctx) = (data.clone(), ctx.clone());
     tokio::spawn(async move {
         let mut reported = false;
+        let mut alerted_day = None;
         loop {
             if let Some(ch) = channel(&data) {
+                // Token expiry, once per KST day.
+                let day = (now() + 9 * 3600).div_euclid(86_400);
+                if alerted_day != Some(day) {
+                    alerted_day = Some(day);
+                    for text in crate::hub_token::alerts(&todo.tokens, now()) {
+                        if let Err(e) = ch.say(&ctx.http, text).await {
+                            warn!(error = %e, "token expiry notice failed");
+                        }
+                    }
+                }
                 if !reported {
                     report_stuck(&data, ch, &ctx).await;
                     reported = true;
@@ -495,7 +511,11 @@ async fn register(data: &Data, hub: &HubClient, key: &str, t: &TodoCandidate) ->
                     now(),
                 )
             });
-            "Hub 등록 실패: Hub에 생겼는지 확인 후 직접 등록해 주세요".into()
+            match crate::hub_token::auth_hint(&e) {
+                // Refused at the door: nothing was created.
+                Some(hint) => format!("Hub 등록 안 됨: {hint}"),
+                None => "Hub 등록 실패: Hub에 생겼는지 확인 후 직접 등록해 주세요".into(),
+            }
         }
     }
 }
