@@ -291,6 +291,8 @@ A registration failure is logged and collection keeps running.
 | `상태` | `channel_overview`: collecting and stopped channels, counts incl. threads, who/when. No message text. |
 | `과거 [건수] [채널]` | Only a collecting channel. Newest first, 100 per request, default 1000, max 50000 (`store::backfill_count`). Each message goes through `ingest` as `History`; a re-run adds nothing. Replies with checked and new counts. Threads of the channel are not fetched. |
 | `삭제 [채널]` | `check_delete`: only a blocked channel. Confirm button, invoker only, 30 s timeout. `delete_blocked_channel` turns messages of the channel and its threads (all sources, incl. `kakao`) into tombstones (body and author cleared, new `seq`) and deletes their attachment rows; the caller deletes the image files under the attachments dir. The `channels` row stays blocked. |
+| `점검` | Uptime since process start, `size_bytes` (pages in use, WAL not counted), newest stored message time per collecting channel. No message text. |
+| `이력` | `recent_audit(20)`: newest first. `audit_log` gets one row (time, user id, action, channel id) per 시작, 중단, project change, 과거, 삭제, `/대화 등록`, `/대화 해제`. A failed audit write is logged; the command still runs. |
 
 The channel option defaults to the current channel. A thread resolves to its parent. Only text
 channels are accepted (not forum or announcement channels).

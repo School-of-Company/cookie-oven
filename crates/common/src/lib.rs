@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod config;
 pub mod db;
 pub mod export;
@@ -7,6 +8,7 @@ pub mod secret;
 pub mod time;
 pub mod todo;
 
+pub use audit::AuditEntry;
 pub use config::{Config, ConfigError};
 pub use db::{
     Attachment, ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, Message,

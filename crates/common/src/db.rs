@@ -157,6 +157,8 @@ impl Db {
         conn.execute_batch(SCHEMA).context("create schema")?;
         conn.execute_batch(crate::todo::SCHEMA)
             .context("create todo schema")?;
+        conn.execute_batch(crate::audit::SCHEMA)
+            .context("create audit schema")?;
         for (table, column, decl) in MIGRATIONS {
             let exists: bool = conn.query_row(
                 &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
@@ -466,6 +468,8 @@ pub struct ChannelOverview {
     pub project: Option<String>,
     /// Non-deleted messages in the channel and its threads.
     pub messages: u64,
+    /// Time of the newest stored message, if any.
+    pub last_message_at: Option<i64>,
 }
 
 /// The next change number. Called inside the writing transaction; the collector is the only
@@ -661,6 +665,8 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT c.channel_id, c.status, c.allowed_by, c.allowed_at, c.project,
                     (SELECT count(*) FROM messages m WHERE m.deleted = 0
+                       AND (m.channel_id = c.channel_id OR m.parent_channel_id = c.channel_id)),
+                    (SELECT max(m.ts) FROM messages m WHERE m.deleted = 0
                        AND (m.channel_id = c.channel_id OR m.parent_channel_id = c.channel_id))
              FROM channels c
              WHERE c.source = ?1 AND c.purpose = 'collect'
@@ -679,6 +685,7 @@ impl Db {
                 allowed_at: r.get(3)?,
                 project: r.get(4)?,
                 messages: r.get::<_, i64>(5)? as u64,
+                last_message_at: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

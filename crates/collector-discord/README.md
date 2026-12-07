@@ -18,6 +18,8 @@ In Discord:
 | `/읽기 상태` | Collecting and stopped channels, counts, project. No message text. |
 | `/읽기 과거 [건수] [채널]` | Backfill, newest first, default 1000, max 50000. Re-runs add nothing. |
 | `/읽기 삭제 [채널]` | Only a stopped channel. Confirm button, 30 s. Tombstones its messages and removes its files. |
+| `/읽기 점검` | Uptime, DB size, newest message time per collecting channel. No message text. |
+| `/읽기 이력` | Last 20 settings changes: who, what, which channel. |
 
 | `/대화 등록 [채널]` | Makes the channel a question room ("질문 방") and posts a how-to card. Collecting channels are refused. |
 | `/대화 해제 [채널]`, `/대화 목록` | Removes a question room; lists them. |

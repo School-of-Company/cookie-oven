@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{
-    ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, StartCheck, StopOutcome,
-    UpsertOutcome,
+    AuditEntry, ChannelOverview, ChannelStatus, Db, DeleteCheck, DeleteOutcome, StartCheck,
+    StopOutcome, UpsertOutcome,
 };
 use poise::CreateReply;
 use poise::serenity_prelude::{
@@ -23,6 +23,8 @@ use crate::store::{self, SOURCE, lock};
 pub struct Data {
     pub db: Arc<Mutex<Db>>,
     pub attachments_dir: std::path::PathBuf,
+    /// Process start (unix seconds), for `/읽기 점검`.
+    pub started_at: i64,
     /// To-do approval; None when `TODO_CHANNEL_ID` is unset.
     pub todo: Option<Arc<crate::todo::Todo>>,
 }
@@ -47,7 +49,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
     slash_command,
     rename = "읽기",
     guild_only,
-    subcommands("start", "stop", "status", "delete", "backfill"),
+    subcommands("start", "stop", "status", "delete", "backfill", "check", "history"),
     subcommand_required
 )]
 async fn read(_: Ctx<'_>) -> Result<(), Error> {
@@ -83,6 +85,7 @@ async fn start(
                 Some(p) => {
                     lock(&ctx.data().db).set_channel_project(SOURCE, &id, p)?;
                     info!(channel_id = id, "channel project changed");
+                    audit(ctx, "프로젝트 변경", Some(&id));
                     format!("<#{id}>은 이미 수집 중이에요. 프로젝트를 `{p}`(으)로 바꿨어요")
                 }
                 None => format!("<#{id}>은 이미 수집 중이에요"),
@@ -123,6 +126,7 @@ async fn start(
         project.as_deref(),
     )?;
     info!(channel_id = id, "channel allowed");
+    audit(ctx, "수집 시작", Some(&id));
     let label = project.map_or_else(|| "없음".to_owned(), |p| format!("`{p}`"));
     reply(ctx, format!("<#{id}> 수집을 시작했어요. 프로젝트: {label}")).await
 }
@@ -144,6 +148,7 @@ async fn stop(
     let text = match outcome {
         StopOutcome::Stopped => {
             info!(channel_id = id, "channel blocked");
+            audit(ctx, "수집 중단", Some(&id));
             format!("<#{id}> 수집을 중단했어요. 저장된 메시지는 그대로예요.")
         }
         StopOutcome::AlreadyStopped => format!("<#{id}>은 이미 중단된 채널이에요"),
@@ -243,6 +248,7 @@ async fn delete(
                     files = removed,
                     "channel data deleted"
                 );
+                audit(ctx, "데이터 삭제", Some(&id));
                 format!(
                     "<#{id}>의 메시지 {messages}건, 첨부 기록 {attachments}건, 사진 파일 {removed}개를 지웠어요"
                 )
@@ -318,6 +324,7 @@ async fn backfill(
         }
     }
     info!(channel_id = id, seen, new, "backfill done");
+    audit(ctx, "과거 수집", Some(&id));
     reply(
         ctx,
         format!("<#{id}> 과거 메시지 {seen}건을 확인하고 {new}건을 새로 저장했어요"),
@@ -359,6 +366,75 @@ pub(crate) async fn target_channel(
             reply(ctx, "채널 정보를 가져오지 못했어요").await?;
             Ok(None)
         }
+    }
+}
+
+/// Records a settings change in `audit_log`. A failure is logged; the command still answers.
+pub(crate) fn audit(ctx: Ctx<'_>, action: &str, channel_id: Option<&str>) {
+    let by = ctx.author().id.to_string();
+    if let Err(e) = lock(&ctx.data().db).audit(&by, action, channel_id, now()) {
+        warn!(action, error = %e, "audit write failed");
+    }
+}
+
+/// 봇 가동 시간, 채널별 마지막 메시지 시각, DB 크기를 보여줘요
+#[poise::command(slash_command, rename = "점검", guild_only, ephemeral)]
+async fn check(ctx: Ctx<'_>) -> Result<(), Error> {
+    let (rows, size) = {
+        let db = lock(&ctx.data().db);
+        (db.channel_overview(SOURCE)?, db.size_bytes()?)
+    };
+    reply(ctx, check_text(ctx.data().started_at, now(), size, &rows)).await
+}
+
+pub fn check_text(started: i64, now: i64, size: i64, rows: &[ChannelOverview]) -> String {
+    let up = (now - started).max(0);
+    let mut out = format!(
+        "가동 시간: {}일 {}시간 {}분 (<t:{started}:f>부터)\nDB 크기: {:.1} MB",
+        up / 86400,
+        up % 86400 / 3600,
+        up % 3600 / 60,
+        size as f64 / 1_048_576.0
+    );
+    for r in rows.iter().filter(|r| r.status == ChannelStatus::Allowed) {
+        let last = r
+            .last_message_at
+            .map_or_else(|| "없음".to_owned(), |t| format!("<t:{t}:R>"));
+        out.push_str(&format!("\n- <#{}> · 마지막 메시지 {last}", r.channel_id));
+    }
+    cap(out)
+}
+
+/// 최근 수집 설정 변경 20건을 보여줘요
+#[poise::command(slash_command, rename = "이력", guild_only, ephemeral)]
+async fn history(ctx: Ctx<'_>) -> Result<(), Error> {
+    let rows = lock(&ctx.data().db).recent_audit(20)?;
+    reply(ctx, history_text(&rows)).await
+}
+
+pub fn history_text(rows: &[AuditEntry]) -> String {
+    if rows.is_empty() {
+        return "기록이 없어요".to_owned();
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let ch = r
+                .channel_id
+                .as_ref()
+                .map_or(String::new(), |c| format!(" <#{c}>"));
+            format!("- <t:{}:f> <@{}> {}{ch}", r.at, r.actor_id, r.action)
+        })
+        .collect();
+    cap(lines.join("\n"))
+}
+
+/// Discord's limit is 2000 characters.
+fn cap(s: String) -> String {
+    if s.chars().count() > 1900 {
+        s.chars().take(1900).collect::<String>() + "\n…"
+    } else {
+        s
     }
 }
 
@@ -433,11 +509,7 @@ pub fn status_text(rows: &[ChannelOverview]) -> String {
         }
         out.push('\n');
     }
-    // Discord limit is 2000 characters.
-    if out.chars().count() > 1900 {
-        out = out.chars().take(1900).collect::<String>() + "\n…";
-    }
-    out.trim_end().to_owned()
+    cap(out.trim_end().to_owned())
 }
 
 pub(crate) fn now() -> i64 {
@@ -487,6 +559,7 @@ mod tests {
             allowed_at: Some(1_700_000_000),
             project: None,
             messages: n,
+            last_message_at: None,
         };
         let text = status_text(&[
             row("100", ChannelStatus::Allowed, 12),
@@ -502,6 +575,30 @@ mod tests {
             ..row("100", ChannelStatus::Allowed, 1)
         };
         assert!(status_text(&[with_project]).contains("<#100> · 1건 · `gwangsan`"));
+    }
+
+    #[test]
+    fn check_and_history_texts() {
+        let row = ChannelOverview {
+            channel_id: "100".into(),
+            status: ChannelStatus::Allowed,
+            allowed_by: None,
+            allowed_at: None,
+            project: None,
+            messages: 1,
+            last_message_at: Some(500),
+        };
+        let t = check_text(0, 90_061, 2_097_152, &[row]);
+        assert!(t.starts_with("가동 시간: 1일 1시간 1분"));
+        assert!(t.contains("DB 크기: 2.0 MB") && t.contains("<#100> · 마지막 메시지 <t:500:R>"));
+        let h = history_text(&[AuditEntry {
+            at: 9,
+            actor_id: "7".into(),
+            action: "수집 중단".into(),
+            channel_id: Some("100".into()),
+        }]);
+        assert_eq!(h, "- <t:9:f> <@7> 수집 중단 <#100>");
+        assert_eq!(history_text(&[]), "기록이 없어요");
     }
 
     #[test]

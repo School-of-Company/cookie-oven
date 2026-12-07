@@ -51,6 +51,7 @@ async fn register(
     let text = match outcome {
         TalkOutcome::Registered => {
             info!(channel_id = id, "talk room registered");
+            crate::commands::audit(ctx, "대화 방 등록", Some(&id));
             // Tells everyone in the room how to use it.
             let notice = CreateMessage::new()
                 .embed(TALK_ROOM_GUIDE.embed())
@@ -85,6 +86,7 @@ async fn unregister(
     let removed = lock(&ctx.data().db).unregister_talk(SOURCE, &id)?;
     let text = if removed {
         info!(channel_id = id, "talk room unregistered");
+        crate::commands::audit(ctx, "대화 방 해제", Some(&id));
         format!("<#{id}> 질문 방 등록을 해제했어요")
     } else {
         format!("<#{id}>은 질문 방이 아니에요")
@@ -272,7 +274,7 @@ pub const HELP_GUIDE: Guide = Guide {
         ),
         (
             "📥 대화 수집 · 운영진",
-            "`/읽기 시작` · `/읽기 중단` · `/읽기 상태`",
+            "`/읽기 시작` · `/읽기 중단` · `/읽기 상태` · `/읽기 점검` · `/읽기 이력`",
         ),
     ],
 };
