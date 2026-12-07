@@ -490,6 +490,7 @@ async fn main() -> ExitCode {
         db: Arc::new(Mutex::new(db)),
         attachments_dir,
         todo: todo::Todo::from_env(),
+        started_at: commands::now(),
     };
     let handler = data.clone();
     let dev_guild = config.dev_guild_id;
