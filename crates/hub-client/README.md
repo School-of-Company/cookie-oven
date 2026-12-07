@@ -58,3 +58,5 @@ cargo test -p hub-client
 
 Tests cover request bodies and the mapping of every response kind. Header behavior (no
 Origin, protocol version, token per scope) was checked once against a local fake server.
+
+> 이 문서는 Hermes 테스트 PR에서 한 줄 추가됨.
