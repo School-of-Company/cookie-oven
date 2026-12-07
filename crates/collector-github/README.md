@@ -14,7 +14,7 @@ collector-github          # poll every 10 minutes until SIGTERM / Ctrl-C
 ## Behavior
 
 - Each repository is one channel (`channel_id = owner/repo`) with the project from
-  `GITHUB_REPOS`, so `cookie-export` labels its rows with that project.
+  `GITHUB_REPOS`, or without it from the repo name (`Expo-Client` → `expo`), so `cookie-export` labels its rows with that project.
 - Issues and PRs: `owner/repo#<number>`. Text is the title, state (`open`, `closed`,
   `merged`), labels, body and, for a PR, its changed file paths. `edited_at` is `updated_at`, so
   an edited issue is stored again.
@@ -38,7 +38,8 @@ Details: `docs/architecture.md` (GitHub collector).
 | Key | Required | Note |
 |---|---|---|
 | `GITHUB_TOKEN` | yes | Fine-grained token with read-only access to the repositories (Contents, Issues, Pull requests, Metadata). |
-| `GITHUB_REPOS` | yes | `<project>:<owner>/<repo>,...`, e.g. `expo:School-of-Company/Expo-Client`. URLs are accepted. Use the same project names as Discord and Notion. |
+| `GITHUB_REPOS` | no | `<project>:<owner>/<repo>,...`, e.g. `expo:School-of-Company/Expo-Client`. URLs are accepted. Use the same project names as Discord and Notion. Unset: every non-archived, non-fork repo of `GITHUB_ORG`, found again each sweep. |
+| `GITHUB_ORG` | no | Default `School-of-Company`. Used only without `GITHUB_REPOS`. |
 | `DATABASE_PATH` | no | Default `data/cookie.db`. |
 
 ## Test

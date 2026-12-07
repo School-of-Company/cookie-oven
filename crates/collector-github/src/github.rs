@@ -85,6 +85,17 @@ impl GitHub {
         Ok(out)
     }
 
+    /// `owner/name` of the org's repositories this token can read, archived and forks left out.
+    pub async fn org_repos(&self, org: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list(&format!("/orgs/{org}/repos?type=all"), 1000)
+            .await?
+            .iter()
+            .filter(|r| r["archived"] != true && r["fork"] != true)
+            .filter_map(|r| r["full_name"].as_str().map(str::to_owned))
+            .collect())
+    }
+
     /// Issues and PRs updated at or after `since`, oldest update first.
     pub async fn issues_since(
         &self,

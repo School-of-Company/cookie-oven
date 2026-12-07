@@ -324,8 +324,9 @@ a stub until the answer module (#35) exists.
 
 ## Notion collector (`crates/collector-notion`)
 
-Settings: `NOTION_TOKEN` (internal integration, read content only), `NOTION_PROJECTS`
-(`<project>:<root page id or url>,...`), `DATABASE_PATH`. Only pages under a configured root
+Settings: `NOTION_TOKEN` (internal integration, read content only), optional `NOTION_PROJECTS`
+(`<project>:<root page id or url>,...`; unset: every titled page or database with no titled
+ancestor is a root named by its title, `rules::auto_roots`), `DATABASE_PATH`. Only pages under a configured root
 are collected; the integration should be shared with those root pages only, never with the
 workspace's top page.
 
@@ -360,7 +361,7 @@ One sweep:
    image files are removed. A page the search did not list is checked with `GET /pages/{id}`
    first, because search can lag.
 
-Each root also gets a `channels` row (`source='notion'`, `project` from `NOTION_PROJECTS`), so
+Each root also gets a `channels` row (`source='notion'`, `project` from `NOTION_PROJECTS` or the root title), so
 export labels notion pages with their project. Logs carry page ids and counts, never titles or
 bodies (except `--list-skipped`, which prints titles of skipped pages for a person to check).
 Requests are throttled to about 3 per second, wait on 429 `Retry-After`, and pin
@@ -371,8 +372,9 @@ file. Write transactions start `IMMEDIATE`, so a writer waits for the other inst
 
 ## GitHub collector (`crates/collector-github`)
 
-Settings: `GITHUB_TOKEN` (read-only), `GITHUB_REPOS` (`<project>:<owner>/<repo>,...`),
-`DATABASE_PATH`. One sweep per repository:
+Settings: `GITHUB_TOKEN` (read-only), optional `GITHUB_REPOS` (`<project>:<owner>/<repo>,...`;
+unset: every non-archived, non-fork repo of `GITHUB_ORG`, default `School-of-Company`, listed
+again each sweep, project = first word of the name, `rules::project_of`), `DATABASE_PATH`. One sweep per repository:
 
 1. `allow_channel('github', owner/repo, ..., project)`, so export labels rows with the project.
 2. `GET /repos/{repo}/issues?state=all&sort=updated&direction=asc&since=<cursor>` (issues and

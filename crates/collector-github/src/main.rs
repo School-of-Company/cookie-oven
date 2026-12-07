@@ -4,7 +4,9 @@
 //!   collector-github          poll every 10 minutes until SIGTERM or Ctrl-C
 //!   collector-github --once   one sweep, then exit
 //!
-//! Env: GITHUB_TOKEN (read-only), GITHUB_REPOS (`project:owner/repo,...`), DATABASE_PATH.
+//! Env: GITHUB_TOKEN (read-only), DATABASE_PATH, and either GITHUB_REPOS
+//! (`project:owner/repo,...`) or, without it, every repo of GITHUB_ORG (default
+//! `School-of-Company`) found on each sweep, its project taken from the name (`rules::project_of`).
 
 mod github;
 mod rules;
@@ -32,9 +34,14 @@ const MAX_COMMITS_LISTED: usize = 5000;
 /// Commits fetched in detail (one request each) per repo per sweep; oldest first.
 const MAX_COMMITS_DETAILED: usize = 300;
 
+/// Org scanned when `GITHUB_REPOS` is unset.
+const DEFAULT_ORG: &str = "School-of-Company";
+
 struct Settings {
     token: String,
+    /// Fixed list; empty means every repo of `org`.
     repos: Vec<RepoTarget>,
+    org: String,
     db_path: PathBuf,
 }
 
@@ -54,9 +61,11 @@ fn settings() -> Result<Settings> {
     let db_path = get("DATABASE_PATH")
         .unwrap_or_else(|| "data/cookie.db".to_owned())
         .into();
+    let org = get("GITHUB_ORG").unwrap_or_else(|| DEFAULT_ORG.to_owned());
     Ok(Settings {
         token,
         repos,
+        org,
         db_path,
     })
 }
@@ -246,7 +255,25 @@ async fn main() -> ExitCode {
         }
     };
     loop {
-        for t in &cfg.repos {
+        let repos = if cfg.repos.is_empty() {
+            match api.org_repos(&cfg.org).await {
+                Ok(names) => names
+                    .into_iter()
+                    .map(|repo| RepoTarget {
+                        project: rules::project_of(repo.split('/').nth(1).unwrap_or(&repo)),
+                        repo,
+                    })
+                    .collect(),
+                Err(e) => {
+                    warn!(org = %cfg.org, "org repo list failed: {e:#}");
+                    Vec::new()
+                }
+            }
+        } else {
+            cfg.repos.clone()
+        };
+        info!(repos = repos.len(), "sweep start");
+        for t in &repos {
             let mut s = Summary::default();
             match sweep_repo(&api, &mut db, t, &mut s).await {
                 Ok(()) => info!(

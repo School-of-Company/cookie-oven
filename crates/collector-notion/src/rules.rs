@@ -35,10 +35,38 @@ pub fn parse_projects(raw: &str) -> Result<Vec<ProjectRoot>, String> {
             root_id,
         });
     }
-    if out.is_empty() {
-        return Err("NOTION_PROJECTS is empty".to_owned());
-    }
     Ok(out)
+}
+
+/// Without `NOTION_PROJECTS`: every titled page or database with no titled ancestor is a root,
+/// and its title is the project. Blocks between pages have no title, so they do not count.
+fn has_titled_ancestor(id: &str, nodes: &HashMap<String, Node>) -> bool {
+    let mut seen = HashSet::from([id.to_owned()]);
+    let mut cur = nodes.get(id).and_then(|n| n.parent.clone());
+    while let Some(p) = cur {
+        if !seen.insert(p.clone()) {
+            return false;
+        }
+        match nodes.get(&p) {
+            Some(n) if !n.title.trim().is_empty() => return true,
+            Some(n) => cur = n.parent.clone(),
+            None => return false,
+        }
+    }
+    false
+}
+
+pub fn auto_roots(nodes: &HashMap<String, Node>) -> Vec<ProjectRoot> {
+    let mut out: Vec<ProjectRoot> = nodes
+        .iter()
+        .filter(|(id, n)| !n.title.trim().is_empty() && !has_titled_ancestor(id, nodes))
+        .map(|(id, n)| ProjectRoot {
+            project: n.title.trim().to_owned(),
+            root_id: id.clone(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.root_id.cmp(&b.root_id));
+    out
 }
 
 /// The dashed page id from a bare id or a Notion URL (last 32 hex characters).
@@ -349,6 +377,27 @@ pub fn property_lines(page: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_roots_are_tops_with_titles() {
+        let n = |parent: Option<&str>, title: &str| Node {
+            parent: parent.map(str::to_owned),
+            title: title.to_owned(),
+        };
+        let nodes: HashMap<String, Node> = [
+            ("a".to_owned(), n(None, " 박람회 ")),
+            ("b".to_owned(), n(Some("a"), "회의록")),
+            ("c".to_owned(), n(Some("hidden"), "광산")),
+            ("d".to_owned(), n(None, "")),
+            // A page under an untitled block at the top is still a root.
+            ("e".to_owned(), n(Some("d"), "러시")),
+        ]
+        .into_iter()
+        .collect();
+        let r = auto_roots(&nodes);
+        let got: Vec<_> = r.iter().map(|r| (r.root_id.as_str(), r.project.as_str())).collect();
+        assert_eq!(got, [("a", "박람회"), ("c", "광산"), ("e", "러시")]);
+    }
     use serde_json::json;
 
     #[test]
@@ -360,7 +409,7 @@ mod tests {
         assert_eq!(got[0].project, "expo");
         assert_eq!(got[0].root_id, "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d");
         assert_eq!(got[1].root_id, "11112222-3333-4444-5555-666677778888");
-        assert!(parse_projects("").is_err());
+        assert!(parse_projects("").unwrap().is_empty());
         assert!(parse_projects("expo").is_err());
         assert!(parse_projects(":1111222233334444555566667777888a").is_err());
         assert!(parse_projects("expo:abc").is_err());
