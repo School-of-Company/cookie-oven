@@ -41,6 +41,8 @@ and answers are never stored or logged. `/질문` needs the thread permissions (
   KakaoTalk exports or kept as masked text; the bot replies with a per-file report.
 - To-do candidates (#32) are posted to the channel set with `/투두 등록` with 승인/거절 buttons; only an
   approved one goes to Hub `create_task`. A run stopped mid-registration is reported, not retried.
+- When the generator judges that a to-do changed (#36), unapproved cards are edited and
+  registered ones get a change card; only its button calls Hub `update_task`.
 - Logs carry ids and counts, never message text.
 
 Details: `docs/architecture.md` (Message flow, Bot runtime, Slash commands, Operations).

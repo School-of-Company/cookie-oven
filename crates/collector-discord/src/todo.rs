@@ -21,7 +21,8 @@ use hub_client::{HubClient, NewTask, Scope};
 use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateButton,
     CreateEmbed, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse,
+    CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, EditMessage,
+    MessageId,
 };
 use tracing::{info, warn};
 
@@ -56,14 +57,17 @@ impl Todo {
 
     /// The Hub client and project key for `project`, or why an approval cannot register.
     /// Checked before any state moves.
+    /// The Hub client if it can write, or why not.
+    pub(crate) fn writer(&self) -> Result<&HubClient, String> {
+        match &self.hub {
+            None => Err("Hub 연결 설정이 없어 Hub에 쓸 수 없습니다.".into()),
+            Some(h) if !h.can_write() => Err("Hub 쓰기 토큰이 없어 Hub에 쓸 수 없습니다.".into()),
+            Some(h) => Ok(h),
+        }
+    }
+
     async fn target(&self, project: &str) -> Result<(&HubClient, String), String> {
-        let hub = match &self.hub {
-            None => return Err("Hub 연결 설정이 없어 등록할 수 없습니다.".into()),
-            Some(h) if !h.can_write() => {
-                return Err("Hub 쓰기 토큰이 없어 등록할 수 없습니다.".into());
-            }
-            Some(h) => h,
-        };
+        let hub = self.writer()?;
         if let Some(key) = self.projects.get(project) {
             return Ok((hub, key.clone()));
         }
@@ -125,20 +129,33 @@ fn parse_click(custom_id: &str) -> Option<Click> {
 
 /// The Hub task: no assignee, due date and source in the description.
 fn new_task(t: &TodoCandidate, project_key: &str) -> NewTask {
-    let mut description = t.description.clone();
-    if let Some(due) = &t.due {
-        description.push_str(&format!("\n\n기한: {due}"));
-    }
-    description.push_str(&format!("\n출처: {}", t.source_note));
     NewTask {
         project_key: project_key.to_owned(),
-        title: t.title.chars().take(HUB_TITLE_MAX).collect(),
-        description: Some(description.trim().to_owned()),
+        title: hub_title(&t.title),
+        description: Some(hub_description(
+            &t.description,
+            t.due.as_deref(),
+            &t.source_note,
+        )),
         ..Default::default()
     }
 }
 
-fn embed(t: &TodoCandidate, state: &str) -> CreateEmbed {
+pub(crate) fn hub_title(title: &str) -> String {
+    title.chars().take(HUB_TITLE_MAX).collect()
+}
+
+/// The Hub description: the text, then the due date and the source note.
+pub(crate) fn hub_description(description: &str, due: Option<&str>, note: &str) -> String {
+    let mut d = description.to_owned();
+    if let Some(due) = due {
+        d.push_str(&format!("\n\n기한: {due}"));
+    }
+    d.push_str(&format!("\n출처: {note}"));
+    d.trim().to_owned()
+}
+
+pub(crate) fn embed(t: &TodoCandidate, state: &str) -> CreateEmbed {
     let desc: String = t.description.chars().take(3500).collect();
     CreateEmbed::new()
         .title(t.title.chars().take(250).collect::<String>())
@@ -208,12 +225,15 @@ async fn clear_channel(ctx: Ctx<'_>) -> Result<(), Error> {
 }
 
 /// Runs `f` on the database. Any lock or query error is None; the guard never outlives this.
-fn with_db<T>(data: &Data, f: impl FnOnce(&common::Db) -> anyhow::Result<T>) -> Option<T> {
-    data.db.lock().ok().and_then(|db| f(&db).ok())
+pub(crate) fn with_db<T>(
+    data: &Data,
+    f: impl FnOnce(&mut common::Db) -> anyhow::Result<T>,
+) -> Option<T> {
+    data.db.lock().ok().and_then(|mut db| f(&mut db).ok())
 }
 
 /// The approval channel from `/투두 등록`, if set.
-fn channel(data: &Data) -> Option<ChannelId> {
+pub(crate) fn channel(data: &Data) -> Option<ChannelId> {
     with_db(data, |db| db.todo_channel())
         .flatten()
         .and_then(|c| c.parse().ok())
@@ -236,6 +256,8 @@ pub fn start(data: &Data, ctx: &Context) {
                     reported = true;
                 }
                 post_new(&data, ch, &ctx).await;
+                refresh_stale(&data, &ctx).await;
+                crate::todo_change::sync(&data, ch, &ctx).await;
             }
             tokio::time::sleep(POLL).await;
         }
@@ -245,16 +267,22 @@ pub fn start(data: &Data, ctx: &Context) {
 /// Rows left approved or registering by an earlier run. The Hub call may have landed, so a
 /// person checks Hub; nothing retries.
 async fn report_stuck(data: &Data, channel: ChannelId, ctx: &Context) {
-    let stuck = match with_db(data, |db| db.stuck_todo_candidates()) {
-        Some(s) => s,
-        _ => return warn!("stuck to-do lookup failed"),
+    let found = with_db(data, |db| {
+        Ok((db.stuck_todo_candidates()?, db.stuck_todo_changes()?))
+    });
+    let Some((stuck, changes)) = found else {
+        return warn!("stuck to-do lookup failed");
     };
-    if stuck.is_empty() {
+    if stuck.is_empty() && changes.is_empty() {
         return;
     }
-    let ids: Vec<String> = stuck.iter().map(|t| format!("#{}", t.id)).collect();
+    let ids: Vec<String> = stuck
+        .iter()
+        .map(|t| format!("#{}", t.id))
+        .chain(changes.iter().map(|c| format!("#{}(수정)", c.candidate_id)))
+        .collect();
     warn!(
-        count = stuck.len(),
+        count = ids.len(),
         "to-do candidates stopped mid-registration"
     );
     let text = format!(
@@ -285,6 +313,38 @@ async fn post_new(data: &Data, channel: ChannelId, ctx: &Context) {
                 }
             }
             Err(e) => return warn!(id = t.id, error = %e, "to-do post failed; next poll retries"),
+        }
+    }
+}
+
+/// Edits cards that show old content: changed candidates get the new content and keep their
+/// buttons, cancelled ones lose them.
+async fn refresh_stale(data: &Data, ctx: &Context) {
+    for t in with_db(data, |db| db.stale_todo_candidates()).unwrap_or_default() {
+        if let (Some(ch), Some(m)) = (&t.channel_id, &t.message_id) {
+            let (state, rows) = match t.status {
+                TodoStatus::Candidate => (
+                    "내용이 바뀌었어요 · 다시 확인 후 승인해 주세요",
+                    buttons(t.id),
+                ),
+                TodoStatus::Cancelled => ("요구사항 변경으로 취소됨", vec![]),
+                _ => ("상태 변경됨", vec![]),
+            };
+            let edit = EditMessage::new().embed(embed(&t, state)).components(rows);
+            let target = (ch.parse::<u64>().ok(), m.parse::<u64>().ok());
+            let (Some(ch), Some(m)) = target else {
+                continue;
+            };
+            if let Err(e) = ChannelId::new(ch)
+                .edit_message(&ctx.http, MessageId::new(m), edit)
+                .await
+            {
+                // Deleted card or lost access: nothing to fix by retrying.
+                warn!(id = t.id, error = %e, "to-do card edit failed");
+            }
+        }
+        if with_db(data, |db| db.clear_todo_stale(t.id)).is_none() {
+            warn!(id = t.id, "to-do stale flag not cleared");
         }
     }
 }
@@ -374,7 +434,7 @@ async fn edit(ctx: &Context, c: &ComponentInteraction, t: &TodoCandidate, state:
 }
 
 /// A private note to the clicker after the click was acknowledged.
-async fn followup(ctx: &Context, c: &ComponentInteraction, text: &str) {
+pub(crate) async fn followup(ctx: &Context, c: &ComponentInteraction, text: &str) {
     let f = CreateInteractionResponseFollowup::new()
         .content(text)
         .ephemeral(true);
@@ -489,6 +549,8 @@ mod tests {
             status: TodoStatus::Approved,
             hub_task_key: None,
             decided_by: None,
+            channel_id: None,
+            message_id: None,
         };
         let n = new_task(&t, "EXPO");
         assert_eq!(n.project_key, "EXPO");

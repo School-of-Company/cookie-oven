@@ -1,6 +1,8 @@
 //! To-do candidates: drafted from the wiki (#36), registered in Hub only after a person approves.
 //!
 //! candidate → approved → registering → registered | failed, or candidate → rejected.
+//! The generator's change judgments (`todo_judgment.rs`) may also edit a candidate, cancel it
+//! (`cancelled`), revive a rejected one, or propose a change to a registered one.
 //! Every move is one conditional UPDATE, so two clicks cannot both win. Nothing retries a
 //! `registering` or `failed` row: the Hub call may have landed, so a person checks.
 
@@ -9,7 +11,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
 
-pub(crate) const SCHEMA: &str = "
+const CANDIDATES: &str = "
 CREATE TABLE IF NOT EXISTS todo_candidates (
     id           INTEGER PRIMARY KEY,
     project      TEXT NOT NULL,
@@ -18,20 +20,77 @@ CREATE TABLE IF NOT EXISTS todo_candidates (
     due          TEXT,
     source_note  TEXT NOT NULL,
     status       TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN
-                 ('candidate', 'approved', 'registering', 'registered', 'rejected', 'failed')),
+                 ('candidate', 'approved', 'registering', 'registered', 'rejected', 'failed',
+                  'cancelled')),
     hub_task_key TEXT,
     decided_by   TEXT,
     channel_id   TEXT,
     message_id   TEXT,
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL,
+    item_key     TEXT,
+    -- The posted card no longer shows the row; the poster edits it.
+    stale        INTEGER NOT NULL DEFAULT 0,
     UNIQUE (source_note, title)
 );
+";
+
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS todo_settings (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
     channel_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS todo_changes (
+    id           INTEGER PRIMARY KEY,
+    candidate_id INTEGER NOT NULL REFERENCES todo_candidates(id),
+    op           TEXT NOT NULL CHECK (op IN ('update', 'cancel')),
+    title        TEXT NOT NULL,
+    description  TEXT NOT NULL,
+    due          TEXT,
+    reason       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN
+                 ('pending', 'applying', 'applied', 'ignored', 'failed', 'notified', 'superseded')),
+    stale        INTEGER NOT NULL DEFAULT 0,
+    channel_id   TEXT,
+    message_id   TEXT,
+    decided_by   TEXT,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
 ";
+
+/// Creates the candidates table, or rebuilds one made before `cancelled`, `item_key` and
+/// `stale` existed (a CHECK cannot be altered in place). Rows and ids are kept.
+pub(crate) fn migrate(conn: &rusqlite::Connection) -> Result<()> {
+    let old: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'todo_candidates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match old {
+        None => conn.execute_batch(CANDIDATES)?,
+        Some(sql) if !sql.contains("'cancelled'") => conn.execute_batch(&format!(
+            "BEGIN;
+             ALTER TABLE todo_candidates RENAME TO todo_candidates_old;
+             {CANDIDATES}
+             INSERT INTO todo_candidates (id, project, title, description, due, source_note,
+                 status, hub_task_key, decided_by, channel_id, message_id, created_at, updated_at)
+             SELECT id, project, title, description, due, source_note, status, hub_task_key,
+                 decided_by, channel_id, message_id, created_at, updated_at
+             FROM todo_candidates_old;
+             DROP TABLE todo_candidates_old;
+             COMMIT;"
+        ))?,
+        Some(_) => {}
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS todo_item_key ON todo_candidates(item_key)
+         WHERE item_key IS NOT NULL;",
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TodoStatus {
@@ -41,10 +100,11 @@ pub enum TodoStatus {
     Registered,
     Rejected,
     Failed,
+    Cancelled,
 }
 
 impl TodoStatus {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Candidate => "candidate",
             Self::Approved => "approved",
@@ -52,10 +112,11 @@ impl TodoStatus {
             Self::Registered => "registered",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         [
             Self::Candidate,
             Self::Approved,
@@ -63,6 +124,7 @@ impl TodoStatus {
             Self::Registered,
             Self::Rejected,
             Self::Failed,
+            Self::Cancelled,
         ]
         .into_iter()
         .find(|v| v.as_str() == s)
@@ -79,6 +141,8 @@ pub struct NewTodo {
     pub due: Option<String>,
     /// Wiki note path the candidate came from.
     pub source_note: String,
+    /// The generator's fixed id for this to-do (#36); stays when the content changes.
+    pub item_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,12 +156,14 @@ pub struct TodoCandidate {
     pub status: TodoStatus,
     pub hub_task_key: Option<String>,
     pub decided_by: Option<String>,
+    pub channel_id: Option<String>,
+    pub message_id: Option<String>,
 }
 
-const COLUMNS: &str =
-    "id, project, title, description, due, source_note, status, hub_task_key, decided_by";
+pub(crate) const COLUMNS: &str = "id, project, title, description, due, source_note, status, \
+     hub_task_key, decided_by, channel_id, message_id";
 
-fn row(r: &rusqlite::Row) -> rusqlite::Result<TodoCandidate> {
+pub(crate) fn row(r: &rusqlite::Row) -> rusqlite::Result<TodoCandidate> {
     let status: String = r.get(6)?;
     Ok(TodoCandidate {
         id: r.get(0)?,
@@ -109,6 +175,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<TodoCandidate> {
         status: TodoStatus::parse(&status).unwrap_or(TodoStatus::Failed),
         hub_task_key: r.get(7)?,
         decided_by: r.get(8)?,
+        channel_id: r.get(9)?,
+        message_id: r.get(10)?,
     })
 }
 
@@ -138,15 +206,10 @@ impl Db {
         Ok(())
     }
 
-    /// Stores a candidate. Returns false when the same note already gave the same title.
+    /// Stores a candidate. Returns false when the same note already gave the same title, or
+    /// the same `item_key` exists.
     pub fn add_todo_candidate(&self, t: &NewTodo, at: i64) -> Result<bool> {
-        let n = self.conn.execute(
-            "INSERT OR IGNORE INTO todo_candidates
-                 (project, title, description, due, source_note, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![t.project, t.title, t.description, t.due, t.source_note, at],
-        )?;
-        Ok(n == 1)
+        insert_candidate(&self.conn, t, at)
     }
 
     pub fn todo_candidate(&self, id: i64) -> Result<Option<TodoCandidate>> {
@@ -168,6 +231,17 @@ impl Db {
     /// Rows a run left in the middle: the Hub call may or may not have happened.
     pub fn stuck_todo_candidates(&self) -> Result<Vec<TodoCandidate>> {
         self.todos("status IN ('approved', 'registering')")
+    }
+
+    /// Candidates whose posted card shows old content or an old state.
+    pub fn stale_todo_candidates(&self) -> Result<Vec<TodoCandidate>> {
+        self.todos("stale = 1")
+    }
+
+    pub fn clear_todo_stale(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE todo_candidates SET stale = 0 WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     fn todos(&self, filter: &str) -> Result<Vec<TodoCandidate>> {
@@ -207,6 +281,24 @@ impl Db {
     }
 }
 
+pub(crate) fn insert_candidate(conn: &rusqlite::Connection, t: &NewTodo, at: i64) -> Result<bool> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO todo_candidates
+             (project, title, description, due, source_note, item_key, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![
+            t.project,
+            t.title,
+            t.description,
+            t.due,
+            t.source_note,
+            t.item_key,
+            at
+        ],
+    )?;
+    Ok(n == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +311,39 @@ mod tests {
             description: "설명".into(),
             due: Some("2026-12-20".into()),
             source_note: "notes/decision/a.md".into(),
+            item_key: None,
         }
+    }
+
+    #[test]
+    fn old_table_is_rebuilt_with_rows_kept() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE todo_candidates (id INTEGER PRIMARY KEY, project TEXT NOT NULL,
+                title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', due TEXT,
+                source_note TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN
+                ('candidate', 'approved', 'registering', 'registered', 'rejected', 'failed')),
+                hub_task_key TEXT, decided_by TEXT, channel_id TEXT, message_id TEXT,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (source_note, title));
+             INSERT INTO todo_candidates (id, project, title, source_note, status, hub_task_key,
+                created_at, updated_at) VALUES (7, 'expo', 'a', 'n', 'registered', 'EXPO-1', 1, 1);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "UPDATE todo_candidates SET status = 'cancelled' WHERE id = 7",
+            [],
+        )
+        .unwrap();
+        let key: String = conn
+            .query_row(
+                "SELECT hub_task_key FROM todo_candidates WHERE id = 7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(key, "EXPO-1");
     }
 
     #[test]

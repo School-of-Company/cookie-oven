@@ -408,6 +408,31 @@ The task has no assignee; the due date and source note go into the description. 
 landed, so the bot posts a notice and a person checks Hub. Anyone who can see the channel can
 click; keep it private.
 
+### Requirement changes (`crates/common/src/todo_judgment.rs`, `crates/collector-discord/src/todo_change.rs`)
+
+When a note changes, the generator (#36) judges each item against the note's existing
+candidates and calls `Db::apply_todo_judgment` with `new`, `update(id)`, `cancel(id)` or
+`same(id)`. The judgment is a proposal. It is applied in one transaction, and an item is
+skipped (counted in `JudgmentReport::skipped`, never guessed) when it has no reason, an
+`update`/`cancel`/`new` has no evidence or an evidence id that is not a live stored message,
+an id belongs to another note, or it collides with another candidate. At most 30 items per
+judgment.
+
+| Candidate state | `update` | `cancel` |
+|---|---|---|
+| `candidate` | Content changes in place; the posted card is edited and keeps its buttons | `cancelled`; the card loses its buttons |
+| `rejected` | Back to `candidate` with a new card | Nothing |
+| `registered` | A change card: before → after, [Hub 작업 수정] [무시] | A notice card only; people close the Hub task |
+| `approved`, `registering`, `failed`, `cancelled` | Skipped (`busy`) | Skipped (`busy`) |
+
+A change card is `todo_changes` (`pending → applying → applied | failed`, or `ignored`;
+cancel cards end `notified`). A newer judgment for the same candidate supersedes an open card,
+whose buttons are removed. [Hub 작업 수정] calls Hub `update_task` with title and description
+(due date and source in it); assignee, status and Hub's own deadline stay. On success the
+candidate takes the new values. `applying` rows left at start are reported, never retried.
+`item_key` (from #36) stays fixed while the content changes; a `new` with a known key is a
+duplicate. Tables made before these columns are rebuilt on open (`todo::migrate`), rows kept.
+
 ## Not built yet
 
 Image OCR or masking, GitHub issue and review comments, files other than images and `.txt`/`.csv`, the `/질문` answer module (#35), forum channels,

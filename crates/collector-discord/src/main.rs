@@ -2,6 +2,7 @@ mod commands;
 mod store;
 mod talk;
 mod todo;
+mod todo_change;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -58,8 +59,10 @@ impl EventHandler for Data {
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         // Slash commands go to poise; only to-do buttons are handled here.
-        if let Interaction::Component(c) = interaction {
-            todo::on_click(self, &ctx, &c).await;
+        if let Interaction::Component(c) = interaction
+            && !todo::on_click(self, &ctx, &c).await
+        {
+            todo_change::on_click(self, &ctx, &c).await;
         }
     }
 
