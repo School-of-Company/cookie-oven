@@ -155,6 +155,7 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA).context("create schema")?;
+        crate::todo::migrate(&conn).context("create todo candidates")?;
         conn.execute_batch(crate::todo::SCHEMA)
             .context("create todo schema")?;
         conn.execute_batch(crate::audit::SCHEMA)
