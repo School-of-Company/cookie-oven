@@ -2450,6 +2450,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wiki-publish"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
