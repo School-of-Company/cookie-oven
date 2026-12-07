@@ -540,7 +540,7 @@ impl Db {
                  allowed_by = excluded.allowed_by, allowed_at = excluded.allowed_at,
                  project = COALESCE(excluded.project, channels.project)
              WHERE channels.purpose = 'collect'",
-            params![source, channel_id, name, by, at, project],
+            params![source, channel_id, name, by, at, project.map(crate::project::canonical)],
         )?;
         Ok(())
     }
@@ -555,7 +555,7 @@ impl Db {
     ) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE channels SET project = ?3 WHERE source = ?1 AND channel_id = ?2",
-            params![source, channel_id, project],
+            params![source, channel_id, crate::project::canonical(project)],
         )?;
         Ok(n == 1)
     }
