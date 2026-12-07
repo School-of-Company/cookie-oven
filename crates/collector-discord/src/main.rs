@@ -1,6 +1,7 @@
 mod commands;
 mod store;
 mod talk;
+mod todo;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,8 @@ use common::{Config, Db, UpsertOutcome, mask_sensitive, parse_kakao};
 use serenity::all::{
     Attachment as DiscordAttachment, Channel, ChannelId, ChannelType, Client, ConnectionStage,
     Context, CreateAllowedMentions, CreateMessage, EventHandler, GatewayIntents, GetMessages,
-    GuildId, Message, MessageId, MessageType, MessageUpdateEvent, Ready, ShardStageUpdateEvent,
+    GuildId, Interaction, Message, MessageId, MessageType, MessageUpdateEvent, Ready,
+    ShardStageUpdateEvent,
 };
 use serenity::async_trait;
 use tracing::{debug, error, info, warn};
@@ -50,7 +52,15 @@ impl EventHandler for Data {
         }
         // Ready also fires on a new session after a long disconnect; catch-up is idempotent.
         let me = self.clone();
+        todo::start(&me, &ctx);
         tokio::spawn(async move { me.catch_up(&ctx).await });
+    }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        // Slash commands go to poise; only to-do buttons are handled here.
+        if let Interaction::Component(c) = interaction {
+            todo::on_click(self, &ctx, &c).await;
+        }
     }
 
     async fn shard_stage_update(&self, _ctx: Context, event: ShardStageUpdateEvent) {
@@ -479,6 +489,7 @@ async fn main() -> ExitCode {
     let data = Data {
         db: Arc::new(Mutex::new(db)),
         attachments_dir,
+        todo: todo::Todo::from_env(),
     };
     let handler = data.clone();
     let dev_guild = config.dev_guild_id;

@@ -390,6 +390,19 @@ the like, a real PEM private-key header, an AWS key id, and GitHub, OpenAI and N
 Placeholder values (`value`, `...`, `<x>`, `$X`, `{x}`) do not count, so docs that describe
 these patterns are kept.
 
+## To-do approval (`crates/common/src/todo.rs`, `crates/collector-discord/src/todo.rs`)
+
+`todo_candidates` holds drafts from the wiki (#36 writes them with `Db::add_todo_candidate`;
+`UNIQUE(source_note, title)` drops duplicates). The bot posts each new one to `TODO_CHANNEL_ID`
+with 승인/거절 buttons. States: `candidate → approved → registering → registered | failed`, or
+`candidate → rejected`. Each move is one conditional UPDATE (`Db::move_todo`), so a second click
+loses. Before approving, the bot checks the Hub write token and the `HUB_PROJECTS` key, so an
+approval never stalls for missing config. `registering` is written right before `create_task`.
+The task has no assignee; the due date and source note go into the description. Rows left
+`approved` or `registering` at start, and `failed` rows, are never retried: the call may have
+landed, so the bot posts a notice and a person checks Hub. Anyone who can see the channel can
+click; keep it private.
+
 ## Not built yet
 
 Image OCR or masking, GitHub issue and review comments, files other than images and `.txt`/`.csv`, the `/질문` answer module (#35), forum channels,

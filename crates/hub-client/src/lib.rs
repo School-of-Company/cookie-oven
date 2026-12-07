@@ -142,6 +142,11 @@ impl HubClient {
         Self::new(&base, read, write)
     }
 
+    /// Whether `create_task` and other write tools can be called.
+    pub fn can_write(&self) -> bool {
+        self.write.is_some()
+    }
+
     fn token(&self, scope: Scope) -> Result<&HubToken, HubError> {
         match scope {
             Scope::Read => Ok(&self.read),

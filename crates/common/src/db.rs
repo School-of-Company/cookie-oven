@@ -155,6 +155,8 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA).context("create schema")?;
+        conn.execute_batch(crate::todo::SCHEMA)
+            .context("create todo schema")?;
         for (table, column, decl) in MIGRATIONS {
             let exists: bool = conn.query_row(
                 &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),

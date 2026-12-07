@@ -1,0 +1,382 @@
+//! To-do approval (#32): candidates from the wiki are posted to one review channel with
+//! 승인/거절 buttons. Only an approved candidate is sent to Hub `create_task`; nothing else
+//! registers. A run that stopped mid-registration is reported, never retried.
+//!
+//! Env: `TODO_CHANNEL_ID` (feature off when unset), `HUB_PROJECTS` (`project:HUBKEY,...`),
+//! and the hub-client vars (`HUB_BASE_URL`, `HUB_READ_TOKEN`, `HUB_WRITE_TOKEN`).
+//! Logs carry candidate ids and counts, never titles or descriptions.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use common::{TodoCandidate, TodoStatus};
+use hub_client::{HubClient, NewTask};
+use serenity::all::{
+    ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateButton,
+    CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
+    EditInteractionResponse,
+};
+use tracing::{info, warn};
+
+use crate::commands::{Data, now};
+
+const POLL: Duration = Duration::from_secs(60);
+const PREFIX: &str = "todo:";
+/// Hub's `create_task` title limit.
+const HUB_TITLE_MAX: usize = 200;
+
+pub struct Todo {
+    channel: ChannelId,
+    hub: Option<HubClient>,
+    /// cookie project → Hub project key.
+    projects: HashMap<String, String>,
+    started: AtomicBool,
+}
+
+impl Todo {
+    /// None when `TODO_CHANNEL_ID` is unset. Bad values are logged by key name, never value.
+    pub fn from_env() -> Option<Arc<Self>> {
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let channel = match get("TODO_CHANNEL_ID")?.trim().parse::<u64>() {
+            Ok(id) if id != 0 => ChannelId::new(id),
+            _ => {
+                warn!("TODO_CHANNEL_ID is not a channel id; to-do approval off");
+                return None;
+            }
+        };
+        let hub = HubClient::from_env()
+            .inspect_err(|e| warn!("hub client unavailable; approvals cannot register: {e}"))
+            .ok();
+        let projects = parse_projects(&get("HUB_PROJECTS").unwrap_or_default());
+        Some(Arc::new(Self {
+            channel,
+            hub,
+            projects,
+            started: AtomicBool::new(false),
+        }))
+    }
+
+    /// Why an approval cannot register right now, if it cannot. Checked before any state moves.
+    fn blocker(&self, project: &str) -> Option<&'static str> {
+        match &self.hub {
+            None => Some("Hub 연결 설정이 없어 등록할 수 없습니다."),
+            Some(h) if !h.can_write() => Some("Hub 쓰기 토큰이 없어 등록할 수 없습니다."),
+            _ if !self.projects.contains_key(project) => {
+                Some("이 프로젝트의 Hub 프로젝트 키(`HUB_PROJECTS`)가 없습니다.")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `expo:EXPO,cookie:COOKIE`. Malformed entries are dropped.
+fn parse_projects(raw: &str) -> HashMap<String, String> {
+    raw.split(',')
+        .filter_map(|e| e.split_once(':'))
+        .map(|(p, k)| (p.trim().to_owned(), k.trim().to_owned()))
+        .filter(|(p, k)| !p.is_empty() && !k.is_empty())
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Click {
+    Approve(i64),
+    Reject(i64),
+}
+
+fn parse_click(custom_id: &str) -> Option<Click> {
+    let (action, id) = custom_id.strip_prefix(PREFIX)?.split_once(':')?;
+    let id = id.parse().ok()?;
+    match action {
+        "approve" => Some(Click::Approve(id)),
+        "reject" => Some(Click::Reject(id)),
+        _ => None,
+    }
+}
+
+/// The Hub task: no assignee, due date and source in the description.
+fn new_task(t: &TodoCandidate, project_key: &str) -> NewTask {
+    let mut description = t.description.clone();
+    if let Some(due) = &t.due {
+        description.push_str(&format!("\n\n기한: {due}"));
+    }
+    description.push_str(&format!("\n출처: {}", t.source_note));
+    NewTask {
+        project_key: project_key.to_owned(),
+        title: t.title.chars().take(HUB_TITLE_MAX).collect(),
+        description: Some(description.trim().to_owned()),
+        ..Default::default()
+    }
+}
+
+fn embed(t: &TodoCandidate, state: &str) -> CreateEmbed {
+    let desc: String = t.description.chars().take(3500).collect();
+    CreateEmbed::new()
+        .title(t.title.chars().take(250).collect::<String>())
+        .description(desc)
+        .field("프로젝트", &t.project, true)
+        .field("기한", t.due.as_deref().unwrap_or("없음"), true)
+        .field("출처", &t.source_note, false)
+        .field("상태", state, false)
+        .footer(serenity::all::CreateEmbedFooter::new(format!(
+            "후보 #{}",
+            t.id
+        )))
+}
+
+fn buttons(id: i64) -> Vec<CreateActionRow> {
+    vec![CreateActionRow::Buttons(vec![
+        CreateButton::new(format!("{PREFIX}approve:{id}"))
+            .label("승인")
+            .style(ButtonStyle::Success),
+        CreateButton::new(format!("{PREFIX}reject:{id}"))
+            .label("거절")
+            .style(ButtonStyle::Danger),
+    ])]
+}
+
+/// Runs `f` on the database. Any lock or query error is None; the guard never outlives this.
+fn with_db<T>(data: &Data, f: impl FnOnce(&common::Db) -> anyhow::Result<T>) -> Option<T> {
+    data.db.lock().ok().and_then(|db| f(&db).ok())
+}
+
+/// Starts the poster once per process (ready fires again after reconnects).
+pub fn start(data: &Data, ctx: &Context) {
+    let Some(todo) = data.todo.clone() else {
+        return;
+    };
+    if todo.started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (data, ctx) = (data.clone(), ctx.clone());
+    tokio::spawn(async move {
+        report_stuck(&data, &todo, &ctx).await;
+        loop {
+            post_new(&data, &todo, &ctx).await;
+            tokio::time::sleep(POLL).await;
+        }
+    });
+}
+
+/// Rows left approved or registering by an earlier run. The Hub call may have landed, so a
+/// person checks Hub; nothing retries.
+async fn report_stuck(data: &Data, todo: &Todo, ctx: &Context) {
+    let stuck = match with_db(data, |db| db.stuck_todo_candidates()) {
+        Some(s) => s,
+        _ => return warn!("stuck to-do lookup failed"),
+    };
+    if stuck.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = stuck.iter().map(|t| format!("#{}", t.id)).collect();
+    warn!(
+        count = stuck.len(),
+        "to-do candidates stopped mid-registration"
+    );
+    let text = format!(
+        "⚠️ 등록 도중 멈춘 투두 후보가 있습니다: {}\nHub에 이미 생겼는지 확인해 주세요. 자동으로 다시 등록하지 않습니다.",
+        ids.join(", ")
+    );
+    if let Err(e) = todo.channel.say(&ctx.http, text).await {
+        warn!(error = %e, "stuck to-do notice failed");
+    }
+}
+
+async fn post_new(data: &Data, todo: &Todo, ctx: &Context) {
+    let new = match with_db(data, |db| db.unposted_todo_candidates()) {
+        Some(n) => n,
+        _ => return warn!("to-do candidate lookup failed"),
+    };
+    for t in new {
+        let msg = CreateMessage::new()
+            .embed(embed(&t, "승인 대기"))
+            .components(buttons(t.id));
+        match todo.channel.send_message(&ctx.http, msg).await {
+            Ok(m) => {
+                let saved = with_db(data, |db| {
+                    db.set_todo_posted(t.id, &todo.channel.to_string(), &m.id.to_string())
+                });
+                if !matches!(saved, Some(())) {
+                    warn!(id = t.id, "to-do posted but not marked; it may post again");
+                }
+            }
+            Err(e) => return warn!(id = t.id, error = %e, "to-do post failed; next poll retries"),
+        }
+    }
+}
+
+async fn reply(ctx: &Context, c: &ComponentInteraction, text: &str) {
+    let r = CreateInteractionResponseMessage::new()
+        .content(text)
+        .ephemeral(true);
+    if let Err(e) = c
+        .create_response(&ctx.http, CreateInteractionResponse::Message(r))
+        .await
+    {
+        warn!(error = %e, "to-do reply failed");
+    }
+}
+
+/// Handles one button click. Returns false when the click is not a to-do button.
+pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> bool {
+    let Some(click) = parse_click(&c.data.custom_id) else {
+        return false;
+    };
+    let Some(todo) = data.todo.clone() else {
+        reply(ctx, c, "투두 승인이 꺼져 있습니다.").await;
+        return true;
+    };
+    if c.channel_id != todo.channel {
+        reply(ctx, c, "투두 승인 채널에서만 누를 수 있습니다.").await;
+        return true;
+    }
+    let id = match click {
+        Click::Approve(id) | Click::Reject(id) => id,
+    };
+    let by = c.user.id.to_string();
+    let found = with_db(data, |db| db.todo_candidate(id));
+    let Some(Some(t)) = found else {
+        reply(ctx, c, "후보를 찾을 수 없습니다.").await;
+        return true;
+    };
+    let to = match click {
+        Click::Approve(_) => {
+            if let Some(why) = todo.blocker(&t.project) {
+                reply(ctx, c, why).await;
+                return true;
+            }
+            TodoStatus::Approved
+        }
+        Click::Reject(_) => TodoStatus::Rejected,
+    };
+    let moved = with_db(data, |db| {
+        db.move_todo(id, TodoStatus::Candidate, to, Some(&by), None, now())
+    });
+    if !matches!(moved, Some(true)) {
+        reply(ctx, c, "이미 처리된 후보입니다.").await;
+        return true;
+    }
+    info!(id, approved = to == TodoStatus::Approved, "to-do decided");
+    let who = format!("<@{by}>");
+    let state = match to {
+        TodoStatus::Rejected => format!("거절 ({who})"),
+        _ => format!("승인 ({who}), Hub 등록 중"),
+    };
+    // Answer within Discord's 3 seconds; the Hub call comes after.
+    let update = CreateInteractionResponseMessage::new()
+        .embed(embed(&t, &state))
+        .components(vec![]);
+    if let Err(e) = c
+        .create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(update))
+        .await
+    {
+        warn!(id, error = %e, "to-do message update failed");
+    }
+    if to == TodoStatus::Approved {
+        let state = register(data, &todo, &t).await;
+        let edit = EditInteractionResponse::new().embed(embed(&t, &format!("{state} ({who})")));
+        if let Err(e) = c.edit_response(&ctx.http, edit).await {
+            warn!(id, error = %e, "to-do result edit failed");
+        }
+    }
+    true
+}
+
+/// approved → registering → registered | failed. Returns the state line to show.
+async fn register(data: &Data, todo: &Todo, t: &TodoCandidate) -> String {
+    let (Some(hub), Some(key)) = (&todo.hub, todo.projects.get(&t.project)) else {
+        return "승인됨, 등록 설정 없음: 운영자 확인 필요".into();
+    };
+    let started = with_db(data, |db| {
+        db.move_todo(
+            t.id,
+            TodoStatus::Approved,
+            TodoStatus::Registering,
+            None,
+            None,
+            now(),
+        )
+    });
+    if !matches!(started, Some(true)) {
+        return "승인됨, 등록 시작 실패: 운영자 확인 필요".into();
+    }
+    match hub.create_task(&new_task(t, key)).await {
+        Ok(out) => {
+            let hub_key = out.structured["task"]["key"].as_str().map(str::to_owned);
+            let done = with_db(data, |db| {
+                db.move_todo(
+                    t.id,
+                    TodoStatus::Registering,
+                    TodoStatus::Registered,
+                    None,
+                    hub_key.as_deref(),
+                    now(),
+                )
+            });
+            if !matches!(done, Some(true)) {
+                warn!(id = t.id, "registered in Hub but state not saved");
+            }
+            info!(id = t.id, "to-do registered in Hub");
+            format!("Hub 등록 완료 {}", hub_key.as_deref().unwrap_or(""))
+        }
+        Err(e) => {
+            // The call may still have landed (timeout): failed, and a person checks.
+            warn!(id = t.id, error = %e, "hub create_task failed");
+            let _ = with_db(data, |db| {
+                db.move_todo(
+                    t.id,
+                    TodoStatus::Registering,
+                    TodoStatus::Failed,
+                    None,
+                    None,
+                    now(),
+                )
+            });
+            "Hub 등록 실패: Hub에 생겼는지 확인 후 직접 등록해 주세요".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicks() {
+        assert_eq!(parse_click("todo:approve:7"), Some(Click::Approve(7)));
+        assert_eq!(parse_click("todo:reject:12"), Some(Click::Reject(12)));
+        assert_eq!(parse_click("todo:approve:x"), None);
+        assert_eq!(parse_click("other:approve:1"), None);
+        assert_eq!(parse_click("todo:delete:1"), None);
+    }
+
+    #[test]
+    fn projects() {
+        let m = parse_projects("expo:EXPO, cookie : CK,bad,:X,y:");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["cookie"], "CK");
+    }
+
+    #[test]
+    fn task_has_due_in_description_and_no_assignee() {
+        let t = TodoCandidate {
+            id: 1,
+            project: "expo".into(),
+            title: "가".repeat(300),
+            description: "로그인 화면 수정".into(),
+            due: Some("2026-12-20".into()),
+            source_note: "notes/decision/a.md".into(),
+            status: TodoStatus::Approved,
+            hub_task_key: None,
+            decided_by: None,
+        };
+        let n = new_task(&t, "EXPO");
+        assert_eq!(n.project_key, "EXPO");
+        assert_eq!(n.title.chars().count(), HUB_TITLE_MAX);
+        let d = n.description.unwrap();
+        assert!(d.contains("기한: 2026-12-20") && d.contains("notes/decision/a.md"));
+        assert!(n.assignee_ids.is_empty());
+    }
+}

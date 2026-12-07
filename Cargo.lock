@@ -197,6 +197,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "common",
+ "hub-client",
  "poise",
  "serenity",
  "tokio",
