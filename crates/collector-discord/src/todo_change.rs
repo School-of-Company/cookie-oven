@@ -7,8 +7,8 @@ use common::{ChangeOp, ChangeStatus, TodoCandidate, TodoChange};
 use hub_client::Scope;
 use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateButton,
-    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateMessage,
-    EditInteractionResponse, EditMessage, MessageId,
+    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateMessage, EditMessage,
+    MessageId,
 };
 use tracing::{info, warn};
 
@@ -168,10 +168,10 @@ async fn edit(
     ch: &TodoChange,
     state: &str,
 ) {
-    let e = EditInteractionResponse::new()
+    let e = EditMessage::new()
         .embed(card(t, ch, state))
         .components(vec![]);
-    if let Err(e) = c.edit_response(&ctx.http, e).await {
+    if let Err(e) = crate::todo::edit_clicked(ctx, c, e).await {
         warn!(id = ch.id, error = %e, "change card edit failed");
     }
 }
@@ -245,7 +245,6 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
         edit(ctx, c, &t, &change, &format!("무시함 ({who})")).await;
         return true;
     };
-    edit(ctx, c, &t, &change, &format!("수정 중 ({who})")).await;
     let args = serde_json::json!({
         "key": t.hub_task_key,
         "title": hub_title(&change.title),

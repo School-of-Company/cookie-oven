@@ -21,8 +21,7 @@ use hub_client::{HubClient, NewTask, Scope};
 use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateButton,
     CreateEmbed, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, EditMessage,
-    MessageId,
+    CreateInteractionResponseMessage, CreateMessage, EditMessage, MessageId,
 };
 use tracing::{info, warn};
 
@@ -443,26 +442,38 @@ pub async fn on_click(data: &Data, ctx: &Context, c: &ComponentInteraction) -> b
     }
     info!(id, approved = target.is_some(), "to-do decided");
     let who = format!("<@{by}>");
-    let state = match &target {
-        None => format!("거절 ({who})"),
-        Some(_) => format!("승인 ({who}), Hub 등록 중"),
+    // One edit per click, after the outcome is known: an earlier "등록 중" edit sometimes
+    // stayed as the final card (seen 2026-12-07, twice; cause not found).
+    let Some((hub, key)) = target else {
+        edit(ctx, c, &t, &format!("거절 ({who})")).await;
+        return true;
     };
-    edit(ctx, c, &t, &state).await;
-    if let Some((hub, key)) = target {
-        let state = register(data, hub, &key, &t, &display_name(c)).await;
-        edit(ctx, c, &t, &format!("{state} ({who})")).await;
-    }
+    let state = register(data, hub, &key, &t, &display_name(c)).await;
+    edit(ctx, c, &t, &format!("{state} ({who})")).await;
     true
 }
 
 /// Replaces the candidate message's embed and removes its buttons.
 async fn edit(ctx: &Context, c: &ComponentInteraction, t: &TodoCandidate, state: &str) {
-    let e = EditInteractionResponse::new()
-        .embed(embed(t, state))
-        .components(vec![]);
-    if let Err(e) = c.edit_response(&ctx.http, e).await {
+    let e = EditMessage::new().embed(embed(t, state)).components(vec![]);
+    if let Err(e) = edit_clicked(ctx, c, e).await {
         warn!(id = t.id, error = %e, "to-do message edit failed");
     }
+}
+
+/// Edits the card that was clicked, by channel and message id with the bot token.
+pub(crate) async fn edit_clicked(
+    ctx: &Context,
+    c: &ComponentInteraction,
+    e: EditMessage,
+) -> serenity::Result<()> {
+    let r = c
+        .channel_id
+        .edit_message(&ctx.http, c.message.id, e)
+        .await
+        .map(drop);
+    tracing::debug!(message_id = %c.message.id, ok = r.is_ok(), "clicked card edited");
+    r
 }
 
 /// A private note to the clicker after the click was acknowledged.
