@@ -176,6 +176,7 @@ impl Db {
             "UPDATE messages SET seq = id WHERE seq IS NULL;
              CREATE UNIQUE INDEX IF NOT EXISTS messages_seq ON messages(seq);",
         )?;
+        crate::search::init(&conn)?;
         Ok(Self { conn })
     }
 
