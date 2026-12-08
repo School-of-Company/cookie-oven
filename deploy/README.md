@@ -47,7 +47,9 @@ so `/etc/docker/daemon.json` is `{"mtu": 1400}`; with the default 1500, HTTPS fr
 | `gateway.bot_loop_guard.max_hops` | 8 | room for a meeting between bots |
 | `discord.gateway_restart_notification` | false | no restart notices in channels |
 | `display.tool_progress`, `display.interim_assistant_messages` | `"off"`, false | Discord shows final answers only, no tool bubbles |
-| `custom_providers[쿠키].extra_body` | `temperature: 0.6`, `top_p: 0.9` | steadier Korean, fewer stray Chinese tokens |
+| `custom_providers[쿠키].extra_body` | `temperature: 0.6`, `top_p: 0.9`, `chat_template_kwargs: {enable_thinking: false}` | steadier Korean, fewer stray Chinese tokens; no thinking tokens (#84 experiment, revert if quality drops) |
+| `discord.history_backfill_limit` | 20 | bots re-read fewer old messages per turn (#84) |
+| `compression.proactive_prune_tokens`, `compression.idle_compact_after_seconds` | 48000, 1800 | old tool output and stale threads are not re-billed every turn (#84) |
 | `skills.creation_nudge_interval`, `memory.nudge_interval` | 0 | no background self-review: bots must not patch or create skills; skills are curated here |
 | `mcp_servers.cookie` | `command: /opt/cookie/bin/cookie-mcp`, `cwd: /opt/cookie`; default profile (카라멜) only: `args: ["--allow-propose"]` | cookie records read-only; 카라멜 may also add to-do candidates for the approval cards |
 | `mcp_servers.hub` | `url: <HUB_BASE_URL>/mcp`, `Authorization: Bearer ${HUB_READ_TOKEN}`, `MCP-Protocol-Version: 2025-06-18`, `tools.include: [list_projects, get_project, search, get_task, list_my_tasks]` | fewer tools for a small model |
@@ -74,3 +76,9 @@ sudo systemctl restart cookie-discord cookie-notion cookie-github llm-proxy
 systemctl --user restart hermes-gateway
 journalctl -u cookie-discord -f ; journalctl --user -u hermes-gateway -f
 ```
+
+## LLM credits (#84)
+
+- `llm-proxy` refuses `X-Cookie-Priority: batch` calls (429) once the key reports fewer remaining credits than `LLM_PROXY_BATCH_FLOOR` (default 4000) for the KST day. People keep that share.
+- Each proxied call logs `tokens_in`, `tokens_out`, `credits_left` and `interactive`. Daily view: `journalctl -u llm-proxy --since today -o cat | grep proxied`.
+- `deploy/wiki-nightly.sh` (cron `0 17 * * *`, 02:00 KST) runs the wiki generator in runs of 30 records, at most 6 runs, with `LLM_PRIORITY=batch` and its own cap `LLM_DAILY_CREDIT_LIMIT=3000`. Each run commits, so a quota stop loses one small run only. Log: `/opt/cookie/data/wiki-nightly.log`.

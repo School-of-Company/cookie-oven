@@ -50,6 +50,7 @@ Read with `std::env` only. There is no `.env` loading.
 | `LLM_BASE_URL` | no | `https://jeb.https.gsmsv.site`. Must start with `https://`. `http://` is allowed only for `localhost`, `127.0.0.1` and `[::1]`. |
 | `LLM_LOCK_DIR` | yes | No default. Must be an absolute path. Every process that uses the same key must use the same directory. |
 | `LLM_MAX_RETRIES` | no | `3` |
+| `LLM_PRIORITY` | no | unset. `batch` sends `X-Cookie-Priority: batch`, so the local `llm-proxy` serves interactive callers first and refuses batch calls when credits run low. |
 
 ## Test
 

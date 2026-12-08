@@ -33,6 +33,8 @@ pub trait Transport: Send + Sync {
 /// The real transport (reqwest + rustls, tokio timer). Not exercised by tests.
 pub struct ReqwestTransport {
     http: reqwest::Client,
+    /// `LLM_PRIORITY=batch`: the local llm-proxy serves interactive callers first.
+    batch: bool,
 }
 
 impl ReqwestTransport {
@@ -42,7 +44,8 @@ impl ReqwestTransport {
             .timeout(timeout)
             .build()
             .map_err(|_| TransportErrorKind::Other)?;
-        Ok(Self { http })
+        let batch = std::env::var("LLM_PRIORITY").is_ok_and(|v| v.trim() == "batch");
+        Ok(Self { http, batch })
     }
 }
 
@@ -69,15 +72,15 @@ impl Transport for ReqwestTransport {
         key: &ApiKey,
         body: Vec<u8>,
     ) -> Result<HttpResponse, TransportErrorKind> {
-        let resp = self
+        let mut req = self
             .http
             .post(url)
             .bearer_auth(key.expose())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| kind(&e))?;
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if self.batch {
+            req = req.header("x-cookie-priority", "batch");
+        }
+        let resp = req.body(body).send().await.map_err(|e| kind(&e))?;
         let status = resp.status().as_u16();
         // A header that is present but not ASCII becomes "", which the caller logs as unparseable.
         let remaining_credits = resp

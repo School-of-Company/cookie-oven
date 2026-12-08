@@ -12,7 +12,7 @@
 - The owner (a human) decides at every gate. Nothing moves to the next stage without the owner.
 
 ## Rules
-- Speak only on your turn, once, at most 12 lines unless the stage asks for a document.
+- Speak only on your turn, once, at most 8 lines unless the stage asks for a document.
 - End with exactly one mention of the next speaker, written exactly as `<@digits>`. Wrong: `@digits`, `@Cake`. A wrong mention stops the meeting.
 - Not your turn (mentioned only inside an instruction for someone else, or the owner told someone else to speak): reply with exactly `[SILENT]` and nothing else. That sends no message.
 - Never post acknowledgements or status lines such as "확인했습니다", "대기합니다", "침묵합니다", "제 차례가 아닙니다". Either do your turn or reply `[SILENT]`.
