@@ -131,6 +131,15 @@ backfilled from `id` on open.
 `attachments` rows are keyed by `(source, attachment_id)` and inserted once
 (`insert_attachment` returns `false` on a repeat).
 
+### Search index (`crates/common/src/search.rs`)
+
+`messages_fts` is an FTS5 table with the trigram tokenizer over `messages.text` (external
+content, rowid = `messages.id`). Triggers on insert, delete and text update keep it in step, so
+collectors, edits and tombstones need no extra code. A database opened before the index existed
+builds it once on open (`rebuild`). `Db::search_feed` matches words of 3+ characters through the
+index (quoted, so FTS syntax in a query is literal) ranked by `bm25`, and checks shorter words
+with `LIKE`. The trigram index stores roughly three times the text size.
+
 ## KakaoTalk exports (`crates/common/src/kakao.rs`)
 
 Requirements discussions happen in KakaoTalk, so members upload chat exports to an allowed

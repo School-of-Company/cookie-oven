@@ -5,6 +5,7 @@ pub mod export;
 pub mod kakao;
 pub mod mask;
 pub mod project;
+pub mod search;
 pub mod secret;
 pub mod time;
 pub mod todo;

@@ -115,18 +115,28 @@ impl Db {
         Ok(out)
     }
 
-    /// Live messages whose text holds every word of `query` (case-insensitive for ASCII),
-    /// newest first, at most `limit`. Optional `project` narrows by the channel's project.
-    /// shortcut: LIKE scan, fine for tens of thousands of rows; move to FTS5 when it gets slow.
+    /// Live messages whose text holds every word of `query`, best matches first (FTS5 bm25),
+    /// at most `limit`. Optional `project` narrows by the channel's project. Words shorter than
+    /// 3 characters are checked with LIKE (the trigram index cannot look them up); a query of
+    /// only such words is ordered newest first.
     pub fn search_feed(
         &self,
         query: &str,
         project: Option<&str>,
         limit: usize,
     ) -> Result<Vec<FeedRow>> {
-        let mut sql = format!("{FROM} WHERE m.deleted = 0");
+        let (phrases, short) = crate::search::split_query(query);
+        let mut sql = FROM.to_owned();
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
-        for word in query.split_whitespace() {
+        if !phrases.is_empty() {
+            sql.push_str(" JOIN messages_fts ON messages_fts.rowid = m.id");
+        }
+        sql.push_str(" WHERE m.deleted = 0");
+        if !phrases.is_empty() {
+            sql.push_str(" AND messages_fts MATCH ?");
+            args.push(Box::new(phrases.join(" AND ")));
+        }
+        for word in short {
             sql.push_str(" AND m.text LIKE ? ESCAPE '\\'");
             let escaped = word
                 .replace('\\', "\\\\")
@@ -138,7 +148,11 @@ impl Db {
             sql.push_str(" AND c.project = ?");
             args.push(Box::new(p.to_owned()));
         }
-        sql.push_str(" ORDER BY m.ts DESC LIMIT ?");
+        sql.push_str(if phrases.is_empty() {
+            " ORDER BY m.ts DESC LIMIT ?"
+        } else {
+            " ORDER BY bm25(messages_fts), m.ts DESC LIMIT ?"
+        });
         args.push(Box::new(limit as i64));
         self.feed_rows(
             &sql,
