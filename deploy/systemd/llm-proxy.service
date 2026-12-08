@@ -1,0 +1,16 @@
+[Unit]
+Description=cookie llm-proxy (school AI Hub queue)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+EnvironmentFile=/opt/cookie/llm-proxy.env
+Environment=RUST_LOG=info
+ExecStart=/opt/cookie/bin/llm-proxy
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
