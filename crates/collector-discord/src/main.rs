@@ -1,3 +1,4 @@
+mod answer;
 mod commands;
 mod hub_token;
 mod store;
@@ -494,6 +495,7 @@ async fn main() -> ExitCode {
         db: Arc::new(Mutex::new(db)),
         attachments_dir,
         todo: todo::Todo::from_env(),
+        ask: answer::from_env().map(Arc::new),
         started_at: commands::now(),
     };
     let handler = data.clone();

@@ -198,8 +198,16 @@ pub async fn ask(
             return Ok(());
         }
     };
+    let rows = crate::answer::search(&lock(&ctx.data().db), &question)?;
+    let text = crate::answer::answer(
+        ctx.data().ask.as_deref(),
+        &rows,
+        &question,
+        &ctx.author().id.to_string(),
+    )
+    .await;
     let answer = CreateMessage::new()
-        .content(answer(&question))
+        .content(text)
         .allowed_mentions(CreateAllowedMentions::new());
     if let Err(e) = thread.id.send_message(ctx, answer).await {
         warn!(channel_id, error = %e, "ask answer send failed");
@@ -217,13 +225,6 @@ async fn private(ctx: Ctx<'_>, text: impl Into<String>) -> Result<(), Error> {
     )
     .await?;
     Ok(())
-}
-
-// shortcut: stub until the answer module (#35) exists; then call it here and keep the
-// "no source, say so" rule from #35.
-fn answer(_question: &str) -> String {
-    "아직 답변 모듈이 준비되지 않았어요(#35). 위키 기반 답변은 곧 연결돼요. 질문 내용은 저장하지 않았어요."
-        .to_owned()
 }
 
 /// A short guide card: a title, a one-line description and `(heading, body)` fields.

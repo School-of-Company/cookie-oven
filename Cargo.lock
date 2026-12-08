@@ -198,6 +198,8 @@ dependencies = [
  "anyhow",
  "common",
  "hub-client",
+ "llm-budget",
+ "llm-client",
  "poise",
  "serde_json",
  "serenity",
