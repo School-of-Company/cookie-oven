@@ -1,0 +1,17 @@
+[Unit]
+Description=cookie collector-discord
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/cookie
+ExecStart=/opt/cookie/bin/collector-discord
+Environment=RUST_LOG=info
+Environment=DATABASE_PATH=/opt/cookie/data/cookie.db
+Restart=always
+RestartSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
