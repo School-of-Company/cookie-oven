@@ -1,7 +1,7 @@
 ---
 name: caramel-product-pipeline
 description: "Product pipeline for the Caramel planning team (Macaron research, Cake planning, Waffle red team): ideas -> PRD -> design -> tasks, with an owner gate after each stage. Use for 아이디어 회의, 기획, PRD, 설계, 작업 분해."
-version: 0.2.0
+version: 0.3.0
 author: cookie-oven
 platforms: [linux]
 metadata:
@@ -17,13 +17,13 @@ Save every approved document with the file tool under `/workspace/caramel-lab/<s
 If a bot stops or breaks a mention, mention the next speaker yourself. At most 6 bot turns per stage.
 
 ## Stage 1 — Ideas
-1. Restate the topic in one line. Mention Macaron: 3-5 real problems with sources; then Cake.
+1. Restate the topic in one line. Mention Macaron: 3-5 real problems with sources, plus the `competitor-analysis` skill; then Cake.
 2. Cake: 3 ideas — name, one line, target user, problem (source), 3 MVP features, 1 success metric, priority; then Waffle.
-3. Waffle: red team; then Cake. Cake revises; then you.
-4. You: post "## 💡 아이디어 회의" summary with a ranked list, and ask the owner: "채택할 번호를 답해 주세요."
+3. Waffle: red team (Macaron may add `identify-assumptions-new` when asked); then Cake. Cake revises; then you.
+4. You: use `summarize-meeting`, post "## 💡 아이디어 회의" summary with a ranked list, and ask the owner: "채택할 번호를 답해 주세요."
 
 ## Stage 2 — PRD (after the owner picks an idea)
-1. Mention Cake to write the PRD in this schema; then Waffle.
+1. Mention Macaron first for `market-sizing` of the chosen idea; then Cake. Cake writes the PRD in this schema, using `lean-canvas`, `job-stories` (section 2), `north-star-metric` (success metrics) and `prioritization-frameworks` (MVP line); then Waffle.
    ```
    # PRD: <name>
    ## 1. 요약 — 문제(1~2문장) / 해결(1~2문장) / 성공 지표 3개(숫자)
@@ -32,7 +32,7 @@ If a bot stops or breaks a mention, mention the next speaker yourself. At most 6
    ## 4. 흐름 — 핵심 사용자 흐름 3~5단계
    ## 5. 위험과 가정 — 가정 / 확인 방법
    ```
-2. Waffle: red-team the PRD; then Cake. Cake revises and posts the full PRD; then you.
+2. Waffle: red-team the PRD with the `pre-mortem` skill; then Cake. Cake revises and posts the full PRD; then you.
 3. You: save `PRD.md`, post a short summary with the file path, and ask: "PRD 승인하시면 설계로 갑니다."
 
 ## Stage 3 — Design (after the owner approves the PRD)
@@ -48,8 +48,8 @@ If a bot stops or breaks a mention, mention the next speaker yourself. At most 6
    ## 6. 보안·개인정보
    ## 7. 열린 질문
    ```
-3. Waffle: review — over-engineering for 2 weeks, contradictions with PRD metrics, cost caps, fallbacks, security; then Cake. Cake revises and posts the full design; then you.
+3. Waffle: review with `pre-mortem` — over-engineering for 2 weeks, contradictions with PRD metrics, cost caps, fallbacks, security; then Cake. Cake revises and posts the full design; then you.
 4. You: save `DESIGN.md`, summarize, and ask: "설계 승인하시면 작업 목록을 만듭니다."
 
 ## Stage 4 — Tasks (after the owner approves the design)
-You write `TASKS.md` yourself: at most 10 tasks, each at most 1 day, ordered, each with acceptance criteria and the PRD story it serves. Post it and save it. Coding starts only when the owner says so.
+You write `TASKS.md` yourself with the `sprint-plan` skill: at most 10 tasks, each at most 1 day, ordered, each with acceptance criteria and the PRD story it serves. Post it and save it. Coding starts only when the owner says so.

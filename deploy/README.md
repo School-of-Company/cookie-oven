@@ -60,6 +60,9 @@ They are in English to save tokens; the bots still answer in Korean.
 
 Skill: `hermes/skills/caramel-product-pipeline.md` → `~/.hermes/skills/cookie/caramel-product-pipeline/SKILL.md`:
 ideas → PRD → design → tasks, an owner gate after each stage, documents saved in `~/hermes-work/caramel-lab/<slug>/`.
+Role skills (compact English adaptations of phuryn/pm-skills, MIT), one folder per bot under `hermes/skills/`:
+`caramel/` → `~/.hermes/skills/cookie/<name>/SKILL.md`; `macaron|cake|waffle/` → `~/.hermes/profiles/<p>/skills/cookie/<name>/SKILL.md`.
+The builtin `grounded-citations` skill is used by every bot for sources.
 
 ## After changing
 
