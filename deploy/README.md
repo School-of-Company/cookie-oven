@@ -48,6 +48,8 @@ so `/etc/docker/daemon.json` is `{"mtu": 1400}`; with the default 1500, HTTPS fr
 | `discord.gateway_restart_notification` | false | no restart notices in channels |
 | `display.tool_progress`, `display.interim_assistant_messages` | `"off"`, false | Discord shows final answers only, no tool bubbles |
 | `custom_providers[쿠키].extra_body` | `temperature: 0.6`, `top_p: 0.9`, `chat_template_kwargs: {enable_thinking: false}` | steadier Korean, fewer stray Chinese tokens; no thinking tokens (#84 experiment, revert if quality drops) |
+| `display.busy_input_mode` | `queue` | a new message waits for the running turn instead of aborting it; aborted turns leave `[interrupt: …]` in history, which the model then copies |
+| `platforms.discord.allow_silence` | true | `[SILENT]` stays silent even when the bot was mentioned or replied to |
 | `discord.history_backfill_limit` | 20 | bots re-read fewer old messages per turn (#84) |
 | `compression.proactive_prune_tokens`, `compression.idle_compact_after_seconds` | 48000, 1800 | old tool output and stale threads are not re-billed every turn (#84) |
 | `skills.creation_nudge_interval`, `memory.nudge_interval` | 0 | no background self-review: bots must not patch or create skills; skills are curated here |
