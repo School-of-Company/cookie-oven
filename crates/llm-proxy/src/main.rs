@@ -5,8 +5,11 @@
 //!   llm-proxy        listen on LLM_PROXY_ADDR (default 127.0.0.1:8090) until SIGTERM
 //!
 //! Env: LLM_API_KEY (the only copy of the key), LLM_BASE_URL (default the school Hub),
-//! LLM_PROXY_ADDR. A request with `X-Cookie-Priority: batch` waits behind interactive ones.
-//! Logs carry method, path, status and times, never bodies or the key.
+//! LLM_PROXY_ADDR, LLM_PROXY_BATCH_FLOOR (default 4000). A request with
+//! `X-Cookie-Priority: batch` waits behind interactive ones, and is refused (429) once the key's
+//! remaining credits for the day fall below the floor, so batch work never eats the credits
+//! people need (#84). Logs carry method, path, status, times, token counts and remaining
+//! credits, never bodies or the key.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +32,50 @@ const DEFAULT_ADDR: &str = "127.0.0.1:8090";
 const MAX_WAIT: Duration = Duration::from_secs(600);
 /// Largest request body accepted.
 const MAX_BODY: usize = 20 * 1024 * 1024;
+const DEFAULT_BATCH_FLOOR: f64 = 4000.0;
+/// The Hub's daily quota resets at 00:00 KST.
+const KST: i64 = 9 * 3600;
+
+fn kst_day(unix: i64) -> i64 {
+    (unix + KST).div_euclid(86_400)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The key's remaining credits as last reported by the Hub, for one KST day.
+#[derive(Default)]
+struct Left {
+    day: i64,
+    credits: Option<f64>,
+}
+
+impl Left {
+    fn set(&mut self, day: i64, credits: f64) {
+        *self = Left {
+            day,
+            credits: Some(credits),
+        };
+    }
+
+    /// True when a batch call must wait for tomorrow. A value from an earlier day is stale.
+    fn batch_blocked(&self, day: i64, floor: f64) -> bool {
+        self.day == day && self.credits.is_some_and(|c| c < floor)
+    }
+}
+
+/// `(prompt_tokens, completion_tokens)` of a non-streamed chat answer.
+fn usage(body: &[u8]) -> Option<(u64, u64)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let u = v.get("usage")?;
+    Some((
+        u.get("prompt_tokens")?.as_u64()?,
+        u.get("completion_tokens")?.as_u64()?,
+    ))
+}
 
 /// A counting slot pool where interactive waiters go before batch ones.
 struct Slots {
@@ -116,6 +163,8 @@ struct Proxy {
     upstream: String,
     key: String,
     pools: [Slots; 2],
+    left: Mutex<Left>,
+    batch_floor: f64,
 }
 
 fn error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
@@ -144,6 +193,19 @@ impl Proxy {
             .headers()
             .get("x-cookie-priority")
             .is_none_or(|v| v != "batch");
+        if !interactive
+            && self
+                .left
+                .lock()
+                .unwrap()
+                .batch_blocked(kst_day(unix_now()), self.batch_floor)
+        {
+            warn!(%path, "batch refused: remaining credits below LLM_PROXY_BATCH_FLOOR");
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "batch budget used up for today (llm-proxy floor)",
+            );
+        }
         let content_type = req.headers().get("content-type").cloned();
         let body = match http_body_util::Limited::new(req.into_body(), MAX_BODY)
             .collect()
@@ -194,8 +256,16 @@ impl Proxy {
                 if status == StatusCode::UNAUTHORIZED {
                     warn!("upstream refused the key (401): expired or wrong LLM_API_KEY");
                 }
+                let left = headers
+                    .get("x-ratelimit-remaining-credits")
+                    .and_then(|v| v.to_str().ok()?.trim().parse::<f64>().ok());
+                if let Some(c) = left {
+                    self.left.lock().unwrap().set(kst_day(unix_now()), c);
+                }
+                let (tokens_in, tokens_out) = usage(&b).unwrap_or_default();
                 info!(
                     %method, %path, status = status.as_u16(), interactive,
+                    tokens_in, tokens_out, credits_left = left.unwrap_or(-1.0),
                     wait_ms = waited.as_millis() as u64,
                     total_ms = started.elapsed().as_millis() as u64,
                     "proxied"
@@ -221,7 +291,7 @@ impl Proxy {
     }
 }
 
-fn settings() -> Result<(String, String, String)> {
+fn settings() -> Result<(String, String, String, f64)> {
     let get = |k: &str| {
         std::env::var(k)
             .ok()
@@ -241,7 +311,13 @@ fn settings() -> Result<(String, String, String)> {
     if !(addr.starts_with("127.") || addr.starts_with("[::1]") || addr.starts_with("localhost:")) {
         bail!("LLM_PROXY_ADDR must be a loopback address");
     }
-    Ok((key, upstream, addr))
+    let floor = match get("LLM_PROXY_BATCH_FLOOR") {
+        Some(v) => v
+            .parse()
+            .context("LLM_PROXY_BATCH_FLOOR must be a number")?,
+        None => DEFAULT_BATCH_FLOOR,
+    };
+    Ok((key, upstream, addr, floor))
 }
 
 #[tokio::main]
@@ -251,7 +327,7 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let (key, upstream, addr) = settings()?;
+    let (key, upstream, addr, batch_floor) = settings()?;
     let proxy = Arc::new(Proxy {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
@@ -259,6 +335,8 @@ async fn main() -> Result<()> {
         upstream,
         key,
         pools: [Slots::new(1), Slots::new(2)],
+        left: Mutex::new(Left::default()),
+        batch_floor,
     });
     let listener = TcpListener::bind(&addr).await.context("bind")?;
     info!(%addr, "llm-proxy listening");
@@ -294,6 +372,26 @@ mod tests {
         assert_eq!(pool("/v1/chat/completions"), Some(0));
         assert_eq!(pool("/v1/embeddings"), Some(1));
         assert_eq!(pool("/v1/models"), None);
+    }
+
+    #[test]
+    fn batch_floor_holds_only_for_today() {
+        let mut l = Left::default();
+        assert!(!l.batch_blocked(10, 4000.0)); // unknown: allow
+        l.set(10, 3999.0);
+        assert!(l.batch_blocked(10, 4000.0));
+        assert!(!l.batch_blocked(11, 4000.0)); // quota reset at KST midnight
+        l.set(10, 4000.0);
+        assert!(!l.batch_blocked(10, 4000.0));
+        // 2026-12-08 15:00 UTC is 2026-12-09 00:00 KST.
+        assert_eq!(kst_day(1_796_742_000) - kst_day(1_796_741_999), 1);
+    }
+
+    #[test]
+    fn usage_from_body() {
+        let b = br#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#;
+        assert_eq!(usage(b), Some((12, 3)));
+        assert_eq!(usage(b"data: {}"), None);
     }
 
     #[tokio::test]
