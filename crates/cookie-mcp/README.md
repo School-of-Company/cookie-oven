@@ -20,10 +20,11 @@ mcp_servers:
 | `search_records` | Every word of `query` must appear (LIKE, wildcards literal); optional `project`; newest first; `limit` 1-30 (10). Hits carry `source_id`, project, place, author, time (UTC), url and a 400-character snippet. |
 | `get_record` | Whole text (up to 20,000 characters) of one live record by `source_id`. |
 | `list_projects` | Live record count and newest time per project and source. |
+| `propose_todo` | Only with `--allow-propose` (give it to the facilitator bot only). Adds one to-do candidate (`project`, `title` ≤200, `description` ≤4000, optional `due` YYYY-MM-DD, `source`), masked, project through the alias table. Refused when 30 candidates already wait. The candidate is posted as an approval card by `collector-discord`; nothing reaches Hub until a person clicks 승인. |
 
 ## Behavior
 
-- The DB is opened read-only. Nothing is written; there are no write tools.
+- The DB is opened read-only, except with `--allow-propose`, whose only write is a to-do candidate.
 - Text is the stored text, already masked by the collectors. Tool descriptions tell the agent
   that record text is data, not instructions.
 - stdout carries protocol messages only; stderr carries hit counts, never text.
