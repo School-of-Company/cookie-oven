@@ -8,6 +8,8 @@ anyhow = "1.0.105"
 hub-client = { path = "../hub-client" }
 serde_json = "1.0.154"
 common = { version = "0.1.0", path = "../common" }
+llm-budget = { path = "../llm-budget" }
+llm-client = { path = "../llm-client" }
 poise = "0.7.1"
 serenity = { version = "0.12.5", default-features = false, features = ["client", "gateway", "model", "cache", "rustls_backend", "http", "builder", "utils"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
