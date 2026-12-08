@@ -46,8 +46,13 @@ impl Slots {
         }
     }
 
-    /// Takes a slot. A batch request also waits while any interactive request is waiting.
-    async fn take(&self, interactive: bool) {
+    /// Takes a slot, held until the returned guard is dropped. A batch request also waits while
+    /// any interactive request is waiting. Cancelling the future (client gone) leaks nothing.
+    async fn take(&self, interactive: bool) -> Held<'_> {
+        let mut waiting = Waiting {
+            slots: self,
+            active: interactive,
+        };
         if interactive {
             self.state.lock().unwrap().1 += 1;
         }
@@ -59,17 +64,39 @@ impl Slots {
                     s.0 += 1;
                     if interactive {
                         s.1 -= 1;
+                        waiting.active = false;
                     }
-                    return;
+                    return Held(self);
                 }
             }
             notified.await;
         }
     }
+}
 
-    fn give(&self) {
-        self.state.lock().unwrap().0 -= 1;
-        self.freed.notify_waiters();
+/// A held slot. Dropping it gives the slot back, also when the request is cancelled mid-call
+/// (a client that disconnects drops the handler future; an explicit give() would never run).
+struct Held<'a>(&'a Slots);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().0 -= 1;
+        self.0.freed.notify_waiters();
+    }
+}
+
+/// An interactive waiter's mark; a cancelled wait removes it so batch requests are not blocked.
+struct Waiting<'a> {
+    slots: &'a Slots,
+    active: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.slots.state.lock().unwrap().1 -= 1;
+            self.slots.freed.notify_waiters();
+        }
     }
 }
 
@@ -126,18 +153,19 @@ impl Proxy {
             Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
         };
 
-        let slots = pool(&path).map(|i| &self.pools[i]);
-        if let Some(s) = slots
-            && tokio::time::timeout(MAX_WAIT, s.take(interactive))
-                .await
-                .is_err()
-        {
-            warn!(%path, interactive, "queue wait timed out");
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "llm-proxy queue wait timed out",
-            );
-        }
+        let held = match pool(&path).map(|i| &self.pools[i]) {
+            Some(s) => match tokio::time::timeout(MAX_WAIT, s.take(interactive)).await {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    warn!(%path, interactive, "queue wait timed out");
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "llm-proxy queue wait timed out",
+                    );
+                }
+            },
+            None => None,
+        };
         let waited = started.elapsed();
         let mut up = self
             .http
@@ -160,9 +188,7 @@ impl Proxy {
             }
             Err(e) => Err(e),
         };
-        if let Some(s) = slots {
-            s.give();
-        }
+        drop(held);
         match result {
             Ok((status, headers, b)) => {
                 if status == StatusCode::UNAUTHORIZED {
@@ -273,27 +299,25 @@ mod tests {
     #[tokio::test]
     async fn interactive_goes_before_waiting_batch() {
         let s = Arc::new(Slots::new(1));
-        s.take(true).await; // busy
+        let first = s.take(true).await; // busy
         let order = Arc::new(Mutex::new(Vec::new()));
         let batch = {
             let (s, o) = (s.clone(), order.clone());
             tokio::spawn(async move {
-                s.take(false).await;
+                let _h = s.take(false).await;
                 o.lock().unwrap().push("batch");
-                s.give();
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         let inter = {
             let (s, o) = (s.clone(), order.clone());
             tokio::spawn(async move {
-                s.take(true).await;
+                let _h = s.take(true).await;
                 o.lock().unwrap().push("interactive");
-                s.give();
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
-        s.give(); // free the first slot
+        drop(first); // free the first slot
         batch.await.unwrap();
         inter.await.unwrap();
         assert_eq!(*order.lock().unwrap(), ["interactive", "batch"]);
@@ -302,16 +326,49 @@ mod tests {
     #[tokio::test]
     async fn cap_is_respected() {
         let s = Slots::new(2);
-        s.take(true).await;
-        s.take(false).await;
+        let a = s.take(true).await;
+        let _b = s.take(false).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(50), s.take(true))
                 .await
                 .is_err()
         );
-        s.give();
+        drop(a);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), s.take(true))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The bug seen on 2026-12-08: a request cancelled while holding or waiting for a slot
+    /// must not leave the pool busy or block batch requests forever.
+    #[tokio::test]
+    async fn cancelled_requests_leak_nothing() {
+        let s = Arc::new(Slots::new(1));
+        // Cancelled while holding the slot (client disconnected mid-call).
+        let holder = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let _h = s.take(true).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Cancelled while waiting as interactive.
+        let waiter = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let _h = s.take(true).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        holder.abort();
+        waiter.abort();
+        let _ = (holder.await, waiter.await);
+        // A batch request now gets the slot at once.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), s.take(false))
                 .await
                 .is_ok()
         );
