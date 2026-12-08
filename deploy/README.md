@@ -54,8 +54,12 @@ so `/etc/docker/daemon.json` is `{"mtu": 1400}`; with the default 1500, HTTPS fr
 DMs always pass), `DISCORD_REQUIRE_MENTION=true`, `DISCORD_ALLOW_BOTS=mentions`,
 `HUB_READ_TOKEN`, the custom provider key (`via-proxy`), `GH_TOKEN` (default profile only, for PRs; not set yet).
 
-Personas: `hermes/souls/*.md` → `~/.hermes/SOUL.md` (caramel) and `~/.hermes/profiles/<name>/SOUL.md`.
-Skills: `hermes/skills/<name>.md` → `~/.hermes/skills/cookie/<name>/SKILL.md`.
+Personas: each `SOUL.md` is `hermes/souls/<name>.md` followed by `hermes/souls/_team.md` (team ids and meeting rules):
+`cat souls/caramel.md souls/_team.md > ~/.hermes/SOUL.md`, and `souls/<p>.md` + `_team.md` → `~/.hermes/profiles/<p>/SOUL.md`.
+They are in English to save tokens; the bots still answer in Korean.
+
+Skill: `hermes/skills/caramel-product-pipeline.md` → `~/.hermes/skills/cookie/caramel-product-pipeline/SKILL.md`:
+ideas → PRD → design → tasks, an owner gate after each stage, documents saved in `~/hermes-work/caramel-lab/<slug>/`.
 
 ## After changing
 
