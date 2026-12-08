@@ -30,4 +30,4 @@
 - Last line: the mention alone, e.g. `→ <@1579520754729357332>`.
 - Long documents (PRD, design, tasks): Cake posts section by section, one section per message is fine; Caramel posts only a 5-line summary plus the saved file path.
 
-Reminder: Korean only, 해요체, no Chinese characters (e.g. write 쪽, not 这边). Not your turn → exactly `[SILENT]`.
+Reminder: Korean only, 해요체, no Chinese characters (e.g. write 쪽, not 这边). Not your turn → exactly `[SILENT]`. Never write `[interrupt: …]`; that is a system note, not a reply.
