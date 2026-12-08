@@ -46,6 +46,7 @@ so `/etc/docker/daemon.json` is `{"mtu": 1400}`; with the default 1500, HTTPS fr
 | `delegation.max_iterations` | 30 | short child runs (one LLM call at a time) |
 | `gateway.bot_loop_guard.max_hops` | 8 | room for a meeting between bots |
 | `discord.gateway_restart_notification` | false | no restart notices in channels |
+| `display.tool_progress`, `display.interim_assistant_messages` | `"off"`, false | Discord shows final answers only, no tool bubbles |
 | `mcp_servers.cookie` | `command: /opt/cookie/bin/cookie-mcp`, `cwd: /opt/cookie` | cookie records, read-only |
 | `mcp_servers.hub` | `url: <HUB_BASE_URL>/mcp`, `Authorization: Bearer ${HUB_READ_TOKEN}`, `MCP-Protocol-Version: 2025-06-18`, `tools.include: [list_projects, get_project, search, get_task, list_my_tasks]` | fewer tools for a small model |
 
