@@ -9,6 +9,8 @@ WorkingDirectory=/opt/cookie
 ExecStart=/opt/cookie/bin/collector-discord
 Environment=RUST_LOG=info
 Environment=DATABASE_PATH=/opt/cookie/data/cookie.db
+Environment=LLM_DATABASE_PATH=/opt/cookie/data/llm-budget.db
+Environment=LLM_USER_DAILY_CALL_LIMIT=20
 Restart=always
 RestartSec=30
 NoNewPrivileges=yes
