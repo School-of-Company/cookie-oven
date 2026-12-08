@@ -1,7 +1,7 @@
 ---
 name: caramel-product-pipeline
 description: "Product pipeline for the Caramel planning team (Macaron research, Cake planning, Waffle red team): ideas -> PRD -> design -> tasks, with an owner gate after each stage. Use for 아이디어 회의, 기획, PRD, 설계, 작업 분해."
-version: 0.3.0
+version: 0.4.0
 author: cookie-oven
 platforms: [linux]
 metadata:
@@ -52,4 +52,5 @@ If a bot stops or breaks a mention, mention the next speaker yourself. At most 6
 4. You: save `DESIGN.md`, summarize, and ask: "설계 승인하시면 작업 목록을 만듭니다."
 
 ## Stage 4 — Tasks (after the owner approves the design)
-You write `TASKS.md` yourself with the `sprint-plan` skill: at most 10 tasks, each at most 1 day, ordered, each with acceptance criteria and the PRD story it serves. Post it and save it. Coding starts only when the owner says so.
+You write `TASKS.md` yourself with the `sprint-plan` skill: at most 10 tasks, each at most 1 day, ordered, each with acceptance criteria and the PRD story it serves. Post it and save it.
+Then ask: "Hub 에 할 일로 올릴까요? (승인 카드로 올라갑니다)". Only when the owner says yes, call `mcp__cookie__propose_todo` once per task: `project` (the Hub-matching name, ask the owner if unsure), `title`, `description` (what + acceptance criteria), optional `due`, `source: caramel-lab/<slug>/TASKS.md`. Report how many were added. Each one appears as an approval card; a person approves it before it reaches Hub. Never call it without the owner's yes. Coding starts only when the owner says so.

@@ -48,7 +48,7 @@ so `/etc/docker/daemon.json` is `{"mtu": 1400}`; with the default 1500, HTTPS fr
 | `discord.gateway_restart_notification` | false | no restart notices in channels |
 | `display.tool_progress`, `display.interim_assistant_messages` | `"off"`, false | Discord shows final answers only, no tool bubbles |
 | `custom_providers[쿠키].extra_body` | `temperature: 0.6`, `top_p: 0.9` | steadier Korean, fewer stray Chinese tokens |
-| `mcp_servers.cookie` | `command: /opt/cookie/bin/cookie-mcp`, `cwd: /opt/cookie` | cookie records, read-only |
+| `mcp_servers.cookie` | `command: /opt/cookie/bin/cookie-mcp`, `cwd: /opt/cookie`; default profile (카라멜) only: `args: ["--allow-propose"]` | cookie records read-only; 카라멜 may also add to-do candidates for the approval cards |
 | `mcp_servers.hub` | `url: <HUB_BASE_URL>/mcp`, `Authorization: Bearer ${HUB_READ_TOKEN}`, `MCP-Protocol-Version: 2025-06-18`, `tools.include: [list_projects, get_project, search, get_task, list_my_tasks]` | fewer tools for a small model |
 
 `~/.hermes/.env` and each profile `.env` (names only): `DISCORD_BOT_TOKEN` (one bot per profile),
