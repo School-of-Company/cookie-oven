@@ -282,7 +282,7 @@ fn judge(
     if calls.is_empty() {
         global.push(response_violation("도구 호출 없음"));
     }
-    let proposals: Vec<Result<Proposal, _>> = calls.iter().map(parse_proposal).collect();
+    let mut proposals: Vec<Result<Proposal, _>> = calls.iter().map(parse_proposal).collect();
     let write_count = proposals
         .iter()
         .filter(|p| matches!(p, Ok(Proposal::WriteNote { .. })))
@@ -307,6 +307,15 @@ fn judge(
     for proposal in proposals.iter().flatten() {
         if let Proposal::WriteNote { path, .. } = proposal {
             batch_stems.insert(stem_of(path), path.clone());
+        }
+    }
+    // A body link to a note that does not exist is plain text, not a reason to reject the group
+    // and pay for a retry (#26: one such link stopped a nightly run three times).
+    for proposal in proposals.iter_mut().flatten() {
+        if let Proposal::WriteNote { content, .. } = proposal {
+            *content = unlink_unknown(content, |t| {
+                existing.stems.contains_key(t) || batch_stems.contains_key(t)
+            });
         }
     }
     // Facts of the notes proposed in this response. A note whose frontmatter cannot be read has
@@ -380,6 +389,38 @@ fn judge(
     }
 }
 
+/// Replaces `[[target|label]]` in the body with `label` (or `target`) when `known(target)` is
+/// false. The frontmatter is left alone: its links (`supersedes`) still go to check 9.
+fn unlink_unknown(content: &str, known: impl Fn(&str) -> bool) -> String {
+    let body_at = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.find("\n---").map(|i| i + 4 + 4))
+        .unwrap_or(0)
+        .min(content.len());
+    let (head, mut rest) = content.split_at(body_at);
+    let mut out = head.to_owned();
+    while let Some(start) = rest.find("[[") {
+        let Some(len) = rest[start + 2..].find("]]") else {
+            break;
+        };
+        let inner = &rest[start + 2..start + 2 + len];
+        let (target, label) = match inner.split_once('|') {
+            Some((t, l)) => (t, l),
+            None => (inner, inner),
+        };
+        let stem = target.split('#').next().unwrap_or("").trim();
+        out.push_str(&rest[..start]);
+        if !stem.is_empty() && known(stem) {
+            out.push_str(&rest[start..start + 4 + len]);
+        } else {
+            out.push_str(label.trim());
+        }
+        rest = &rest[start + 4 + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn response_violation(message: impl Into<String>) -> Violation {
     Violation {
         check: CHECK_RESPONSE,
@@ -409,6 +450,17 @@ pub(crate) fn stem_of(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_body_links_become_text() {
+        let note = "---\nsupersedes: [\"[[gone]]\"]\n---\n# T\nsee [[known]], [[gone|그 결정]], [[x#h]] and [[open\n";
+        let out = super::unlink_unknown(note, |t| t == "known");
+        assert_eq!(
+            out,
+            "---\nsupersedes: [\"[[gone]]\"]\n---\n# T\nsee [[known]], 그 결정, x#h and [[open\n"
+        );
+        assert_eq!(super::unlink_unknown("no fm [[a]]", |_| false), "no fm a");
+    }
+
     use std::collections::VecDeque;
     use std::future::Future;
     use std::sync::Mutex;
