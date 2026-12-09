@@ -83,4 +83,4 @@ journalctl -u cookie-discord -f ; journalctl --user -u hermes-gateway -f
 
 - `llm-proxy` refuses `X-Cookie-Priority: batch` calls (429) once the key reports fewer remaining credits than `LLM_PROXY_BATCH_FLOOR` (default 4000) for the KST day. People keep that share.
 - Each proxied call logs `tokens_in`, `tokens_out`, `credits_left` and `interactive`. Daily view: `journalctl -u llm-proxy --since today -o cat | grep proxied`.
-- `deploy/wiki-nightly.sh` (cron `0 17 * * *`, 02:00 KST) runs the wiki generator in runs of 30 records, at most 6 runs, with `LLM_PRIORITY=batch` and its own cap `LLM_DAILY_CREDIT_LIMIT=3000`. Each run commits, so a quota stop loses one small run only. Log: `/opt/cookie/data/wiki-nightly.log`.
+- `deploy/wiki-nightly.sh` (cron `0 17 * * *`, 02:00 KST) runs the wiki generator in runs of 30 records from `WIKI_SINCE` (default 2026-11-01) on, at most 6 runs, with `LLM_PRIORITY=batch` and its own cap `LLM_DAILY_CREDIT_LIMIT=3000`. Each run commits, so a quota stop loses one small run only. Log: `/opt/cookie/data/wiki-nightly.log`.
