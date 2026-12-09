@@ -16,11 +16,14 @@ export DATABASE_PATH=/opt/cookie/data/cookie.db
 WIKI=/opt/cookie/wiki
 RUNS=${WIKI_RUNS:-6}
 PER_RUN=${WIKI_PER_RUN:-30}
+# Only records from this date on (KST). seq order is not time order (repos were imported one
+# by one), so a date filter is how recent work gets into the wiki first. Older ones are skipped.
+SINCE=${WIKI_SINCE:-2026-11-01}
 IN=/opt/cookie/data/wiki-input/nightly.jsonl
 
 for i in $(seq 1 "$RUNS"); do
   after=$(cat "$WIKI/.llm-wiki/last_seq" 2>/dev/null || echo 0)
-  bin/cookie-export --after "$after" --limit "$PER_RUN" > "$IN" 2> "$IN.trailer" || { echo "$(date -u +%FT%TZ) export failed"; exit 2; }
+  bin/cookie-export --after "$after" --since "$SINCE" --limit "$PER_RUN" > "$IN" 2> "$IN.trailer" || { echo "$(date -u +%FT%TZ) export failed"; exit 2; }
   rows=$(wc -l < "$IN")
   echo "$(date -u +%FT%TZ) run $i after=$after rows=$rows"
   [ "$rows" -eq 0 ] && break
