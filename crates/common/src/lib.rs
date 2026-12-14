@@ -10,6 +10,7 @@ pub mod secret;
 pub mod time;
 pub mod todo;
 pub mod todo_judgment;
+pub mod wiki;
 
 pub use audit::AuditEntry;
 pub use config::{Config, ConfigError};

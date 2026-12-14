@@ -4,16 +4,20 @@
 //!
 //! Env: DATABASE_PATH (default `data/cookie.db`, relative to the working directory).
 //! The DB is opened read-only. Tools return masked, stored text only; nothing is written.
+//! `WIKI_DIR` plus the LLM env adds `draft_todos` (#38), which returns drafts and writes nothing.
 //! `--allow-propose` (give it to the facilitator bot only) opens the DB read-write and adds
 //! `propose_todo`, which can only add a to-do candidate. A person still approves each candidate
 //! on its Discord card before anything reaches Hub (#32).
 //! Nothing is logged to stdout except protocol messages; stderr gets counts, never text.
+
+mod draft;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use common::{Db, FeedRow, NewTodo, mask_sensitive};
+use draft::Drafter;
 use serde_json::{Value, json};
 
 const PROTOCOL: &str = "2025-06-18";
@@ -24,7 +28,7 @@ const SNIPPET: usize = 400;
 /// Characters of text `get_record` returns at most.
 const MAX_TEXT: usize = 20_000;
 
-fn tools(propose: bool) -> Value {
+fn tools(propose: bool, drafting: bool) -> Value {
     let mut list = json!([
         {
             "name": "search_records",
@@ -54,6 +58,19 @@ fn tools(propose: bool) -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         }
     ]);
+    if drafting {
+        list.as_array_mut().unwrap().push(json!({
+            "name": "draft_todos",
+            "description": "Draft to-do items for one project from its wiki notes (#38). Returns drafts only: every item has status 'draft', the wiki notes it rests on, and an assignee only when a cited note names one. Nothing is saved or registered; a person reviews and approves.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Project name, e.g. 'expo' (see list_projects)"}
+                },
+                "required": ["project"]
+            }
+        }));
+    }
     if propose {
         list.as_array_mut().unwrap().push(json!({
             "name": "propose_todo",
@@ -169,7 +186,13 @@ fn propose_todo(db: &Db, args: &Value) -> Result<Value> {
 }
 
 /// Runs one tool. Errors become `isError` results, not protocol errors.
-fn call_tool(db: &Db, name: &str, args: &Value, propose: bool) -> Result<Value> {
+fn call_tool(
+    db: &Db,
+    name: &str,
+    args: &Value,
+    propose: bool,
+    drafter: Option<&Drafter>,
+) -> Result<Value> {
     Ok(match name {
         "search_records" => {
             let Some(query) = str_arg(args, "query") else {
@@ -203,12 +226,21 @@ fn call_tool(db: &Db, name: &str, args: &Value, propose: bool) -> Result<Value> 
             })).collect::<Vec<_>>()
         }),
         "propose_todo" if propose => propose_todo(db, args)?,
+        "draft_todos" if let Some(drafter) = drafter => {
+            let Some(project) = str_arg(args, "project") else {
+                bail!("project is required");
+            };
+            if project.chars().count() > 100 {
+                bail!("project is longer than 100 characters");
+            }
+            drafter.draft(project)?
+        }
         other => bail!("unknown tool {other}"),
     })
 }
 
 /// The reply to one JSON-RPC message, or None for a notification.
-fn handle(db: &Db, msg: &Value, propose: bool) -> Option<Value> {
+fn handle(db: &Db, msg: &Value, propose: bool, drafter: Option<&Drafter>) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg["method"].as_str().unwrap_or("");
     let result = match method {
@@ -218,12 +250,12 @@ fn handle(db: &Db, msg: &Value, propose: bool) -> Option<Value> {
             "serverInfo": {"name": "cookie", "version": env!("CARGO_PKG_VERSION")},
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools(propose) }),
+        "tools/list" => json!({ "tools": tools(propose, drafter.is_some()) }),
         "tools/call" => {
             let p = &msg["params"];
             let name = p["name"].as_str().unwrap_or("");
             let args = p.get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(db, name, &args, propose) {
+            match call_tool(db, name, &args, propose, drafter) {
                 Ok(v) => json!({
                     "content": [{"type": "text", "text": v.to_string()}],
                     "structuredContent": v,
@@ -258,6 +290,7 @@ fn main() -> Result<()> {
         Db::open_read_only(&path)
     }
     .with_context(|| format!("open {}", path.display()))?;
+    let drafter = Drafter::from_env();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -266,7 +299,7 @@ fn main() -> Result<()> {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&db, &msg, propose),
+            Ok(msg) => handle(&db, &msg, propose, drafter.as_ref()),
             Err(_) => Some(json!({
                 "jsonrpc": "2.0", "id": null,
                 "error": {"code": -32700, "message": "parse error"},
@@ -321,6 +354,7 @@ mod tests {
             db,
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
             propose,
+            None,
         )
         .unwrap();
         r["result"].clone()
@@ -329,13 +363,14 @@ mod tests {
     #[test]
     fn protocol_basics() {
         let db = db();
-        let init = handle(&db, &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}), false).unwrap();
+        let init = handle(&db, &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}), false, None).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "cookie");
         assert!(
             handle(
                 &db,
                 &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                false
+                false,
+                None
             )
             .is_none()
         );
@@ -343,6 +378,7 @@ mod tests {
             &db,
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
@@ -350,10 +386,17 @@ mod tests {
             &db,
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             true,
+            None,
         )
         .unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
-        let bad = handle(&db, &json!({"jsonrpc":"2.0","id":3,"method":"nope"}), false).unwrap();
+        let bad = handle(
+            &db,
+            &json!({"jsonrpc":"2.0","id":3,"method":"nope"}),
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(bad["error"]["code"], -32601);
     }
 

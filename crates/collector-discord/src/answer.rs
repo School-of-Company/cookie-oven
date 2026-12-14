@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use common::FeedRow;
+use common::wiki::{field, is_team_active, read_notes, split_note};
 use llm_budget::{BudgetConfig, BudgetedClient, Purpose, SystemClock};
 use llm_client::{ApiKey, ChatRequest, ClientConfig, LlmClient, Message, ReqwestTransport};
 use tracing::{info, warn};
@@ -38,26 +39,13 @@ impl From<FeedRow> for Doc {
     }
 }
 
-/// `(frontmatter, body)`; no frontmatter gives `("", text)`.
-fn split_note(text: &str) -> (&str, &str) {
-    text.strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .unwrap_or(("", text))
-}
-
-fn field<'a>(fm: &'a str, key: &str) -> Option<&'a str> {
-    fm.lines()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-        .map(|v| v.trim().trim_matches('"'))
-}
-
 /// Active, team-visible notes that contain the most keywords. `notes` is `(path, text)`.
 fn pick_notes(notes: Vec<(String, String)>, words: &[String]) -> Vec<Doc> {
     let mut scored: Vec<(usize, Doc)> = notes
         .into_iter()
         .filter_map(|(path, text)| {
             let (fm, body) = split_note(&text);
-            if field(fm, "status") != Some("active") || field(fm, "visibility") != Some("team") {
+            if !is_team_active(fm) {
                 return None;
             }
             let lower = text.to_lowercase();
@@ -77,30 +65,6 @@ fn pick_notes(notes: Vec<(String, String)>, words: &[String]) -> Vec<Doc> {
         .collect();
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
     scored.into_iter().map(|(_, d)| d).take(MAX_NOTES).collect()
-}
-
-/// Every `.md` under `<WIKI_DIR>/notes`, as `(path relative to WIKI_DIR, text)`.
-// shortcut: reads all notes per question; fine for hundreds of notes, index them past ~5k.
-fn read_notes(wiki: &std::path::Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut dirs = vec![wiki.join("notes")];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                dirs.push(p);
-            } else if p.extension().is_some_and(|x| x == "md")
-                && let Ok(text) = std::fs::read_to_string(&p)
-            {
-                let rel = p.strip_prefix(wiki).unwrap_or(&p).display().to_string();
-                out.push((rel, text));
-            }
-        }
-    }
-    out
 }
 
 const SYSTEM: &str = "You answer team questions for a school dev club. Use ONLY the numbered \
