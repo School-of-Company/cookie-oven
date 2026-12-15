@@ -255,7 +255,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "common",
+ "llm-budget",
+ "llm-client",
+ "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
