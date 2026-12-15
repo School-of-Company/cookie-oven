@@ -35,17 +35,41 @@ pub struct Note {
     pub text: String,
 }
 
-/// Team-visible active notes whose frontmatter names `project` (in a source repo, a tag or the
-/// title), case-insensitive.
-// shortcut: matches the project word in frontmatter, not the alias table; add a `project:` field
-// to notes when one word stops being enough.
+/// True when `project` is a whole word of the note's `title`, `tags` or `source` entries.
+/// Other keys (`status: active`, `visibility: team`, `code_paths`) never match.
+// shortcut: matches the project word, not the alias table; add a `project:` field to notes when
+// one word stops being enough.
+fn names_project(fm: &str, want: &str) -> bool {
+    let mut key = "";
+    fm.lines().any(|line| {
+        let value = match line
+            .strip_prefix("  - ")
+            .or_else(|| line.strip_prefix("- "))
+        {
+            Some(item) => item,
+            None => {
+                let Some((k, v)) = line.split_once(':') else {
+                    return false;
+                };
+                key = k.trim();
+                v
+            }
+        };
+        matches!(key, "title" | "tags" | "source")
+            && value
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.to_lowercase() == want)
+    })
+}
+
+/// Team-visible active notes that name `project` (see `names_project`), case-insensitive.
 pub fn pick_notes(notes: Vec<(String, String)>, project: &str) -> Vec<Note> {
     let want = project.trim().to_lowercase();
     let mut picked: Vec<Note> = notes
         .into_iter()
         .filter_map(|(path, text)| {
             let (fm, body) = split_note(&text);
-            (is_team_active(fm) && fm.to_lowercase().contains(&want)).then(|| Note {
+            (is_team_active(fm) && names_project(fm, &want)).then(|| Note {
                 title: field(fm, "title").unwrap_or(&path).to_owned(),
                 text: body.trim().chars().take(NOTE_CHARS).collect(),
                 path,
@@ -212,13 +236,16 @@ impl Drafter {
             bail!("no active team wiki notes mention project {project}");
         }
         let req = prompt(project, &notes);
+        // Per-project call limit: one shared id would let one busy caller use up everyone's day.
+        // Only projects with notes get this far, so made-up names cannot mint new allowances.
+        let budget_id = format!("draft:{}", project.trim().to_lowercase());
         // The API has no tool_choice, so the model now and then answers in prose; ask once more.
         let mut tries = 0;
         let raw: RawDrafts = loop {
             tries += 1;
             let out = self
                 .rt
-                .block_on(self.model.call(Purpose::Draft, Some("mcp"), &req))
+                .block_on(self.model.call(Purpose::Draft, Some(&budget_id), &req))
                 .map_err(|e| {
                     if e.is_blocked() {
                         anyhow::anyhow!("today's AI budget is used up; try again tomorrow")
@@ -317,6 +344,34 @@ mod tests {
             picked.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(),
             ["Expo 회의", "A"]
         );
+        // Keys like `status: active` and `visibility: team` or code paths are not project names.
+        let none = pick_notes(
+            vec![
+                ("notes/a.md".into(), note("A", "active", "team", "\"expo\"", "x")),
+                (
+                    "notes/f.md".into(),
+                    "---\ntitle: \"F\"\nstatus: active\nvisibility: team\nsource:\n  - \"github:School-of-Company/Bitgouel-Server#4\"\ncode_paths:\n  - \"expo/x.kt\"\n---\nx\n".into(),
+                ),
+            ],
+            "team",
+        );
+        assert!(none.is_empty());
+        let a = pick_notes(
+            vec![(
+                "notes/a.md".into(),
+                note("Alpha", "active", "team", "\"expo\"", "x"),
+            )],
+            "a",
+        );
+        assert!(a.is_empty(), "one letter must not match inside words");
+        let from_source = pick_notes(
+            vec![(
+                "notes/f.md".into(),
+                "---\ntitle: \"F\"\nstatus: active\nvisibility: team\nsource:\n  - \"github:School-of-Company/Bitgouel-Server#4\"\ncode_paths:\n  - \"expo/x.kt\"\n---\nx\n".into(),
+            )],
+            "bitgouel",
+        );
+        assert_eq!(from_source.len(), 1);
         let dated = pick_notes(
             vec![
                 (
