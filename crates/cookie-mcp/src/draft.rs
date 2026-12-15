@@ -52,10 +52,14 @@ pub fn pick_notes(notes: Vec<(String, String)>, project: &str) -> Vec<Note> {
             })
         })
         .collect();
-    // Newest file names sort last in the generator's naming; the order only has to be stable.
-    picked.sort_by(|a, b| b.path.cmp(&a.path));
+    // Note file names start with their date, so the newest notes come first across folders.
+    picked.sort_by(|a, b| file_name(&b.path).cmp(file_name(&a.path)));
     picked.truncate(MAX_NOTES);
     picked
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 const SYSTEM: &str = "You draft to-do items for a school dev club project. Use ONLY the numbered \
@@ -207,29 +211,35 @@ impl Drafter {
         if notes.is_empty() {
             bail!("no active team wiki notes mention project {project}");
         }
-        let out = self
-            .rt
-            .block_on(
-                self.model
-                    .call(Purpose::Draft, Some("mcp"), &prompt(project, &notes)),
-            )
-            .map_err(|e| {
-                if e.is_blocked() {
-                    anyhow::anyhow!("today's AI budget is used up; try again tomorrow")
-                } else {
-                    anyhow::anyhow!("AI call failed: {e}")
+        let req = prompt(project, &notes);
+        // The API has no tool_choice, so the model now and then answers in prose; ask once more.
+        let mut tries = 0;
+        let raw: RawDrafts = loop {
+            tries += 1;
+            let out = self
+                .rt
+                .block_on(self.model.call(Purpose::Draft, Some("mcp"), &req))
+                .map_err(|e| {
+                    if e.is_blocked() {
+                        anyhow::anyhow!("today's AI budget is used up; try again tomorrow")
+                    } else {
+                        anyhow::anyhow!("AI call failed: {e}")
+                    }
+                })?;
+            match out.response.tool_call(FUNC) {
+                Some(call) => {
+                    break call
+                        .parse_arguments()
+                        .context("the model returned malformed drafts")?;
                 }
-            })?;
-        let raw: RawDrafts = out
-            .response
-            .tool_call(FUNC)
-            .context("the model did not return drafts")?
-            .parse_arguments()
-            .context("the model returned malformed drafts")?;
+                None if tries < 2 => continue,
+                None => bail!("the model did not return drafts"),
+            }
+        };
         let returned = raw.items.len();
         let items = validate(raw.items, &notes);
         eprintln!(
-            "draft_todos: notes={} returned={returned} kept={}",
+            "draft_todos: notes={} tries={tries} returned={returned} kept={}",
             notes.len(),
             items.len()
         );
@@ -307,6 +317,20 @@ mod tests {
             picked.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(),
             ["Expo 회의", "A"]
         );
+        let dated = pick_notes(
+            vec![
+                (
+                    "notes/topic/2023-10-01-old.md".into(),
+                    note("old", "active", "team", "\"expo\"", "x"),
+                ),
+                (
+                    "notes/decision/2026-11-01-new.md".into(),
+                    note("new", "active", "team", "\"expo\"", "x"),
+                ),
+            ],
+            "expo",
+        );
+        assert_eq!(dated[0].title, "new");
     }
 
     #[test]
