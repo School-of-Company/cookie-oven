@@ -36,7 +36,8 @@ The header is the balance after its own call's charge (non-streamed responses; `
 does not stream). So the header's call is not subtracted again. If streaming is added, a
 streamed header shows the balance before its own charge, and this rule must be checked again.
 
-The header used is the one with the latest completion (`finished_seq`), not the latest approval.
+The header used is the one whose response arrived last (`responded_at`, in ms). Ties and rows
+from before that column use the completion order (`finished_seq`). Not the latest approval.
 
 The estimate (see `src/estimate.rs` for the reasons) is 1 token per character plus 16 per
 message, all as new input, plus `max_tokens` output, plus 30 credits per image.
@@ -61,6 +62,7 @@ One row per attempt, in its own SQLite file (`LLM_DATABASE_PATH`). Credit column
 | `credit_units` | Actual cost; the estimate when blocked; 0 for a failure the provider does not bill, the estimate when it may have billed |
 | `remaining_credit_units` | `X-RateLimit-Remaining-Credits` of the response |
 | `outcome` | `allowed`, `failed`, `blocked` |
+| `responded_at` | Unix milliseconds when the response arrived. NULL for rows from before this column, and while running or when blocked. |
 | `finished_seq` | Completion order in this database. NULL while running or when blocked. |
 | `block_reason`, `error_kind` | Why it was blocked; `LlmError::kind()` of a failure |
 
