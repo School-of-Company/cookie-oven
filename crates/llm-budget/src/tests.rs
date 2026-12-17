@@ -750,3 +750,41 @@ async fn transport_failure_stores_its_specific_error_kind() {
 
     assert_eq!(rows(&b)[0].error_kind.as_deref(), Some("transport_timeout"));
 }
+
+#[tokio::test]
+async fn quota_block_holds_when_the_result_write_keeps_failing() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![Reply::Err(LlmError::QuotaExhausted)]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    b.fail_finishes.store(100, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    assert!(matches!(err, BudgetError::ProviderQuotaExhausted));
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn quota_block_set_in_memory_is_released_on_the_next_day_when_write_fails() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![
+        Reply::Err(LlmError::QuotaExhausted),
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: None,
+        },
+    ]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    b.fail_finishes.store(100, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    clock.0.store(MIDNIGHT_KST + SECS_PER_DAY, Ordering::SeqCst);
+    b.call(Purpose::Ask, None, &req).await.unwrap();
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+}

@@ -113,6 +113,9 @@ pub struct BudgetedClient<C, K = SystemClock> {
     clock: K,
     config: BudgetConfig,
     conn: Mutex<Connection>,
+    /// Budget day of the last `QuotaExhausted` answer seen by this process. Set before the
+    /// result is written, so a failed write cannot lose the block. Per process only.
+    quota_blocked_day: Mutex<Option<i64>>,
     /// Test seam: the next this-many result writes fail.
     #[cfg(test)]
     fail_finishes: AtomicUsize,
@@ -145,6 +148,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             clock,
             config,
             conn: Mutex::new(conn),
+            quota_blocked_day: Mutex::new(None),
             #[cfg(test)]
             fail_finishes: AtomicUsize::new(0),
         }
@@ -196,6 +200,12 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 error_kind: Some(e.kind()),
             },
         };
+        if matches!(result, Err(LlmError::QuotaExhausted)) {
+            *self
+                .quota_blocked_day
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(self.day_of(self.clock.now_unix()));
+        }
         self.record_finish(id, &finish).await;
         Ok(result?)
     }
@@ -295,7 +305,12 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             None => 0,
         };
         let left = self.credits_left(&tx, day)?;
-        let refusal = if store::quota_exhausted_on(&tx, day)? {
+        let memory_blocked = *self
+            .quota_blocked_day
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            == Some(day);
+        let refusal = if memory_blocked || store::quota_exhausted_on(&tx, day)? {
             Some(BudgetError::ProviderQuotaExhausted)
         } else if user_id.is_some() && user_calls >= self.config.user_daily_calls {
             Some(BudgetError::UserCallLimitExceeded {

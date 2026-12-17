@@ -22,7 +22,10 @@ usage every day at 00:00 KST, so the default offset of 9 hours matches it (confi
 Hub screen). A call counts on the day it finishes. Its checks use the day it was approved.
 Checks run in this order:
 
-1. The provider answered `insufficient_quota` today -> blocked (`provider_quota`).
+1. The provider answered `insufficient_quota` today -> blocked (`provider_quota`). The
+   process that got that answer also blocks in memory, even if its record could not be
+   written. This memory is per process only. Other processes see the block only through the
+   database row.
 2. `user_id` set and that user already made `LLM_USER_DAILY_CALL_LIMIT` calls -> blocked
    (`user_call_limit`). Calls without a user skip this check.
 3. The estimate is larger than the credits left -> blocked (`daily_credits`). Credits left =
