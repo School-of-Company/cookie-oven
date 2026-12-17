@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     outcome                TEXT NOT NULL CHECK (outcome IN ('allowed', 'failed', 'blocked')),
     block_reason           TEXT,
     error_kind             TEXT,
-    finished_seq           INTEGER
+    finished_seq           INTEGER,
+    responded_at           INTEGER
 );
 CREATE INDEX IF NOT EXISTS llm_calls_day_user ON llm_calls (day, user_id);
 ";
@@ -73,6 +74,18 @@ pub(crate) struct Finish<'a> {
     pub credit_units: u64,
     pub remaining_credit_units: Option<u64>,
     pub error_kind: Option<&'a str>,
+    /// Unix milliseconds when the provider response arrived. `None` for rows from before this
+    /// column existed.
+    pub responded_at: Option<i64>,
+}
+
+/// The remaining-credits header that is chosen as the latest balance.
+pub(crate) struct Header {
+    /// Ordering key 1: arrival time in ms (0 when unknown, for rows from before the column).
+    responded_at: i64,
+    /// Ordering key 2: completion order.
+    finished_seq: i64,
+    pub remaining: u64,
 }
 
 /// Creates the table and, for a database made before `finished_seq`, adds that column.
@@ -95,6 +108,15 @@ pub(crate) fn init(mut conn: Connection) -> rusqlite::Result<Connection> {
               WHERE finished_seq IS NULL AND outcome != 'blocked';",
         )?;
     }
+    // Rows from before this column keep NULL. They order by `finished_seq` alone.
+    let has_responded: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('llm_calls') WHERE name = 'responded_at'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_responded {
+        tx.execute_batch("ALTER TABLE llm_calls ADD COLUMN responded_at INTEGER;")?;
+    }
     tx.commit()?;
     Ok(conn)
 }
@@ -112,29 +134,37 @@ pub(crate) fn spent_on(conn: &Connection, day: i64) -> rusqlite::Result<u64> {
 
 /// The remaining-credits header with the latest finish on `day`, as (`finished_seq`, units).
 /// Order is completion order, not approval order.
-pub(crate) fn last_header_on(conn: &Connection, day: i64) -> rusqlite::Result<Option<(i64, u64)>> {
+pub(crate) fn last_header_on(conn: &Connection, day: i64) -> rusqlite::Result<Option<Header>> {
     conn.query_row(
-        "SELECT finished_seq, remaining_credit_units FROM llm_calls
+        "SELECT COALESCE(responded_at, 0), finished_seq, remaining_credit_units FROM llm_calls
          WHERE day = ?1 AND remaining_credit_units IS NOT NULL AND finished_seq IS NOT NULL
-         ORDER BY finished_seq DESC LIMIT 1",
+         ORDER BY COALESCE(responded_at, 0) DESC, finished_seq DESC LIMIT 1",
         [day],
-        |r| Ok((r.get(0)?, to_u64(r.get(1)?))),
+        |r| {
+            Ok(Header {
+                responded_at: r.get(0)?,
+                finished_seq: r.get(1)?,
+                remaining: to_u64(r.get(2)?),
+            })
+        },
     )
     .optional()
 }
 
-/// Credits of non-blocked calls on `day` that are still running or finished after the header
-/// row `header_seq`. The header row itself is not counted.
+/// Credits of non-blocked calls on `day` that are still running or whose response arrived after
+/// `header`, in the same order as [`last_header_on`]. The header row itself is not counted.
 pub(crate) fn spent_after_header(
     conn: &Connection,
     day: i64,
-    header_seq: i64,
+    header: &Header,
 ) -> rusqlite::Result<u64> {
     let v: i64 = conn.query_row(
         "SELECT COALESCE(SUM(credit_units), 0) FROM llm_calls
          WHERE day = ?1 AND outcome != 'blocked'
-           AND (finished_seq IS NULL OR finished_seq > ?2)",
-        params![day, header_seq],
+           AND (finished_seq IS NULL
+                OR COALESCE(responded_at, 0) > ?2
+                OR (COALESCE(responded_at, 0) = ?2 AND finished_seq > ?3))",
+        params![day, header.responded_at, header.finished_seq],
         |r| r.get(0),
     )?;
     Ok(to_u64(v))
@@ -189,6 +219,7 @@ pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>, day: i64) -> ru
         "UPDATE llm_calls SET outcome = ?2, input_tokens = ?3, cached_tokens = ?4,
                               output_tokens = ?5, credit_units = ?6,
                               remaining_credit_units = ?7, error_kind = ?8, day = ?9,
+                              responded_at = ?10,
                               finished_seq = (SELECT COALESCE(MAX(finished_seq), 0) + 1
                                               FROM llm_calls WHERE id != ?1)
          WHERE id = ?1",
@@ -202,6 +233,7 @@ pub(crate) fn finish(conn: &Connection, id: i64, f: &Finish<'_>, day: i64) -> ru
             f.remaining_credit_units.map(to_i64),
             f.error_kind,
             day,
+            f.responded_at,
         ],
     )?;
     Ok(())

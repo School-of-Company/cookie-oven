@@ -56,6 +56,11 @@ impl Purpose {
 pub trait Clock {
     /// Unix seconds, UTC.
     fn now_unix(&self) -> i64;
+
+    /// Unix milliseconds, UTC. Orders provider responses. Defaults to whole seconds.
+    fn now_millis(&self) -> i64 {
+        self.now_unix().saturating_mul(1000)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -66,6 +71,12 @@ impl Clock for SystemClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
+    fn now_millis(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
     }
 }
 
@@ -171,6 +182,8 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
 
         // The DB lock is not held across the await.
         let result = self.client.chat(req).await;
+        // Taken on arrival, before any result write can wait. It orders the header balances.
+        let responded_at = Some(self.clock.now_millis());
 
         let finish = match &result {
             Ok(out) => {
@@ -183,6 +196,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                     credit_units: u.credits(est.images).0,
                     remaining_credit_units: out.remaining_credits.map(|c| c.0),
                     error_kind: None,
+                    responded_at,
                 }
             }
             Err(e) => Finish {
@@ -198,6 +212,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 },
                 remaining_credit_units: None,
                 error_kind: Some(e.kind()),
+                responded_at,
             },
         };
         if matches!(result, Err(LlmError::QuotaExhausted)) {
@@ -278,8 +293,8 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             .daily_limit
             .saturating_sub(Credits(store::spent_on(conn, day)?));
         let provider = match store::last_header_on(conn, day)? {
-            Some((seq, remaining)) => Credits(remaining)
-                .saturating_sub(Credits(store::spent_after_header(conn, day, seq)?)),
+            Some(header) => Credits(header.remaining)
+                .saturating_sub(Credits(store::spent_after_header(conn, day, &header)?)),
             None => ours,
         };
         Ok(ours.min(provider))
