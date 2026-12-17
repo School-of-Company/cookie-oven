@@ -790,6 +790,28 @@ async fn quota_block_set_in_memory_is_released_on_the_next_day_when_write_fails(
     assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test]
+async fn quota_block_day_is_not_moved_back_by_a_late_earlier_day_reply() {
+    let clock = clock_at(MIDNIGHT_KST + SECS_PER_DAY);
+    let fake = FakeChat::new(vec![Reply::Err(LlmError::QuotaExhausted)]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    b.fail_finishes.store(100, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    // Day D+1 blocks D+1.
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    // A reply that arrives late from day D must not release the block for D+1.
+    clock.0.store(MIDNIGHT_KST, Ordering::SeqCst);
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    clock.0.store(MIDNIGHT_KST + SECS_PER_DAY, Ordering::SeqCst);
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    assert!(matches!(err, BudgetError::ProviderQuotaExhausted));
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+}
+
 /// Clock in milliseconds. `now_unix` is the same clock in whole seconds.
 struct MsClock(AtomicI64);
 

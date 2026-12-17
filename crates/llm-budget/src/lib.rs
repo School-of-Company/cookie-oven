@@ -216,10 +216,13 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             },
         };
         if matches!(result, Err(LlmError::QuotaExhausted)) {
-            *self
+            // Keeps the later day. A late reply from an earlier day must not shorten the block.
+            let day = self.day_of(self.clock.now_unix());
+            let mut blocked = self
                 .quota_blocked_day
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(self.day_of(self.clock.now_unix()));
+                .unwrap_or_else(PoisonError::into_inner);
+            *blocked = Some(blocked.map_or(day, |old| old.max(day)));
         }
         self.record_finish(id, &finish).await;
         Ok(result?)
