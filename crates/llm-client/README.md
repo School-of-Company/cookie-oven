@@ -35,7 +35,7 @@ let out = client.chat(&req).await?;
 |---|---|
 | Concurrency | 1 chat and 2 embedding requests at a time per key: a semaphore in the process, and exclusive lock files `chat-0.lock`, `embed-0.lock`, `embed-1.lock` in `LLM_LOCK_DIR` across processes. Wait limit: `ClientConfig::lock_timeout` (600 s). |
 | Retries | 502 and 503 only. Exponential backoff from 1 s, `LLM_MAX_RETRIES` extra attempts. |
-| Errors | `LlmError`: `QuotaExhausted` (429 `insufficient_quota`), `RateLimited` (429), `Upstream` (502), `Unavailable` (503), `Unauthorized` (401, key expired after 30 days or wrong), `BadRequest` (400), `TooLarge` (413), `Unprocessable` (422), `Status`, `Transport`, `Decode`, `LockTimeout`, `Lock`. No variant holds prompt, response or error-body text. |
+| Errors | `LlmError`: `QuotaExhausted` (429 `insufficient_quota`), `RateLimited` (429), `Upstream` (502), `Unavailable` (503), `Unauthorized` (401, key expired after 30 days or wrong), `BadRequest` (400), `TooLarge` (413), `Unprocessable` (422), `Status`, `Transport` (`kind()` gives `transport_connect`, `transport_timeout`, `transport_body`, `transport_request` or `transport_other`), `Decode`, `LockTimeout`, `Lock`. No variant holds prompt, response or error-body text. |
 | Credits | `credits` module. Units of 1/10,000 credit. New input 0.001, cached input 0.0001, output 0.03 (thinking included), image 30 per token/image. |
 | Remaining credits | `X-RateLimit-Remaining-Credits` is returned as `ChatOutcome::remaining_credits`. |
 | Secrets | `ApiKey` `Debug` prints `***`. `Debug` on messages and responses prints sizes only. |

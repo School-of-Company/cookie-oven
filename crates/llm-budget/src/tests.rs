@@ -735,3 +735,18 @@ fn database_made_before_finished_seq_gets_the_column_and_old_rows_are_finished()
     let conn = store::init(conn).unwrap();
     assert_eq!(store::spent_on(&conn, 1).unwrap(), 5);
 }
+
+#[tokio::test]
+async fn transport_failure_stores_its_specific_error_kind() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![Reply::Err(LlmError::Transport(
+        llm_client::TransportErrorKind::Timeout,
+    ))]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+
+    b.call(Purpose::Ask, None, &request("p", 10))
+        .await
+        .unwrap_err();
+
+    assert_eq!(rows(&b)[0].error_kind.as_deref(), Some("transport_timeout"));
+}
