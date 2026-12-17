@@ -15,6 +15,7 @@
 - 결정: `BudgetedClient`는 `QuotaExhausted`를 받으면 결과 기록을 쓰기 전에 그날 번호를 메모리에 둔다. 호출 전 검사는 그 날짜와 같으면 막는다.
 - 이유: 기록 쓰기가 계속 실패하면 DB의 `insufficient_quota` 행이 없다. 그러면 다음 호출이 막히지 않는다.
 - 한계: 메모리 값은 프로세스마다 따로 있다. 다른 프로세스는 DB 행으로만 막힌다. README에도 적었다.
+- 날짜 규칙: 저장하는 날짜는 기존 값과 새 값 중 큰 값만 쓴다(단조 증가). 이유: 더 이른 날짜의 늦은 `QuotaExhausted` 응답이 이미 설정된 차단을 풀면 안 되기 때문이다. 재현 테스트 `quota_block_day_is_not_moved_back_by_a_late_earlier_day_reply`로 확인했다.
 
 ### 잔액 헤더는 응답 도착 시각 순서로 고른다
 
