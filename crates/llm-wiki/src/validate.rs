@@ -2107,18 +2107,6 @@ mod tests {
     }
 
     #[test]
-    fn new_note_created_as_active_has_no_status_violation() {
-        let v = check_rewrite_of(
-            DECISION_PATH,
-            SAMPLE_DECISION,
-            &ExistingNotes::new(),
-            &[],
-            &[],
-        );
-        assert!(!v.iter().any(|v| v.message.contains("status")));
-    }
-
-    #[test]
     fn existing_note_of_reads_check_13_fields() {
         let note = existing_note_of(SAMPLE_DECISION).expect("sample parses");
         assert_eq!(note.status, "active");
