@@ -566,3 +566,17 @@ async fn embeddings_come_back_in_input_order() {
         json!({"model": "embeddinggemma-2", "input": ["a", "b"]})
     );
 }
+
+#[test]
+fn transport_error_kinds_have_their_own_names() {
+    let names = [
+        (TransportErrorKind::Connect, "transport_connect"),
+        (TransportErrorKind::Timeout, "transport_timeout"),
+        (TransportErrorKind::Body, "transport_body"),
+        (TransportErrorKind::Request, "transport_request"),
+        (TransportErrorKind::Other, "transport_other"),
+    ];
+    for (kind, name) in names {
+        assert_eq!(LlmError::Transport(kind).kind(), name, "{kind:?}");
+    }
+}

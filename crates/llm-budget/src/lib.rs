@@ -56,6 +56,11 @@ impl Purpose {
 pub trait Clock {
     /// Unix seconds, UTC.
     fn now_unix(&self) -> i64;
+
+    /// Unix milliseconds, UTC. Orders provider responses. Defaults to whole seconds.
+    fn now_millis(&self) -> i64 {
+        self.now_unix().saturating_mul(1000)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -66,6 +71,12 @@ impl Clock for SystemClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
+    fn now_millis(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
     }
 }
 
@@ -113,6 +124,9 @@ pub struct BudgetedClient<C, K = SystemClock> {
     clock: K,
     config: BudgetConfig,
     conn: Mutex<Connection>,
+    /// Budget day of the last `QuotaExhausted` answer seen by this process. Set before the
+    /// result is written, so a failed write cannot lose the block. Per process only.
+    quota_blocked_day: Mutex<Option<i64>>,
     /// Test seam: the next this-many result writes fail.
     #[cfg(test)]
     fail_finishes: AtomicUsize,
@@ -145,6 +159,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             clock,
             config,
             conn: Mutex::new(conn),
+            quota_blocked_day: Mutex::new(None),
             #[cfg(test)]
             fail_finishes: AtomicUsize::new(0),
         }
@@ -167,6 +182,8 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
 
         // The DB lock is not held across the await.
         let result = self.client.chat(req).await;
+        // Taken on arrival, before any result write can wait. It orders the header balances.
+        let responded_at = Some(self.clock.now_millis());
 
         let finish = match &result {
             Ok(out) => {
@@ -179,6 +196,7 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                     credit_units: u.credits(est.images).0,
                     remaining_credit_units: out.remaining_credits.map(|c| c.0),
                     error_kind: None,
+                    responded_at,
                 }
             }
             Err(e) => Finish {
@@ -194,8 +212,18 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
                 },
                 remaining_credit_units: None,
                 error_kind: Some(e.kind()),
+                responded_at,
             },
         };
+        if matches!(result, Err(LlmError::QuotaExhausted)) {
+            // Keeps the later day. A late reply from an earlier day must not shorten the block.
+            let day = self.day_of(self.clock.now_unix());
+            let mut blocked = self
+                .quota_blocked_day
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *blocked = Some(blocked.map_or(day, |old| old.max(day)));
+        }
         self.record_finish(id, &finish).await;
         Ok(result?)
     }
@@ -268,8 +296,8 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             .daily_limit
             .saturating_sub(Credits(store::spent_on(conn, day)?));
         let provider = match store::last_header_on(conn, day)? {
-            Some((seq, remaining)) => Credits(remaining)
-                .saturating_sub(Credits(store::spent_after_header(conn, day, seq)?)),
+            Some(header) => Credits(header.remaining)
+                .saturating_sub(Credits(store::spent_after_header(conn, day, &header)?)),
             None => ours,
         };
         Ok(ours.min(provider))
@@ -295,7 +323,12 @@ impl<C: ChatApi, K: Clock> BudgetedClient<C, K> {
             None => 0,
         };
         let left = self.credits_left(&tx, day)?;
-        let refusal = if store::quota_exhausted_on(&tx, day)? {
+        let memory_blocked = *self
+            .quota_blocked_day
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            == Some(day);
+        let refusal = if memory_blocked || store::quota_exhausted_on(&tx, day)? {
             Some(BudgetError::ProviderQuotaExhausted)
         } else if user_id.is_some() && user_calls >= self.config.user_daily_calls {
             Some(BudgetError::UserCallLimitExceeded {

@@ -480,6 +480,7 @@ fn finished(credits: u64, remaining: Option<u64>) -> Finish<'static> {
         credit_units: credits,
         remaining_credit_units: remaining,
         error_kind: None,
+        responded_at: None,
     }
 }
 
@@ -734,4 +735,187 @@ fn database_made_before_finished_seq_gets_the_column_and_old_rows_are_finished()
     // A second open changes nothing.
     let conn = store::init(conn).unwrap();
     assert_eq!(store::spent_on(&conn, 1).unwrap(), 5);
+}
+
+#[tokio::test]
+async fn transport_failure_stores_its_specific_error_kind() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![Reply::Err(LlmError::Transport(
+        llm_client::TransportErrorKind::Timeout,
+    ))]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+
+    b.call(Purpose::Ask, None, &request("p", 10))
+        .await
+        .unwrap_err();
+
+    assert_eq!(rows(&b)[0].error_kind.as_deref(), Some("transport_timeout"));
+}
+
+#[tokio::test]
+async fn quota_block_holds_when_the_result_write_keeps_failing() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![Reply::Err(LlmError::QuotaExhausted)]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    b.fail_finishes.store(100, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    assert!(matches!(err, BudgetError::ProviderQuotaExhausted));
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn quota_block_set_in_memory_is_released_on_the_next_day_when_write_fails() {
+    let clock = clock_at(MIDNIGHT_KST);
+    let fake = FakeChat::new(vec![
+        Reply::Err(LlmError::QuotaExhausted),
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: None,
+        },
+    ]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    b.fail_finishes.store(100, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    clock.0.store(MIDNIGHT_KST + SECS_PER_DAY, Ordering::SeqCst);
+    b.call(Purpose::Ask, None, &req).await.unwrap();
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn quota_block_day_is_not_moved_back_by_a_late_earlier_day_reply() {
+    let clock = clock_at(MIDNIGHT_KST + SECS_PER_DAY);
+    let fake = FakeChat::new(vec![Reply::Err(LlmError::QuotaExhausted)]);
+    let b = BudgetedClient::open_in_memory(fake, &clock, config(100_000_000, 5)).unwrap();
+    b.fail_finishes.store(100, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    // Day D+1 blocks D+1.
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    // A reply that arrives late from day D must not release the block for D+1.
+    clock.0.store(MIDNIGHT_KST, Ordering::SeqCst);
+    b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    clock.0.store(MIDNIGHT_KST + SECS_PER_DAY, Ordering::SeqCst);
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+
+    assert!(matches!(err, BudgetError::ProviderQuotaExhausted));
+    assert_eq!(b.client.calls.load(Ordering::SeqCst), 2);
+}
+
+/// Clock in milliseconds. `now_unix` is the same clock in whole seconds.
+struct MsClock(AtomicI64);
+
+impl Clock for &MsClock {
+    fn now_unix(&self) -> i64 {
+        self.0.load(Ordering::SeqCst).div_euclid(1000)
+    }
+
+    fn now_millis(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Sets the clock to the next time in `times` while the call runs, so each reply arrives at a
+/// known time.
+struct TimedChat<'a> {
+    inner: FakeChat,
+    clock: &'a MsClock,
+    times: Mutex<Vec<i64>>,
+}
+
+impl ChatApi for TimedChat<'_> {
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatOutcome, LlmError> {
+        let at = {
+            let mut times = self.times.lock().unwrap();
+            if times.len() > 1 {
+                times.remove(0)
+            } else {
+                times[0]
+            }
+        };
+        self.clock.0.store(at, Ordering::SeqCst);
+        self.inner.chat(req).await
+    }
+}
+
+#[tokio::test]
+async fn delayed_result_write_does_not_make_an_older_response_the_latest() {
+    let clock = MsClock(AtomicI64::new(MIDNIGHT_KST * 1000));
+    // Call 1 responds first with a high balance. Call 2 responds later with the real low one.
+    let fake = FakeChat::new(vec![
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: Some(Credits(est(10) * 3)),
+        },
+        Reply::Ok {
+            prompt: MESSAGE_OVERHEAD_TOKENS + 1,
+            cached: 0,
+            output: 10,
+            remaining: Some(Credits(est(10) - 1)),
+        },
+    ]);
+    let chat = TimedChat {
+        inner: fake,
+        clock: &clock,
+        times: Mutex::new(vec![MIDNIGHT_KST * 1000 + 100, MIDNIGHT_KST * 1000 + 900]),
+    };
+    let b = BudgetedClient::open_in_memory(chat, &clock, config(100_000_000, 10)).unwrap();
+    // The first result write of call 1 fails, so call 1 is written after call 2 (after a wait).
+    b.fail_finishes.store(1, Ordering::SeqCst);
+    let req = request("p", 10);
+
+    let (r1, r2) = tokio::join!(
+        b.call(Purpose::Ask, None, &req),
+        b.call(Purpose::Ask, None, &req)
+    );
+    r1.unwrap();
+    r2.unwrap();
+
+    // The real latest balance is est(10) - 1, the response of call 2.
+    let err = b.call(Purpose::Ask, None, &req).await.unwrap_err();
+    assert!(matches!(
+        err,
+        BudgetError::DailyCreditsExceeded { left, .. } if left == Credits(est(10) - 1)
+    ));
+    assert_eq!(b.client.inner.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn database_made_before_responded_at_gets_the_column_and_old_rows_stay_null() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_calls (
+            id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, day INTEGER NOT NULL,
+            model TEXT NOT NULL, purpose TEXT NOT NULL, user_id TEXT,
+            input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL, images INTEGER NOT NULL,
+            credit_units INTEGER NOT NULL, remaining_credit_units INTEGER,
+            outcome TEXT NOT NULL, block_reason TEXT, error_kind TEXT,
+            finished_seq INTEGER);
+         INSERT INTO llm_calls (ts, day, model, purpose, input_tokens, cached_tokens,
+            output_tokens, images, credit_units, remaining_credit_units, outcome, finished_seq)
+            VALUES (0, 1, 'm', 'ask', 0, 0, 0, 0, 5, 77, 'allowed', 1);",
+    )
+    .unwrap();
+
+    let conn = store::init(conn).unwrap();
+
+    let responded: Option<i64> = conn
+        .query_row("SELECT responded_at FROM llm_calls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(responded, None);
+    let header = store::last_header_on(&conn, 1).unwrap().unwrap();
+    assert_eq!(header.remaining, 77);
 }
