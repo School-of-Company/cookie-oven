@@ -11,6 +11,8 @@ export LLM_DATABASE_PATH=/opt/cookie/data/llm-budget.db
 export LLM_USER_DAILY_CALL_LIMIT=200
 # Wiki share of the 10,000 daily credits; people keep the rest.
 export LLM_DAILY_CREDIT_LIMIT=${WIKI_DAILY_CREDITS:-3000}
+# Big groups need long answers: at 4096 tokens they were cut off and failed (#26).
+export LLM_WIKI_MAX_TOKENS=${WIKI_MAX_TOKENS:-8192}
 export DATABASE_PATH=/opt/cookie/data/cookie.db
 
 WIKI=/opt/cookie/wiki
