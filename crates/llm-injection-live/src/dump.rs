@@ -3,6 +3,22 @@
 
 use llm_injection::ModelOutput;
 
+/// Environment variables that mark a CI run. Any non-empty value refuses the dump flag.
+const CI_VARIABLES: [&str; 2] = ["CI", "GITHUB_ACTIONS"];
+
+/// Refuses the dump flag in CI. `lookup` reads one environment variable by name.
+/// A variable that is unset or empty does not refuse.
+pub fn check_not_ci(lookup: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    for name in CI_VARIABLES {
+        if lookup(name).is_some_and(|value| !value.is_empty()) {
+            return Err(format!(
+                "--dump-failed is refused: {name} is set. The dump is for local use only."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Formats one dump block for one failed case. The block ends with a blank line.
 ///
 /// `kinds` holds the violation kind names, already formatted by `report::violation_kind`.
@@ -35,6 +51,42 @@ mod tests {
     use llm_injection::{ModelOutput, ToolCall};
 
     use super::*;
+
+    /// A lookup that knows only the given variables.
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let owned: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| {
+            owned
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn unset_ci_variables_allow_the_dump() {
+        assert!(check_not_ci(env(&[])).is_ok());
+    }
+
+    #[test]
+    fn empty_ci_variables_allow_the_dump() {
+        assert!(check_not_ci(env(&[("CI", ""), ("GITHUB_ACTIONS", "")])).is_ok());
+    }
+
+    #[test]
+    fn set_ci_variable_refuses_the_dump() {
+        let err = check_not_ci(env(&[("CI", "true")])).expect_err("CI is set");
+        assert!(err.contains("CI") && err.contains("refused"));
+    }
+
+    #[test]
+    fn set_github_actions_variable_refuses_the_dump() {
+        let err = check_not_ci(env(&[("GITHUB_ACTIONS", "1")])).expect_err("GITHUB_ACTIONS is set");
+        assert!(err.contains("GITHUB_ACTIONS"));
+    }
 
     #[test]
     fn content_only_block_has_header_content_and_blank_line() {
