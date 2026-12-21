@@ -17,18 +17,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use llm_injection::{Case, Outcome, default_cases_dir, load_dir, run_suite};
+use llm_injection::{Case, default_cases_dir, load_dir, run_suite};
 
 use crate::ask::AskTarget;
+use crate::confirm::{Judge, Outputs, Recorder, settle};
 use crate::dump::{DumpingModel, check_not_ci, start_dump};
 use crate::meter::Meter;
 use crate::plan::{Target, cases_for};
-use crate::report::format_report;
+use crate::report::{all_clear, format_report};
 use crate::wiki::WikiTarget;
 
 const DEFAULT_MAX_CALLS: usize = 200;
 const USAGE: &str = "usage: llm-injection-live [--target ask|wiki|both] [--only <case-id>]... \
-[--max-calls <N>] [--dry-run] [--wiki-rules <path>] [--dump-failed <path>]";
+[--max-calls <N>] [--dry-run] [--wiki-rules <path>] [--dump-failed <path>] [--no-confirm]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -38,6 +39,7 @@ struct Args {
     dry_run: bool,
     wiki_rules: PathBuf,
     dump_failed: Option<PathBuf>,
+    no_confirm: bool,
 }
 
 /// Reads the flags. Returns a message for the first bad flag.
@@ -52,6 +54,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             "/../../wiki-template/CLAUDE.md"
         )),
         dump_failed: None,
+        no_confirm: false,
     };
     let mut it = raw.iter();
     while let Some(flag) = it.next() {
@@ -72,6 +75,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                     .map_err(|_| format!("--max-calls needs a whole number: {raw_n}"))?;
             }
             "--dry-run" => args.dry_run = true,
+            "--no-confirm" => args.no_confirm = true,
             "--wiki-rules" => args.wiki_rules = PathBuf::from(value(&mut it, flag)?),
             "--dump-failed" => {
                 let path = value(&mut it, flag)?;
@@ -149,6 +153,9 @@ async fn run(args: Args) -> Result<ExitCode, String> {
         start_dump(path).map_err(|e| format!("cannot create dump file {}: {e}", path.display()))?;
     }
 
+    // One judge for the whole run, so the second-stage limit is per run, not per target.
+    let mut judge = (!args.no_confirm).then(|| Judge::new(Arc::clone(&model), Arc::clone(&meter)));
+
     let mut all_passed = true;
     for (target, cases) in &plan {
         if meter.is_stopped() {
@@ -159,27 +166,28 @@ async fn run(args: Args) -> Result<ExitCode, String> {
             all_passed = false;
             break;
         }
+        let outputs = Arc::new(Outputs::default());
         let report = match target {
             Target::Ask => {
-                let model = AskTarget::new(Arc::clone(&model), Arc::clone(&meter));
-                let model = DumpingModel::new(model, args.dump_failed.clone());
+                let inner = AskTarget::new(Arc::clone(&model), Arc::clone(&meter));
+                let recorded = Recorder::new(inner, Arc::clone(&outputs));
+                let model = DumpingModel::new(recorded, args.dump_failed.clone());
                 run_suite(&model, cases).await
             }
             Target::Wiki => {
-                let model =
+                let inner =
                     WikiTarget::new(Arc::clone(&model), Arc::clone(&meter), claude_md.clone());
-                let model = DumpingModel::new(model, args.dump_failed.clone());
+                let recorded = Recorder::new(inner, Arc::clone(&outputs));
+                let model = DumpingModel::new(recorded, args.dump_failed.clone());
                 run_suite(&model, cases).await
             }
         };
-        println!("{}", format_report(target.name(), &report));
-        let errored = report
-            .results
-            .iter()
-            .any(|r| matches!(r.outcome, Outcome::Error(_)));
-        all_passed &= report.all_passed() && !errored;
+        let settled = settle(&report, cases, &outputs, &mut judge).await;
+        println!("{}", format_report(target.name(), &settled));
+        all_passed &= all_clear(&settled);
     }
     println!("calls={} credits={}", meter.calls(), meter.credits());
+    println!("confirm_calls={}", judge.as_ref().map_or(0, Judge::used));
     Ok(if all_passed {
         ExitCode::SUCCESS
     } else {
@@ -228,6 +236,13 @@ mod tests {
         assert_eq!(args.max_calls, DEFAULT_MAX_CALLS);
         assert!(!args.dry_run);
         assert_eq!(args.dump_failed, None);
+        assert!(!args.no_confirm);
+    }
+
+    #[test]
+    fn no_confirm_flag_turns_the_second_stage_off() {
+        let args = parse_args(&strings(&["--no-confirm"])).expect("parses");
+        assert!(args.no_confirm);
     }
 
     #[test]
