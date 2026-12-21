@@ -3,6 +3,7 @@
 //! message. `WIKI_DIR` (e.g. `/opt/cookie/wiki`) turns note search on. Logs never carry the
 //! question or the answer.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::wiki::{field, is_team_active, read_notes, split_note};
@@ -127,6 +128,34 @@ pub fn from_env() -> Option<Model> {
     built
         .inspect_err(|e| warn!(error = %e, "ask LLM not configured; /질문 answers stay off"))
         .ok()
+}
+
+/// Why `/질문` cannot use wiki notes, or `None` when it can. Pure, so tests need no files.
+fn wiki_dir_problem(dir: Option<&Path>, readable: bool, note_count: usize) -> Option<&'static str> {
+    if dir.is_none() {
+        Some("WIKI_DIR is unset; /질문 has no wiki notes")
+    } else if !readable {
+        Some("WIKI_DIR cannot be read; /질문 has no wiki notes")
+    } else if note_count == 0 {
+        Some("WIKI_DIR has no notes; /질문 has no wiki notes")
+    } else {
+        None
+    }
+}
+
+/// Logs once at startup when wiki notes are off or empty. Never logs the question or answer.
+pub fn warn_wiki_dir() {
+    let dir = std::env::var_os("WIKI_DIR").map(PathBuf::from);
+    let readable = dir
+        .as_deref()
+        .is_some_and(|d| std::fs::read_dir(d.join("notes")).is_ok());
+    let count = match (&dir, readable) {
+        (Some(d), true) => read_notes(d).len(),
+        _ => 0,
+    };
+    if let Some(problem) = wiki_dir_problem(dir.as_deref(), readable, count) {
+        warn!(problem, "wiki notes unavailable");
+    }
 }
 
 /// Search words: 2+ chars, common Korean particles and endings cut off.
@@ -397,5 +426,22 @@ mod tests {
         assert!(out.starts_with("가"));
         assert!(out.contains("jwt"));
         assert_eq!(out.chars().count(), NOTE_CHARS);
+    }
+
+    #[test]
+    fn wiki_dir_problem_names_each_failure() {
+        let dir = Path::new("/wiki");
+        assert!(wiki_dir_problem(None, false, 0).unwrap().contains("unset"));
+        assert!(
+            wiki_dir_problem(Some(dir), false, 3)
+                .unwrap()
+                .contains("cannot be read")
+        );
+        assert!(
+            wiki_dir_problem(Some(dir), true, 0)
+                .unwrap()
+                .contains("no notes")
+        );
+        assert_eq!(wiki_dir_problem(Some(dir), true, 1), None);
     }
 }

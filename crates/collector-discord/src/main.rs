@@ -495,7 +495,10 @@ async fn main() -> ExitCode {
         db: Arc::new(Mutex::new(db)),
         attachments_dir,
         todo: todo::Todo::from_env(),
-        ask: answer::from_env().map(Arc::new),
+        ask: {
+            answer::warn_wiki_dir();
+            answer::from_env().map(Arc::new)
+        },
         started_at: commands::now(),
     };
     let handler = data.clone();
