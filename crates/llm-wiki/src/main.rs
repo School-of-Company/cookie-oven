@@ -16,7 +16,7 @@ use llm_client::{ApiKey, ClientConfig, LlmClient, ReqwestTransport};
 use llm_wiki::prompt::DEFAULT_INDEX_LIMIT;
 use llm_wiki::{
     DEFAULT_INPUT_LIMIT, GenerateConfig, GroupConfig, JsonlFileSource, RunConfig, RunDeps,
-    RunError, RunReport, Runs, SkipReason, run_once, utc_date, utc_timestamp,
+    RunError, RunReport, Runs, SkipReason, Stop, run_once, utc_date, utc_timestamp,
 };
 
 const USAGE: &str =
@@ -294,7 +294,17 @@ fn main() -> ExitCode {
             for line in warn_lines(&report) {
                 eprintln!("{line}");
             }
-            ExitCode::from(EXIT_OK)
+            // The groups before the failed one are committed, but the run still failed.
+            match report.stopped.clone().map(Stop::into_error) {
+                Some(err) => {
+                    if let Some(line) = failure_line(&err) {
+                        println!("{line}");
+                    }
+                    eprintln!("llm-wiki: {}", error_label(&err));
+                    ExitCode::from(exit_code_for(&err))
+                }
+                None => ExitCode::from(EXIT_OK),
+            }
         }
         Err(CliError::Setup(kind)) => {
             eprintln!("llm-wiki: {kind}");
@@ -642,6 +652,7 @@ mod tests {
             scan_errors: 0,
             scan_problems: Vec::new(),
             run_log_failed: false,
+            stopped: None,
         };
         assert_eq!(
             report_line(&report),

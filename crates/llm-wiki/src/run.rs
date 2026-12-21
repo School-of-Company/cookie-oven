@@ -110,6 +110,49 @@ pub struct RunReport {
     pub scan_problems: Vec<ScanError>,
     /// `true` when the commit was made but the run log row could not be finished.
     pub run_log_failed: bool,
+    /// `Some` when a group failed and the run committed only the groups before the cut. The
+    /// caller must still treat the run as failed. `None` when every group was handled.
+    pub stopped: Option<Stop>,
+}
+
+/// Why a run stopped at one group but still committed the groups before it.
+/// Carries the group key and check numbers only, never message or note text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// Quota, key or budget.
+    ModelStopped,
+    /// The model call for the group failed.
+    ModelFailed { group_key: String },
+    /// Every attempt for the group failed the checks.
+    Validation { group_key: String, checks: Vec<u8> },
+}
+
+impl Stop {
+    /// The error the run would have returned without the partial commit.
+    pub fn into_error(self) -> RunError {
+        match self {
+            Stop::ModelStopped => RunError::ModelStopped,
+            Stop::ModelFailed { group_key } => RunError::ModelFailed { group_key },
+            Stop::Validation { group_key, checks } => {
+                RunError::ValidationFailed { group_key, checks }
+            }
+        }
+    }
+
+    /// `None` for errors that are not a stop at one group.
+    fn from_error(err: &RunError) -> Option<Self> {
+        match err {
+            RunError::ModelStopped => Some(Stop::ModelStopped),
+            RunError::ModelFailed { group_key } => Some(Stop::ModelFailed {
+                group_key: group_key.clone(),
+            }),
+            RunError::ValidationFailed { group_key, checks } => Some(Stop::Validation {
+                group_key: group_key.clone(),
+                checks: checks.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Why a run stopped. No variant carries message, note or key text.
@@ -199,7 +242,10 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let from_seq = records.iter().map(|r| r.seq).min();
     let edited = edited_source_ids(&records);
     let batch = group(&records, &cfg.group)?;
-    let to_seq = batch.max_seq.unwrap_or(last_seq);
+    let mut to_seq = batch.max_seq.unwrap_or(last_seq);
+    let mut deletion_ids = batch.deletions.clone();
+    let mut groups_handled = batch.groups.len();
+    let mut edited = edited;
     let index = WikiIndex::scan(&cfg.wiki_root).map_err(RunError::Scan)?;
 
     let mut generate_cfg = cfg.generate.clone();
@@ -209,9 +255,37 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     // so a failing step leaves the wiki folder as it was.
     let Generated {
         mut notes,
-        skips,
+        note_groups,
+        mut skips,
+        skip_groups,
         writers,
+        stop,
     } = generate_all(&deps.model, cfg, &batch, &index, &generate_cfg).await?;
+    let mut stopped = None;
+    if let Some((failed, err)) = stop {
+        // Commit the groups before the failed one only when a clean cut exists. Otherwise the
+        // whole run fails and writes nothing, as before.
+        let ranges: Vec<(u64, u64)> = batch.groups.iter().map(group_seq_range).collect();
+        let (Some((kept, safe_seq)), Some(info)) =
+            (clean_cut(&ranges, failed), Stop::from_error(&err))
+        else {
+            return Err(err);
+        };
+        let keep_note: Vec<bool> = note_groups.iter().map(|g| *g < kept).collect();
+        notes = retain_flags(notes, &keep_note);
+        let keep_skip: Vec<bool> = skip_groups.iter().map(|g| *g < kept).collect();
+        skips = retain_flags(skips, &keep_skip);
+        to_seq = safe_seq;
+        groups_handled = kept;
+        let in_range: Vec<ChangeRecord> = records
+            .iter()
+            .filter(|r| r.seq <= safe_seq)
+            .cloned()
+            .collect();
+        deletion_ids = deleted_ids_in(&in_range);
+        edited = edited_source_ids(&in_range);
+        stopped = Some(info);
+    }
     let (superseded_in_batch, disk_pairs) = plan_supersessions(&mut notes, &index, &cfg.today)?;
 
     let written = check_notes(&cfg.wiki_root, &notes)?;
@@ -222,7 +296,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let deletion = plan_deletions(
         &cfg.wiki_root,
         &index,
-        &batch.deletions,
+        &deletion_ids,
         &cfg.today,
         &mut pending,
     )?;
@@ -259,13 +333,13 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         &supersession.edited,
         &edits.flagged,
     );
-    let deletions_applied = batch.deletions.len() as u64;
+    let deletions_applied = deletion_ids.len() as u64;
     let notes_written = written.len() as u64;
     let message = commit_message(notes_written, deletions_applied, from_seq, to_seq);
     commit_wiki(&cfg.wiki_root, &paths, to_seq, &message)?;
 
     Ok(RunReport {
-        groups: batch.groups.len() as u64,
+        groups: groups_handled as u64,
         notes_written,
         groups_skipped: skips.len() as u64,
         skips,
@@ -278,7 +352,56 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         scan_errors: index.errors.len() as u64,
         scan_problems: index.errors.clone(),
         run_log_failed: false,
+        stopped,
     })
+}
+
+/// Smallest and largest `seq` of one group. A group always holds a record.
+fn group_seq_range(group: &Group) -> (u64, u64) {
+    let min = group.records.iter().map(|r| r.seq).min().unwrap_or(0);
+    let max = group.records.iter().map(|r| r.seq).max().unwrap_or(0);
+    (min, max)
+}
+
+/// Where a stopped run may still commit. Pure.
+///
+/// `ranges[i]` is the `(smallest, largest)` `seq` of group `i`, in the order the groups were
+/// asked. `failed` is the index of the group that failed. Groups are not in `seq` order, so the
+/// groups before `failed` may share `seq` values with it or with later groups.
+///
+/// Returns `(kept, safe_seq)`: commit groups `0..kept` and move `last_seq` to `safe_seq`. The cut
+/// is clean when every `seq` of the kept groups is below every `seq` of the other groups. Then
+/// no record of an uncommitted group is at or below `safe_seq`, so the next run reads it again.
+/// `None` when no cut leaves at least one group, so nothing is committed.
+fn clean_cut(ranges: &[(u64, u64)], failed: usize) -> Option<(usize, u64)> {
+    for kept in (1..=failed.min(ranges.len().saturating_sub(1))).rev() {
+        let prefix_max = ranges[..kept].iter().map(|r| r.1).max()?;
+        let suffix_min = ranges[kept..].iter().map(|r| r.0).min()?;
+        if prefix_max < suffix_min {
+            return Some((kept, suffix_min - 1));
+        }
+    }
+    None
+}
+
+/// Keeps the items whose flag is `true`. `flags` has one entry per item.
+fn retain_flags<T>(items: Vec<T>, flags: &[bool]) -> Vec<T> {
+    items
+        .into_iter()
+        .zip(flags)
+        .filter(|(_, keep)| **keep)
+        .map(|(item, _)| item)
+        .collect()
+}
+
+/// Sources of the deleted records in `records`, ordered by `seq`. Same rule as the grouping step.
+fn deleted_ids_in(records: &[ChangeRecord]) -> Vec<SourceId> {
+    let mut deleted: Vec<&ChangeRecord> = records.iter().filter(|r| r.deleted).collect();
+    deleted.sort_by_key(|r| r.seq);
+    deleted
+        .into_iter()
+        .filter_map(|r| SourceId::parse(&r.source_id))
+        .collect()
 }
 
 /// Paths for the one commit of a run: the written notes, then the notes edited by each step.
@@ -378,8 +501,8 @@ fn plan_supersessions(
 /// Asks the model for every group, in order. Returns the notes to write and the skipped groups
 /// with their reasons.
 ///
-/// Writes nothing. The first group that fails stops the loop, so no note is written for a
-/// batch that is not complete.
+/// Writes nothing. The first group that fails stops the loop and is returned in `stop`. The
+/// caller decides whether the groups before it can still be committed.
 async fn generate_all<M: NoteModel>(
     model: &M,
     cfg: &RunConfig,
@@ -395,9 +518,12 @@ async fn generate_all<M: NoteModel>(
         deleted: &deleted,
     };
     let mut notes: Vec<ProposedNote> = Vec::new();
+    let mut note_groups: Vec<usize> = Vec::new();
     let mut skips: Vec<(String, SkipReason)> = Vec::new();
+    let mut skip_groups: Vec<usize> = Vec::new();
     let mut writers: HashMap<String, HashSet<SourceId>> = HashMap::new();
-    for group in &batch.groups {
+    let mut stop: Option<(usize, RunError)> = None;
+    for (index_of_group, group) in batch.groups.iter().enumerate() {
         let key = group_key(group);
         match generate_group(model, &cfg.claude_md, group, &scope, &ctx, generate_cfg).await {
             Ok(GroupOutcome::Notes(found)) => {
@@ -412,36 +538,53 @@ async fn generate_all<M: NoteModel>(
                     }
                     writers.insert(note.path.clone(), group_edited.clone());
                     notes.push(note);
+                    note_groups.push(index_of_group);
                 }
             }
-            Ok(GroupOutcome::Skipped { reason }) => skips.push((key, reason)),
+            Ok(GroupOutcome::Skipped { reason }) => {
+                skips.push((key, reason));
+                skip_groups.push(index_of_group);
+            }
             Err(GenerateError::Model(err)) if err.is_run_fatal() => {
-                return Err(RunError::ModelStopped);
+                stop = Some((index_of_group, RunError::ModelStopped));
+                break;
             }
             Err(GenerateError::Model(_)) => {
-                return Err(RunError::ModelFailed { group_key: key });
+                stop = Some((index_of_group, RunError::ModelFailed { group_key: key }));
+                break;
             }
             Err(GenerateError::ValidationFailed { violations, .. }) => {
-                return Err(RunError::ValidationFailed {
+                let err = RunError::ValidationFailed {
                     group_key: key,
                     checks: check_numbers(&violations),
-                });
+                };
+                stop = Some((index_of_group, err));
+                break;
             }
         }
     }
     Ok(Generated {
         notes,
+        note_groups,
         skips,
+        skip_groups,
         writers,
+        stop,
     })
 }
 
 /// What [`generate_all`] returns.
 struct Generated {
     notes: Vec<ProposedNote>,
+    /// Index of the group that wrote each note, one entry per note.
+    note_groups: Vec<usize>,
     skips: Vec<(String, SkipReason)>,
+    /// Index of the skipped group, one entry per skip.
+    skip_groups: Vec<usize>,
     /// For each note path: the edited source ids that the group which wrote the note held.
     writers: HashMap<String, HashSet<SourceId>>,
+    /// The index of the group that failed and why. Groups after it were not asked.
+    stop: Option<(usize, RunError)>,
 }
 
 /// A note that this run writes: its path, its text after every planning step, and the edited
@@ -492,7 +635,13 @@ fn check_numbers(violations: &[Violation]) -> Vec<u8> {
 }
 
 fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
-    RunSummary {
+    // A run that committed part of its groups and then stopped keeps its counts and also records
+    // the failure, so the run log shows both.
+    let failure = report
+        .stopped
+        .clone()
+        .map(|stop| failure_summary(cfg, &stop.into_error()));
+    let mut summary = RunSummary {
         finished_at: (cfg.clock)(),
         to_seq: report.to_seq,
         groups: report.groups,
@@ -508,7 +657,14 @@ fn success_summary(cfg: &RunConfig, report: &RunReport) -> RunSummary {
         failure_checks: Vec::new(),
         error_kind: None,
         skips: report.skips.clone(),
+    };
+    if let Some(failure) = failure {
+        summary.outcome = failure.outcome;
+        summary.failure_group_key = failure.failure_group_key;
+        summary.failure_checks = failure.failure_checks;
+        summary.error_kind = failure.error_kind;
     }
+    summary
 }
 
 fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
@@ -794,6 +950,97 @@ mod tests {
     }
 
     #[test]
+    fn clean_cut_commits_the_groups_before_the_failed_one() {
+        // Group 2 fails. Groups 0 and 1 hold seq 1..=6, all below group 2 (seq 7..=9).
+        let ranges = [(1, 3), (4, 6), (7, 9), (10, 12)];
+        assert_eq!(clean_cut(&ranges, 2), Some((2, 6)));
+    }
+
+    #[test]
+    fn clean_cut_is_none_when_the_first_group_fails() {
+        let ranges = [(1, 3), (4, 6)];
+        assert_eq!(clean_cut(&ranges, 0), None);
+    }
+
+    #[test]
+    fn clean_cut_keeps_last_seq_below_a_later_group_with_a_small_seq() {
+        // Group 3 comes after the failure in order, but holds seq 5. Group 1 (4..=8) overlaps it.
+        // The only clean cut is after group 0, and last_seq stops just below seq 4.
+        let ranges = [(1, 3), (4, 8), (9, 9), (5, 6)];
+        assert_eq!(clean_cut(&ranges, 2), Some((1, 3)));
+    }
+
+    #[test]
+    fn clean_cut_is_none_when_every_earlier_group_overlaps_the_rest() {
+        // Group 0 spans seq 1..=10, so no seq below group 1 (seq 5) is safe to commit.
+        let ranges = [(1, 10), (5, 6)];
+        assert_eq!(clean_cut(&ranges, 1), None);
+    }
+
+    #[test]
+    fn clean_cut_never_keeps_the_failed_group() {
+        let ranges = [(1, 2), (3, 4), (5, 6)];
+        let (kept, _) = clean_cut(&ranges, 1).expect("cut");
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn retain_flags_keeps_flagged_items_in_order() {
+        assert_eq!(
+            retain_flags(vec!['a', 'b', 'c'], &[true, false, true]),
+            vec!['a', 'c']
+        );
+    }
+
+    #[test]
+    fn deleted_ids_in_ignores_records_above_the_range_and_orders_by_seq() {
+        let all = [
+            change(9, "discord:30", false, true),
+            change(3, "discord:20", false, true),
+            change(4, "discord:21", false, false),
+            change(2, "discord:10", false, true),
+        ];
+        let in_range: Vec<ChangeRecord> = all.iter().filter(|r| r.seq <= 5).cloned().collect();
+        let ids: Vec<String> = deleted_ids_in(&in_range)
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(ids, vec!["discord:10".to_owned(), "discord:20".to_owned()]);
+    }
+
+    #[test]
+    fn success_summary_of_a_stopped_run_keeps_counts_and_records_the_failure() {
+        let report = RunReport {
+            groups: 2,
+            notes_written: 3,
+            to_seq: Some(6),
+            stopped: Some(Stop::Validation {
+                group_key: "discord:c1:7".to_owned(),
+                checks: vec![0],
+            }),
+            ..RunReport::default()
+        };
+        let summary = success_summary(&cfg(), &report);
+        assert_eq!(summary.outcome, Outcome::Failed);
+        assert_eq!(summary.to_seq, Some(6));
+        assert_eq!(summary.notes_written, 3);
+        assert_eq!(summary.failure_group_key, Some("discord:c1:7".to_owned()));
+        assert_eq!(summary.failure_checks, vec![0u8]);
+        assert_eq!(summary.error_kind, Some(ErrorKind::Validation));
+    }
+
+    #[test]
+    fn stop_turns_back_into_the_same_error() {
+        let err = Stop::ModelFailed {
+            group_key: "g".to_owned(),
+        }
+        .into_error();
+        assert!(matches!(err, RunError::ModelFailed { ref group_key } if group_key == "g"));
+        assert!(Stop::from_error(&RunError::ModelStopped).is_some());
+        assert!(Stop::from_error(&RunError::Scan(io::Error::other("x"))).is_none());
+    }
+
+    #[test]
     fn success_summary_copies_report_counts() {
         let report = RunReport {
             groups: 2,
@@ -809,6 +1056,7 @@ mod tests {
             scan_errors: 0,
             scan_problems: Vec::new(),
             run_log_failed: false,
+            stopped: None,
         };
         let expected = RunSummary {
             finished_at: "2026-12-02T00:00:00Z".to_owned(),
