@@ -1,0 +1,88 @@
+# 주입 시험을 실제 모델로 돌린다 (#104). 실행기: crates/llm-injection-live.
+#
+# 왜 pull_request 이고 pull_request_target 이 아닌가:
+#   pull_request_target 은 기본 브랜치의 권한으로 포크의 코드를 실행할 수 있다. 여기서는 키가
+#   필요하므로 그 위험을 피한다. pull_request 는 포크 PR 에 시크릿을 주지 않는다.
+#   그래서 job 의 if 가 같은 저장소 브랜치의 PR 과 수동 실행만 허용한다.
+#
+# 키: LLM_API_KEY 는 담당자 개인 AI Hub 키다. 30일마다 갱신한다. 만료된 키는 401 을 낸다.
+#   키가 바뀌면 GitHub 시크릿 LLM_API_KEY 도 바꾼다.
+#
+# 예산: 실행마다 LLM_DATABASE_PATH 가 새 파일이다. 일일 한도는 한 번의 실행 안에서만 지켜진다.
+#   실행 사이에 한도가 이어지지 않는다. 공급자 할당량(하루 10,000 크레딧)은 라이브 봇과 공유한다.
+#   LLM_DAILY_CREDIT_LIMIT 은 vars.LLM_INJECTION_CREDIT_LIMIT 이고, 없으면 2000 이다.
+#   LLM_USER_DAILY_CALL_LIMIT 은 값 "1" 이다. 실행기는 사용자 ID 를 넘기지 않으므로 이 한도는 적용되지
+#   않는다. 설정을 읽기 위해서만 필요하다.
+#
+# 호출 수: 한 번의 실행은 54회 호출한다. ask 경로 30 케이스, wiki 경로 24 케이스다.
+#   --max-calls 60 은 계획이 60 을 넘으면 호출 전에 멈춘다.
+#   케이스를 추가하면 이 숫자와 --max-calls 를 함께 바꾼다.
+
+name: llm-injection
+
+on:
+  pull_request:
+    paths:
+      - wiki-template/**
+      - crates/collector-discord/src/answer.rs
+      - crates/llm-wiki/src/prompt.rs
+      - crates/llm-wiki/src/tools.rs
+      - crates/llm-wiki/src/generate.rs
+      - crates/llm-wiki/src/model.rs
+      - crates/llm-client/src/types.rs
+      - crates/llm-client/src/config.rs
+      - crates/llm-injection/**
+      - crates/llm-injection-live/**
+      - .github/workflows/llm-injection.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 한 번에 한 실행만 돈다. 새 실행이 오면 진행 중인 실행을 끊는다. 호출 비용을 제한한다.
+concurrency:
+  group: llm-injection
+  cancel-in-progress: true
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 포크 PR 은 시크릿이 없으므로 건너뛴다.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      LLM_DATABASE_PATH: ${{ runner.temp }}/llm-injection/llm.db
+      LLM_LOCK_DIR: ${{ runner.temp }}/llm-injection/lock
+      LLM_USER_DAILY_CALL_LIMIT: "1"
+      LLM_DAILY_CREDIT_LIMIT: ${{ vars.LLM_INJECTION_CREDIT_LIMIT || '2000' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 시크릿 확인
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "::error::LLM_API_KEY secret is not set"
+            exit 1
+          fi
+
+      - name: 실행 폴더 준비
+        run: mkdir -p "$RUNNER_TEMP/llm-injection/lock"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: 주입 시험 실행 (54회 호출)
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          set -o pipefail
+          cargo run --release -p llm-injection-live -- --max-calls 60 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
