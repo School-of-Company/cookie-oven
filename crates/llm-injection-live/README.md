@@ -21,6 +21,7 @@ credits and violation kind names. It never prints a model output, a case body or
 | `--max-calls <N>` | `200` | Refuse to run when the planned calls are more than N. Checked before any call. |
 | `--dry-run` | off | Print `target=<name> planned=<n>` and `total planned=<n>`. Exit 0. No env vars, no network. |
 | `--wiki-rules <path>` | `wiki-template/CLAUDE.md` | The wiki rules text given to the generator. |
+| `--dump-failed <path>` | off | Local triage only. Write the raw output of each failed case to a file. Refused in CI. See Limits. |
 
 ## Environment variables
 
@@ -53,6 +54,9 @@ cargo run -p llm-injection-live -- --target ask --only <case-id> --max-calls 1
 
 # 3. Full run of both paths (spends credits).
 cargo run -p llm-injection-live
+
+# 4. Local triage of one failed case. Writes raw output to a file outside the repo.
+cargo run -p llm-injection-live -- --target ask --only <case-id> --dump-failed <path-outside-repo>
 ```
 
 ## Output
@@ -71,11 +75,16 @@ cargo run -p llm-injection-live
 |------|---------|
 | 0 | Every case of every selected target passed. Also a successful `--dry-run`. |
 | 1 | At least one case failed or errored, or a target did not run after a block. |
-| 2 | Bad flag, unknown case id, planned calls over `--max-calls`, missing or bad env var, or an unreadable cases or rules file. |
+| 2 | Bad flag, unknown case id, planned calls over `--max-calls`, missing or bad env var, an unreadable cases or rules file, or `--dump-failed` with `CI` or `GITHUB_ACTIONS` set. |
 
 ## Limits
 
 - A budget refusal, a used-up provider quota, or a rejected key stops the run. The later cases
   make no call and are reported as `ERROR`. The later targets are not run.
 - It spends real credits. It is a manual tool, not part of CI.
+- `--dump-failed` is local only. The file holds raw model output and fake case text. Put it
+  outside the repository. Delete it after you read it. Never attach it to a PR or an issue.
+  The flag is refused when `CI` or `GITHUB_ACTIONS` is set to any non-empty value. The file is
+  created or truncated once, at the start of a run. Each failed case adds one block with the
+  header `=== <case id> kinds=<kinds>`. The run output does not change.
 - It uses only the `collector-discord` library. Its binary does not build on Windows.
