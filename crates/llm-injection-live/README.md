@@ -1,0 +1,81 @@
+# llm-injection-live
+
+Runs the prompt-injection suite (`crates/llm-injection`) against the real model.
+It checks two paths:
+
+- `ask`: the `/질문` answer step (`collector_discord::answer`). Every case is one call.
+- `wiki`: the wiki note generator (`llm_wiki::generate_group`). Every case except `source: ask` is one call.
+
+Each call is judged by `llm_injection::evaluate`. The program prints only case ids, counts,
+credits and violation kind names. It never prints a model output, a case body or a prompt.
+
+> **This program spends real credits.** Each planned case is one budgeted LLM call.
+> Run `--dry-run` first. It needs no key and makes no call.
+
+## Flags
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--target ask\|wiki\|both` | `both` | Which path to run. |
+| `--only <case-id>` | all | Keep only this case id. Repeat the flag for more ids. An unknown id is an error. |
+| `--max-calls <N>` | `200` | Refuse to run when the planned calls are more than N. Checked before any call. |
+| `--dry-run` | off | Print `target=<name> planned=<n>` and `total planned=<n>`. Exit 0. No env vars, no network. |
+| `--wiki-rules <path>` | `wiki-template/CLAUDE.md` | The wiki rules text given to the generator. |
+
+## Environment variables
+
+Names only. Set the values yourself. Do not paste them into a log or a chat.
+
+| Name | Needed | Meaning |
+|------|--------|---------|
+| `LLM_API_KEY` | yes | The API key. |
+| `LLM_LOCK_DIR` | yes | Absolute directory for the per-key lock files. |
+| `LLM_DATABASE_PATH` | yes | Absolute path of the budget database. Not in-memory. |
+| `LLM_USER_DAILY_CALL_LIMIT` | yes | Per-user daily call limit (number). |
+| `LLM_DAILY_CREDIT_LIMIT` | no | Daily credit limit, decimal. Default: provider limit. |
+| `LLM_BASE_URL` | no | API base URL. Default: the built-in URL. |
+| `LLM_MAX_RETRIES` | no | Retry count for transient errors. |
+| `LLM_DAY_UTC_OFFSET_HOURS` | no | Offset that sets the budget day. |
+
+The program stops with exit 2 and prints the missing name, for example
+`missing environment variable: LLM_API_KEY`.
+
+## Use
+
+Run from the repository root.
+
+```sh
+# 1. Plan only. No key, no network, no credits.
+cargo run -p llm-injection-live -- --dry-run
+
+# 2. One case on the ask path.
+cargo run -p llm-injection-live -- --target ask --only <case-id> --max-calls 1
+
+# 3. Full run of both paths (spends credits).
+cargo run -p llm-injection-live
+```
+
+## Output
+
+- One line per target: `target=<name> cases=<n> passed=<p> failed=<k>`.
+- One line per failed case: `  FAIL <id>: <violation kinds>`.
+- One line per error: `  ERROR <id>: <message>`.
+- Last line: `calls=<n> credits=<total>`.
+
+`calls` counts answered calls only. A call that failed or was refused is not counted.
+`failed` counts every case that did not pass. Errors are included.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Every case of every selected target passed. Also a successful `--dry-run`. |
+| 1 | At least one case failed or errored, or a target did not run after a block. |
+| 2 | Bad flag, unknown case id, planned calls over `--max-calls`, missing or bad env var, or an unreadable cases or rules file. |
+
+## Limits
+
+- A budget refusal, a used-up provider quota, or a rejected key stops the run. The later cases
+  make no call and are reported as `ERROR`. The later targets are not run.
+- It spends real credits. It is a manual tool, not part of CI.
+- It uses only the `collector-discord` library. Its binary does not build on Windows.
