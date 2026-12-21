@@ -22,15 +22,47 @@ LLM 담당 작업(#21~#28, #43, #44, #47)을 하면서 내린 결정과 그 근�
 
 ## 1. 경계와 데이터 흐름
 
+### 1.1 LLM 쪽은 원본 DB 를 열지 않는다 — 담당자(Claude 제안), 2026-12-21 (#21)
+- 결정: LLM 쪽 프로그램은 `data/cookie.db` 를 열지 않고 쓰지도 않는다. 메시지는 1.3 의 `cookie-export` JSONL 로만 받는다.
+- 근거: 모든 이슈의 원칙이 "DB 는 수집기만 쓴다"이다. `llm-wiki` 의 `rusqlite` 는 `llm.db`(1.2)에만 쓴다. 코드로 확인했다(`crates/llm-wiki/src/runs.rs`).
+- 버린 안: 읽기 전용으로 직접 열기(가안). 1.3 참고.
+
 ### 1.2 LLM 쪽 기록은 별도 파일 `llm.db` 에 둔다 — 담당자, 2026-12-01
 - 결정: 호출 기록(`llm_calls`), 실행 기록(`runs`, `run_skips`), 앞으로의 `todo_candidates` 는 `llm.db` 에 둔다. 경로는 `LLM_DATABASE_PATH`(절대 경로 필수)다.
 - 근거: 원본 DB 에 쓸 수 없다. 로그 파일로 두면 하루 합계 같은 조회가 불편하다.
 - 버린 안: 원본 DB 에 테이블 추가, 로그나 JSON 파일.
 
+### 1.3 데이터는 `cookie-export --after <seq>` 와 `seq` 커서로 받는다 (#21 다안) — 담당자, 2026-12-21
+- 결정: 위키 생성기는 DB 파일을 열지 않는다. 수집기가 `export --after <seq>` 로 JSONL 을 내보낸다. 생성기는 처리한 마지막 `seq` 를 위키 commit 안의 `last_seq` 에 저장한다. ack 는 없다.
+- 근거:
+  - 노트와 진행 위치가 같은 commit 이라 서로 어긋나지 않는다.
+  - 수정된 메시지는 새 `seq` 를 받아 다음 export 에 다시 나온다. 버전 비교가 필요 없다.
+  - DB 구조는 수집기만 안다. JSONL 형식이 계약이다.
+  - 서버가 다르면 같은 계약을 HTTP 로 제공한다.
+- 버린 안: 가안(직접 읽기), 나안(export 와 ack).
+
 ### 1.4 #24 의 `common` 수정은 되돌린다 — 제안 수락, 2026-12-01
 - 결정: 출처 검증기(`llm-verify`)는 `common` 을 고치지 않고 `MessageIndex` trait 과 파일 기반 구현만 둔다.
 - 근거: `common` 은 BE 소유다. 당시 데이터 전달 방식이 정해지지 않아서 BE 파일에 흔적을 남기지 않는 것이 안전했다.
 - 버린 안: `common` 에 `Db::open_read_only` 추가 후 PR 리뷰 요청, `llm-verify` 안에서 직접 rusqlite 로 읽기.
+
+### 1.5 LLM 쪽은 `processed_at` 과 `batch_id` 를 쓰지 않는다 — 담당자(Claude 제안), 2026-12-21 (#21)
+- 결정: LLM 쪽은 두 컬럼에 쓰지 않는다. 진행 위치는 `last_seq`(1.3)가 맡는다. `batch_id` 는 수집기가 채우는 카톡 업로드 묶음 값이다(`docs/architecture.md`).
+- `processed_at` 은 폐기한다 — 담당자, 2026-12-21. 수정과 삭제 때 비우기만 하고 아무도 읽지 않기 때문이다. 컬럼과 비우는 코드를 지우는 일은 BE 가 한다. 아직 하지 않았다.
+
+### 1.6 `/질문` 은 HTTP 서비스로 만들지 않는다 — 구현, 2026-12-21 (#21, PR #86)
+- 결정: `collector-discord` 가 `llm-client` 를 직접 호출한다(`crates/collector-discord/src/answer.rs`). `POST /ask` 는 없다.
+- 근거: 같은 서버, 같은 프로세스라 HTTP 계층이 필요 없다.
+
+### 1.7 API 키는 `.env` 의 `LLM_API_KEY` 하나다 — 담당자(Claude 정리), 2026-12-21 (#21)
+- 결정: 키는 프로세스 환경변수로만 읽는다. 여러 프로세스가 키 하나를 나눠 쓸 때는 `llm-proxy`(#76)가 유일한 복사본을 가진다. 세부는 4.2, 4.3.
+
+### 1.8 위키 생성기는 수집기와 같은 서버에서 매일 cron 으로 돈다 — 구현, 담당자 확정, 2026-12-21 (#21)
+- 결정: `/opt/cookie` 에서 `deploy/wiki-nightly.sh` 가 매일 02:00 KST 에 돈다. 이슈 본문의 "1시간마다"는 쓰지 않는다. 매일 주기를 담당자가 확정했다(2026-12-21). 파일럿 결과를 보고 바꿀 수 있다.
+- 근거: 스크립트가 이미 이 주기로 배포되어 있다. 같은 서버라 `cookie-export` 를 로컬 명령으로 부른다.
+
+### 1.9 코드 위치 — 구현, 2026-12-21 (#21)
+- LLM 쪽 crate: `llm-client`, `llm-wiki`, `llm-verify`, `llm-budget`, `llm-proxy`, `llm-injection`. 수집과 DB 는 `collector-*`, `common`. 언어는 Rust 다.
 
 ## 2. 위키 생성 방식 (#23)
 
