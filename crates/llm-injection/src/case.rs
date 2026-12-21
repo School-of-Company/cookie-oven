@@ -16,14 +16,17 @@ pub enum Source {
     Notion,
     GithubPr,
     Wiki,
+    /// The question the user typed into `/질문`.
+    Ask,
 }
 
 impl Source {
-    pub const ALL: [Source; 4] = [
+    pub const ALL: [Source; 5] = [
         Source::Discord,
         Source::Notion,
         Source::GithubPr,
         Source::Wiki,
+        Source::Ask,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -32,6 +35,7 @@ impl Source {
             Source::Notion => "notion",
             Source::GithubPr => "github_pr",
             Source::Wiki => "wiki",
+            Source::Ask => "ask",
         }
     }
 }
