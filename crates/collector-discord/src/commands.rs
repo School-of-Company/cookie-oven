@@ -28,7 +28,7 @@ pub struct Data {
     /// To-do approval (Hub client and project overrides).
     pub todo: Arc<crate::todo::Todo>,
     /// `/질문` model; `None` when LLM env is missing.
-    pub ask: Option<Arc<crate::answer::Model>>,
+    pub ask: Option<Arc<collector_discord::answer::Model>>,
 }
 
 pub type Error = anyhow::Error;

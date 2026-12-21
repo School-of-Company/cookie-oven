@@ -1,4 +1,3 @@
-mod answer;
 mod commands;
 mod hub_token;
 mod store;
@@ -20,6 +19,7 @@ use serenity::async_trait;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use collector_discord::answer;
 use store::{AllowTarget, Approved, AttachmentKind, AttachmentOutcome, Decision, MsgFacts};
 
 use commands::Data;
