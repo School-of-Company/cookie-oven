@@ -51,8 +51,6 @@ jobs:
     # 포크 PR 은 시크릿이 없으므로 건너뛴다.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     env:
-      LLM_DATABASE_PATH: ${{ runner.temp }}/llm-injection/llm.db
-      LLM_LOCK_DIR: ${{ runner.temp }}/llm-injection/lock
       LLM_USER_DAILY_CALL_LIMIT: "1"
       LLM_DAILY_CREDIT_LIMIT: ${{ vars.LLM_INJECTION_CREDIT_LIMIT || '2000' }}
     steps:
@@ -85,4 +83,6 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
         run: |
           set -o pipefail
+          export LLM_DATABASE_PATH="$RUNNER_TEMP/llm-injection/llm.db"
+          export LLM_LOCK_DIR="$RUNNER_TEMP/llm-injection/lock"
           cargo run --release -p llm-injection-live -- --max-calls 60 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
