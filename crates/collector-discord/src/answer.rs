@@ -1,11 +1,10 @@
-//! `/질문` answers (#35): the wiki notes and FTS records closest to the question, then one
-//! budgeted LLM call that may only use them. Wiki notes come first: they are already summed up.
-//! `WIKI_DIR` (e.g. `/opt/cookie/wiki`) turns note search on. Logs never carry the question or
-//! the answer.
+//! `/질문` answers (#35, #103): the wiki notes closest to the question, then one budgeted LLM
+//! call that may only use them. Notes are data: they go in the user message, never in the system
+//! message. `WIKI_DIR` (e.g. `/opt/cookie/wiki`) turns note search on. Logs never carry the
+//! question or the answer.
 
 use std::time::Duration;
 
-use common::FeedRow;
 use common::wiki::{field, is_team_active, read_notes, split_note};
 use llm_budget::{BudgetConfig, BudgetedClient, Purpose, SystemClock};
 use llm_client::{ApiKey, ChatRequest, ClientConfig, LlmClient, Message, ReqwestTransport};
@@ -13,30 +12,17 @@ use tracing::{info, warn};
 
 pub type Model = BudgetedClient<LlmClient<ReqwestTransport>, SystemClock>;
 
-const MAX_RECORDS: usize = 6;
-const PER_WORD: usize = 20;
-const RECORD_CHARS: usize = 600;
 const MAX_TOKENS: u64 = 700;
-const MAX_NOTES: usize = 3;
+const MAX_NOTES: usize = 5;
 const NOTE_CHARS: usize = 1200;
 
-/// One numbered piece of evidence in the prompt.
+/// One numbered wiki note in the prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Doc {
     label: String,
     text: String,
-    /// A URL, or the note path when the wiki has no web page yet.
+    /// The note path, shown as `위키 \`path\``.
     link: String,
-}
-
-impl From<FeedRow> for Doc {
-    fn from(r: FeedRow) -> Self {
-        Doc {
-            label: format!("{} #{} {}", r.source, r.channel_name, r.author_name),
-            text: r.text.chars().take(RECORD_CHARS).collect(),
-            link: format!("<{}>", r.url),
-        }
-    }
 }
 
 /// Active, team-visible notes that contain the most keywords. `notes` is `(path, text)`.
@@ -130,38 +116,13 @@ fn keywords(question: &str) -> Vec<String> {
     out
 }
 
-/// Rows matching the most keywords first (ties keep search order).
-fn rank(hits: Vec<Vec<FeedRow>>) -> Vec<FeedRow> {
-    let mut scored: Vec<(usize, FeedRow)> = Vec::new();
-    for rows in hits {
-        for r in rows {
-            match scored.iter_mut().find(|(_, s)| s.seq == r.seq) {
-                Some((n, _)) => *n += 1,
-                None => scored.push((1, r)),
-            }
-        }
-    }
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    scored
-        .into_iter()
-        .map(|(_, r)| r)
-        .take(MAX_RECORDS)
-        .collect()
-}
-
-/// Wiki notes first, then raw records.
-pub fn search(db: &common::Db, question: &str) -> anyhow::Result<Vec<Doc>> {
+/// Wiki notes that match the question. Empty when `WIKI_DIR` is unset.
+pub fn search(question: &str) -> Vec<Doc> {
     let words = keywords(question);
-    let hits = words
-        .iter()
-        .map(|w| db.search_feed(w, None, PER_WORD))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut docs = match std::env::var_os("WIKI_DIR") {
+    match std::env::var_os("WIKI_DIR") {
         Some(dir) => pick_notes(read_notes(std::path::Path::new(&dir)), &words),
         None => Vec::new(),
-    };
-    docs.extend(rank(hits).into_iter().map(Doc::from));
-    Ok(docs)
+    }
 }
 
 fn prompt(question: &str, docs: &[Doc]) -> ChatRequest {
@@ -229,26 +190,6 @@ pub async fn answer(model: Option<&Model>, rows: &[Doc], question: &str, user: &
 mod tests {
     use super::*;
 
-    fn row(seq: i64) -> FeedRow {
-        FeedRow {
-            seq,
-            source_id: format!("discord:{seq}"),
-            source: "discord".into(),
-            channel_id: "1".into(),
-            parent_channel_id: None,
-            channel_name: "dev".into(),
-            author_name: "a".into(),
-            ts: 0,
-            edited_at: None,
-            deleted: false,
-            text: "x".repeat(1000),
-            url: format!("https://discord.com/channels/1/1/{seq}"),
-            batch_id: None,
-            project: None,
-            attachments: vec![],
-        }
-    }
-
     #[test]
     fn keywords_drop_particles_and_short_words() {
         assert_eq!(
@@ -256,25 +197,6 @@ mod tests {
             ["박람회", "로그인", "어떤", "방식"]
         );
         assert_eq!(keywords("API를 api"), ["api"]);
-    }
-
-    #[test]
-    fn rank_prefers_rows_matching_more_words() {
-        let r = rank(vec![vec![row(1), row(2)], vec![row(2)]]);
-        assert_eq!(r.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 1]);
-    }
-
-    #[test]
-    fn prompt_cuts_records_and_sets_max_tokens() {
-        let req = prompt("q", &[row(1).into()]);
-        assert_eq!(req.max_tokens, Some(MAX_TOKENS));
-        let body = serde_json::to_string(&req).unwrap();
-        assert!(body.contains("[1] discord #dev a: "));
-        assert!(!body.contains(&"x".repeat(RECORD_CHARS + 1)));
-        assert_eq!(
-            sources(&[row(7).into()]),
-            "[1] <https://discord.com/channels/1/1/7>"
-        );
     }
 
     fn note(status: &str, vis: &str, body: &str) -> String {

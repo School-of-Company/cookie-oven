@@ -198,7 +198,7 @@ pub async fn ask(
             return Ok(());
         }
     };
-    let rows = crate::answer::search(&lock(&ctx.data().db), &question)?;
+    let rows = crate::answer::search(&question);
     let text = crate::answer::answer(
         ctx.data().ask.as_deref(),
         &rows,
