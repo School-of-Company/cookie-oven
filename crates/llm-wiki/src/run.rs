@@ -241,7 +241,8 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     }
     let from_seq = records.iter().map(|r| r.seq).min();
     let edited = edited_source_ids(&records);
-    let batch = group(&records, &cfg.group)?;
+    let mut batch = group(&records, &cfg.group)?;
+    sort_groups_by_first_seq(&mut batch.groups);
     let mut to_seq = batch.max_seq.unwrap_or(last_seq);
     let mut deletion_ids = batch.deletions.clone();
     let mut groups_handled = batch.groups.len();
@@ -354,6 +355,14 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         run_log_failed: false,
         stopped,
     })
+}
+
+/// Orders the groups by their smallest `seq`. The grouping step orders them by channel and time,
+/// and time order differs from `seq` order (old records are edited, repos are imported one by
+/// one). Asking the model in `seq` order lets a run that stops at one group still commit the
+/// groups before it. The sort is stable, so groups with the same smallest `seq` keep their order.
+fn sort_groups_by_first_seq(groups: &mut [Group]) {
+    groups.sort_by_key(|g| group_seq_range(g).0);
 }
 
 /// Smallest and largest `seq` of one group. A group always holds a record.
@@ -982,6 +991,25 @@ mod tests {
         let ranges = [(1, 2), (3, 4), (5, 6)];
         let (kept, _) = clean_cut(&ranges, 1).expect("cut");
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn groups_are_asked_in_order_of_their_smallest_seq() {
+        let make = |channel: &str, seqs: &[u64]| Group {
+            key: GroupKey {
+                source: "discord".to_owned(),
+                channel_id: channel.to_owned(),
+            },
+            records: seqs
+                .iter()
+                .map(|s| change(*s, &format!("discord:{s}"), false, false))
+                .collect(),
+        };
+        // Channel order a < b < c, but the smallest seq is 5, 1, 3.
+        let mut groups = vec![make("a", &[9, 5]), make("b", &[1, 8]), make("c", &[3])];
+        sort_groups_by_first_seq(&mut groups);
+        let order: Vec<&str> = groups.iter().map(|g| g.key.channel_id.as_str()).collect();
+        assert_eq!(order, vec!["b", "c", "a"]);
     }
 
     #[test]
