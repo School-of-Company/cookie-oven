@@ -1,1 +1,3 @@
+mod map;
+
 fn main() {}
