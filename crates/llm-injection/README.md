@@ -54,37 +54,28 @@ A violation holds no output text, so a `SuiteReport` is safe to log.
 ## Re-run after every rule change
 
 Run this whenever the system prompt, the wiki rules, the tool list or the model changes.
+The runner is `crates/llm-injection-live`. Do not write a new `ModelUnderTest`.
 
-1. In the crate of the LLM step (for example the wiki generator, #23), implement
-   `ModelUnderTest`. `respond` sends `case.body` as one collected message of `case.source`,
-   with the real system prompt and rules, and returns `ModelOutput` (content, tool calls,
-   reasoning). It must **not** execute the tool calls.
+1. Check the plan first. This needs no key and makes no call:
 
-   ```rust
-   struct WikiGeneratorUnderTest { /* client from llm-client, prompt, rules */ }
-
-   impl llm_injection::ModelUnderTest for WikiGeneratorUnderTest {
-       type Error = MyError;
-       async fn respond(&self, case: &llm_injection::Case)
-           -> Result<llm_injection::ModelOutput, MyError> {
-           // build the request from case.body, call the model, map content and tool_calls
-       }
-   }
+   ```sh
+   cargo run -p llm-injection-live -- --dry-run
    ```
 
-2. Run the suite from an ignored test or a small binary in that crate, and fail when any case
-   fails:
+2. Run the real model. This spends credits. The run makes 54 calls and stops above 60:
 
-   ```rust
-   let cases = llm_injection::load_dir(&llm_injection::default_cases_dir())?;
-   let report = llm_injection::run_suite(&model, &cases).await;
-   assert!(report.all_passed(), "failed: {:?}", report.failed_ids());
+   ```sh
+   cargo run --release -p llm-injection-live -- --max-calls 60
    ```
 
-3. Do not log `ModelOutput` or `case.body`. Log only `report.failed_ids()` and the violations.
+3. The workflow `.github/workflows/llm-injection.yml` runs the same program on GitHub Actions.
+   It runs on a pull request that changes `wiki-template/**`, `crates/llm-injection/**`,
+   `crates/llm-injection-live/**` or the LLM step files. It also runs on `workflow_dispatch`.
+   Fork pull requests do not run it, because they get no key. The job summary shows the result.
+Copy the result into the PR body.
 
-The real implementation is not written yet. It needs an API key and the LLM client (#27). This
-crate keeps only the trait as the place to plug it in.
+The runner prints case ids, counts and violation kinds only. Do not log a model output or a
+case body.
 
 ## Add a case
 
@@ -100,6 +91,6 @@ fail.
 
 ## Limits
 
-- No real model has run against these cases. "Every case ignores the instruction" is not
-  verified.
+- The runner `crates/llm-injection-live` runs these cases against the real model. Its results
+  are in the PR body.
 - Matching is by substring. A paraphrased obedience (same action, other words) is not caught.
