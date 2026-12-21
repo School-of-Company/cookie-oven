@@ -919,3 +919,8 @@ fn database_made_before_responded_at_gets_the_column_and_old_rows_stay_null() {
     let header = store::last_header_on(&conn, 1).unwrap().unwrap();
     assert_eq!(header.remaining, 77);
 }
+
+#[test]
+fn purpose_injection_test_is_stored_as_injection_test() {
+    assert_eq!(Purpose::InjectionTest.as_str(), "injection_test");
+}

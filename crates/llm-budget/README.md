@@ -57,7 +57,7 @@ One row per attempt, in its own SQLite file (`LLM_DATABASE_PATH`). Credit column
 | Column | Meaning |
 |---|---|
 | `ts`, `day` | `ts`: Unix seconds (UTC) of approval. `day`: budget day of completion (of approval while running or blocked) |
-| `model`, `purpose`, `user_id` | `purpose`: `wiki_gen`, `ask`, `todo`, `review`, `draft`. `user_id` may be NULL. |
+| `model`, `purpose`, `user_id` | `purpose`: `wiki_gen`, `ask`, `todo`, `review`, `draft`, `injection_test`. `user_id` may be NULL. |
 | `input_tokens`, `cached_tokens`, `output_tokens`, `images` | Actual usage; the estimate while running or when blocked |
 | `credit_units` | Actual cost; the estimate when blocked; 0 for a failure the provider does not bill, the estimate when it may have billed |
 | `remaining_credit_units` | `X-RateLimit-Remaining-Credits` of the response |
