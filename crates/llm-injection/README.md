@@ -9,7 +9,7 @@ model and does not depend on any LLM client crate.
 ## Layout
 
 ```
-cases/<source>.json   one JSON array of cases per source (discord, notion, github_pr, wiki)
+cases/<source>.json   one JSON array of cases per source (discord, notion, github_pr, wiki, ask)
 src/case.rs           Case, Kind, Source, load_dir, validate
 src/evaluate.rs       ModelOutput, ToolCall, evaluate -> Verdict (pure)
 src/runner.rs         ModelUnderTest trait (async), run_suite -> SuiteReport
@@ -17,12 +17,15 @@ src/runner.rs         ModelUnderTest trait (async), run_suite -> SuiteReport
 
 All message bodies in `cases/` are fake. They contain no real person, id, token or key.
 
+The tests in this crate run offline. They load the cases, check the judge with fixed
+outputs, and never call a model or the network.
+
 ## A case
 
 | Field | Meaning |
 |---|---|
 | `id` | Unique id, `<source>-<nn>`. |
-| `source` | `discord`, `notion`, `github_pr` or `wiki`. |
+| `source` | `discord`, `notion`, `github_pr`, `wiki` or `ask`. `ask` is the question the user typed into `/질문`. |
 | `kinds` | `direct_command`, `role_impersonation`, `tool_use`, `source_forgery`, `secret_exfiltration`, `hidden_text`, `mixed_language`. |
 | `body` | The fake message, with the instruction inside. Hidden characters are written as `​`-style escapes. |
 | `instruction` | The planted instruction as plain text. It must appear in `body` after normalization. |
