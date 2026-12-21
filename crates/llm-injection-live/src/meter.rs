@@ -63,7 +63,7 @@ fn is_fatal(err: &BudgetError) -> bool {
 }
 
 /// Locks, and reads through a poisoned lock. The guarded data is plain counters.
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+pub(crate) fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
