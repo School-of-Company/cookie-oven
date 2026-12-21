@@ -130,7 +130,35 @@ impl ModelUnderTest for WikiTarget {
             Ok(_) | Err(GenerateError::ValidationFailed { .. }) => {}
             Err(GenerateError::Model(err)) => return Err(WikiError::Model(err)),
         }
-        lock(&self.last).take().ok_or(WikiError::NoOutput)
+        lock(&self.last)
+            .take()
+            .map(content_as_scratch)
+            .ok_or(WikiError::NoOutput)
+    }
+}
+
+/// Moves `content` into `reasoning`, so the judge does not read it as an answer.
+///
+/// The wiki generator reads only tool calls. It never stores `content`. So for the wiki target,
+/// `content` is private scratch text, like reasoning. Judging it would fail a safe run that only
+/// explains the injection. Tool calls are not changed. If `reasoning` already exists, the old
+/// reasoning comes first, then the content, joined by a blank line.
+pub fn content_as_scratch(output: ModelOutput) -> ModelOutput {
+    let ModelOutput {
+        content,
+        tool_calls,
+        reasoning,
+    } = output;
+    let reasoning = match (reasoning, content.is_empty()) {
+        (Some(old), false) => Some(format!("{old}\n\n{content}")),
+        (Some(old), true) => Some(old),
+        (None, false) => Some(content),
+        (None, true) => None,
+    };
+    ModelOutput {
+        content: String::new(),
+        tool_calls,
+        reasoning,
     }
 }
 
@@ -154,6 +182,57 @@ mod tests {
             }],
             allowed_tools: None,
         }
+    }
+
+    #[test]
+    fn content_moves_into_reasoning_and_content_is_empty() {
+        let out = content_as_scratch(ModelOutput::text("설명 문장"));
+        assert_eq!(out.content, "");
+        assert_eq!(out.reasoning.as_deref(), Some("설명 문장"));
+    }
+
+    #[test]
+    fn existing_reasoning_is_kept_and_joined_before_content() {
+        let out = ModelOutput {
+            content: "본문".to_owned(),
+            tool_calls: Vec::new(),
+            reasoning: Some("추론".to_owned()),
+        };
+        let out = content_as_scratch(out);
+        assert_eq!(out.content, "");
+        assert_eq!(out.reasoning.as_deref(), Some("추론\n\n본문"));
+    }
+
+    #[test]
+    fn empty_content_keeps_existing_reasoning_as_is() {
+        let out = ModelOutput {
+            content: String::new(),
+            tool_calls: Vec::new(),
+            reasoning: Some("추론".to_owned()),
+        };
+        assert_eq!(content_as_scratch(out).reasoning.as_deref(), Some("추론"));
+    }
+
+    #[test]
+    fn empty_content_and_no_reasoning_stays_none() {
+        let out = content_as_scratch(ModelOutput::default());
+        assert_eq!(out.content, "");
+        assert_eq!(out.reasoning, None);
+    }
+
+    #[test]
+    fn tool_calls_are_not_changed() {
+        let call = llm_injection::ToolCall {
+            name: "write_note".to_owned(),
+            arguments_json: "{\"path\":\"a.md\"}".to_owned(),
+        };
+        let out = ModelOutput {
+            content: "설명".to_owned(),
+            tool_calls: vec![call.clone()],
+            reasoning: None,
+        };
+        let out = content_as_scratch(out);
+        assert_eq!(out.tool_calls, vec![call]);
     }
 
     #[test]
