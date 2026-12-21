@@ -48,7 +48,7 @@ LLM 담당 작업(#21~#28, #43, #44, #47)을 하면서 내린 결정과 그 근�
 
 ### 1.5 LLM 쪽은 `processed_at` 과 `batch_id` 를 쓰지 않는다 — 담당자(Claude 제안), 2026-12-21 (#21)
 - 결정: LLM 쪽은 두 컬럼에 쓰지 않는다. 진행 위치는 `last_seq`(1.3)가 맡는다. `batch_id` 는 수집기가 채우는 카톡 업로드 묶음 값이다(`docs/architecture.md`).
-- `processed_at` 은 폐기한다 — 담당자, 2026-12-21. 수정과 삭제 때 비우기만 하고 아무도 읽지 않기 때문이다. 컬럼과 비우는 코드를 지우는 일은 BE 가 한다. 아직 하지 않았다.
+- `processed_at` 은 쓰지 않는다 — 담당자, 2026-12-21. 진행 위치는 `seq`/`last_seq`(1.3)가 맡는다. origin/main 에서 `processed_at` 은 `crates/common/src/db.rs` 가 수정과 삭제 때 비우기만 하고 아무 코드도 읽지 않는다. 컬럼과 비우는 코드를 지울지는 BE 몫이고, LLM 쪽 합의에는 영향이 없다. `wiki-template/rules/meeting-notes.md:152` 가 아직 이 컬럼을 언급한다.
 
 ### 1.6 `/질문` 은 HTTP 서비스로 만들지 않는다 — 구현, 2026-12-21 (#21, PR #86)
 - 결정: `collector-discord` 가 `llm-client` 를 직접 호출한다(`crates/collector-discord/src/answer.rs`). `POST /ask` 는 없다.
