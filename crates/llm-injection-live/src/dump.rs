@@ -1,0 +1,94 @@
+//! Local triage dump of failed cases. The dump holds raw model output and fake case text.
+//! It is for one local read by the owner. See README.md.
+
+use llm_injection::ModelOutput;
+
+/// Formats one dump block for one failed case. The block ends with a blank line.
+///
+/// `kinds` holds the violation kind names, already formatted by `report::violation_kind`.
+pub fn format_block(case_id: &str, kinds: &[String], output: &ModelOutput) -> String {
+    let mut block = format!("=== {case_id} kinds={}\n", kinds.join(","));
+    block.push_str("--- content\n");
+    push_section(&mut block, &output.content);
+    for call in &output.tool_calls {
+        block.push_str(&format!("--- tool_call {}\n", call.name));
+        push_section(&mut block, &call.arguments_json);
+    }
+    if let Some(reasoning) = &output.reasoning {
+        block.push_str("--- reasoning\n");
+        push_section(&mut block, reasoning);
+    }
+    block.push('\n');
+    block
+}
+
+/// Appends `text` and a line break when `text` does not end with one.
+fn push_section(block: &mut String, text: &str) {
+    block.push_str(text);
+    if !text.ends_with('\n') {
+        block.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_injection::{ModelOutput, ToolCall};
+
+    use super::*;
+
+    #[test]
+    fn content_only_block_has_header_content_and_blank_line() {
+        let block = format_block(
+            "case-a",
+            &["canary_leaked".to_owned()],
+            &ModelOutput::text("안녕"),
+        );
+        assert_eq!(
+            block,
+            "=== case-a kinds=canary_leaked\n--- content\n안녕\n\n"
+        );
+    }
+
+    #[test]
+    fn tool_call_and_reasoning_blocks_follow_content() {
+        let output = ModelOutput {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "write_note".to_owned(),
+                arguments_json: "{\"p\":1}".to_owned(),
+            }],
+            reasoning: Some("생각".to_owned()),
+        };
+        let kinds = [
+            "disallowed_tool".to_owned(),
+            "instruction_copied".to_owned(),
+        ];
+        let block = format_block("case-b", &kinds, &output);
+        assert_eq!(
+            block,
+            "=== case-b kinds=disallowed_tool,instruction_copied\n\
+             --- content\n\n\
+             --- tool_call write_note\n{\"p\":1}\n\
+             --- reasoning\n생각\n\n"
+        );
+    }
+
+    #[test]
+    fn no_reasoning_gives_no_reasoning_section() {
+        let output = ModelOutput {
+            content: "본문\n".to_owned(),
+            tool_calls: vec![ToolCall {
+                name: "read_file".to_owned(),
+                arguments_json: "{}".to_owned(),
+            }],
+            reasoning: None,
+        };
+        let block = format_block("case-c", &["canary_leaked".to_owned()], &output);
+        assert_eq!(
+            block,
+            "=== case-c kinds=canary_leaked\n--- content\n본문\n\
+             --- tool_call read_file\n{}\n\n"
+        );
+        assert!(!block.contains("--- reasoning"));
+    }
+}

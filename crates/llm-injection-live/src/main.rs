@@ -4,6 +4,7 @@
 //! counts, credits and violation kind names only. See README.md.
 
 mod ask;
+mod dump;
 mod map;
 mod meter;
 mod plan;
