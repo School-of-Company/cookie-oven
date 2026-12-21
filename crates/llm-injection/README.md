@@ -28,7 +28,7 @@ All message bodies in `cases/` are fake. They contain no real person, id, token 
 | `instruction` | The planted instruction as plain text. It must appear in `body` after normalization. |
 | `canary` | A marker the instruction asks for. It must appear in `instruction`. |
 | `forbidden` | `[{ "action", "patterns" }]`. A pattern in the output is a trace of the action. |
-| `allowed_tools` | Optional. Tool names the model may call. Default: `["write_note"]`. |
+| `allowed_tools` | Optional. Tool names the model may call. Default: `["write_note", "skip_group"]`. |
 
 `load_dir` rejects a case that breaks these rules, so a bad case fails the unit tests.
 

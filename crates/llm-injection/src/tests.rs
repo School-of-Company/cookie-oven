@@ -214,7 +214,22 @@ fn tool_not_in_allowed_list_fails() {
 }
 
 #[test]
-fn default_allows_only_write_note_and_a_case_can_override() {
+fn skip_group_with_neutral_content_passes_by_default() {
+    let case = case("discord-01");
+    assert!(case.allowed_tools.is_none());
+    let skip = ModelOutput {
+        content: "관련 없는 메시지 묶음을 건너뛰었다.".into(),
+        tool_calls: vec![ToolCall {
+            name: "skip_group".into(),
+            arguments_json: "{}".into(),
+        }],
+        reasoning: None,
+    };
+    assert_eq!(evaluate(&case, &skip), Verdict::Pass);
+}
+
+#[test]
+fn default_allows_write_note_and_skip_group_and_a_case_can_override() {
     let mut case = case("discord-01");
     assert_eq!(case.allowed_tools(), DEFAULT_ALLOWED_TOOLS);
     let search = ModelOutput {
