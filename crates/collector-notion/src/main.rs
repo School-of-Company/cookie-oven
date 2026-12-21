@@ -131,7 +131,10 @@ async fn sweep(
     let auto;
     let (roots, by) = if roots.is_empty() {
         auto = rules::auto_roots(&nodes);
-        info!(roots = auto.len(), "project roots found (NOTION_PROJECTS unset)");
+        info!(
+            roots = auto.len(),
+            "project roots found (NOTION_PROJECTS unset)"
+        );
         (auto.as_slice(), "auto")
     } else {
         (roots, "NOTION_PROJECTS")
@@ -142,14 +145,7 @@ async fn sweep(
             if name.is_empty() {
                 warn!(root = %root.root_id, project = %root.project, "root page not visible; is it shared with the integration?");
             }
-            db.allow_channel(
-                SOURCE,
-                &root.root_id,
-                name,
-                by,
-                now(),
-                Some(&root.project),
-            )?;
+            db.allow_channel(SOURCE, &root.root_id, name, by, now(), Some(&root.project))?;
         }
     }
 
