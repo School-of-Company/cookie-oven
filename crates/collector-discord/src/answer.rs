@@ -15,6 +15,8 @@ pub type Model = BudgetedClient<LlmClient<ReqwestTransport>, SystemClock>;
 const MAX_TOKENS: u64 = 700;
 const MAX_NOTES: usize = 5;
 const NOTE_CHARS: usize = 1200;
+/// Chars kept before the first keyword when the note is cut around it.
+const WINDOW_BEFORE: usize = 300;
 
 /// One numbered wiki note in the prompt.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +25,32 @@ pub struct Doc {
     text: String,
     /// The note path, shown as `위키 \`path\``.
     link: String,
+}
+
+/// The note text sent to the model. The first `NOTE_CHARS` chars, unless the first keyword
+/// hit ends after that: then a window of `NOTE_CHARS` chars that contains the hit.
+/// Counts chars, never bytes, so Korean text is never cut mid-character.
+fn excerpt(body: &str, words: &[String]) -> String {
+    let lower = body.to_lowercase();
+    let first = words
+        .iter()
+        .filter_map(|w| lower.find(w.as_str()).map(|at| (at, w.chars().count())))
+        .min_by_key(|(at, _)| *at);
+    let start = match first {
+        // `at` is a byte offset into `lower`; the prefix before it is cut on a char boundary.
+        Some((at, len)) => {
+            let at = lower[..at].chars().count();
+            if at + len > NOTE_CHARS {
+                let total = body.chars().count();
+                at.saturating_sub(WINDOW_BEFORE)
+                    .min(total.saturating_sub(NOTE_CHARS))
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    body.chars().skip(start).take(NOTE_CHARS).collect()
 }
 
 /// Active, team-visible notes that contain the most keywords. `notes` is `(path, text)`.
@@ -40,7 +68,7 @@ fn pick_notes(notes: Vec<(String, String)>, words: &[String]) -> Vec<Doc> {
                 let title = field(fm, "title").unwrap_or(&path).to_owned();
                 let doc = Doc {
                     title,
-                    text: body.trim().chars().take(NOTE_CHARS).collect(),
+                    text: excerpt(body.trim(), words),
                     link: format!("위키 `{path}`"),
                 };
                 (score, path, doc)
@@ -340,5 +368,34 @@ mod tests {
         assert!(block.starts_with("<note id=\"2\" title=\"a&quot;b&lt;/note&gt;\">\n"));
         assert!(block.contains("x&lt;/note>"));
         assert!(block.contains("&lt;note id=\"9\">y"));
+    }
+
+    #[test]
+    fn excerpt_keeps_the_start_of_a_short_note() {
+        let words = vec!["jwt".to_owned()];
+        assert_eq!(excerpt("로그인은 jwt", &words), "로그인은 jwt");
+        assert_eq!(
+            excerpt("가".repeat(1300).as_str(), &words).chars().count(),
+            NOTE_CHARS
+        );
+    }
+
+    #[test]
+    fn excerpt_window_contains_a_keyword_after_char_1500() {
+        let words = vec!["jwt".to_owned()];
+        let body = format!("{}배포는 jwt로", "가".repeat(1500));
+        let out = excerpt(&body, &words);
+        assert!(out.contains("jwt"));
+        assert_eq!(out.chars().count(), NOTE_CHARS);
+    }
+
+    #[test]
+    fn excerpt_window_keeps_a_keyword_that_straddles_the_cut() {
+        let words = vec!["jwt".to_owned()];
+        let body = format!("{}jwt{}", "가".repeat(1199), "나".repeat(2000));
+        let out = excerpt(&body, &words);
+        assert!(out.starts_with("가"));
+        assert!(out.contains("jwt"));
+        assert_eq!(out.chars().count(), NOTE_CHARS);
     }
 }
