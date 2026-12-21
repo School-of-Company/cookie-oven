@@ -38,6 +38,7 @@ pub enum Purpose {
     Todo,
     Review,
     Draft,
+    InjectionTest,
 }
 
 impl Purpose {
@@ -48,6 +49,7 @@ impl Purpose {
             Self::Todo => "todo",
             Self::Review => "review",
             Self::Draft => "draft",
+            Self::InjectionTest => "injection_test",
         }
     }
 }

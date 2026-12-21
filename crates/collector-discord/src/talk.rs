@@ -198,8 +198,8 @@ pub async fn ask(
             return Ok(());
         }
     };
-    let rows = crate::answer::search(&question);
-    let text = crate::answer::answer(
+    let rows = collector_discord::answer::search(&question);
+    let text = collector_discord::answer::answer(
         ctx.data().ask.as_deref(),
         &rows,
         &question,
