@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.105"
 collector-discord = { path = "../collector-discord" }
 llm-budget = { path = "../llm-budget" }
 llm-client = { path = "../llm-client" }

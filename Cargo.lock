@@ -1001,7 +1001,6 @@ dependencies = [
 name = "llm-injection-live"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "collector-discord",
  "llm-budget",
  "llm-client",

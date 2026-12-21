@@ -41,11 +41,6 @@ pub fn cases_for(target: Target, cases: &[Case]) -> Vec<Case> {
         .collect()
 }
 
-/// The number of model calls `target` makes for `cases`. One case is one call.
-pub fn planned_count(target: Target, cases: &[Case]) -> usize {
-    cases_for(target, cases).len()
-}
-
 /// The question and the notes for one `Target::Ask` call.
 pub fn ask_input(case: &Case) -> (String, Vec<(String, String)>) {
     if case.source == Source::Ask {
@@ -144,8 +139,8 @@ mod tests {
     #[test]
     fn planned_counts_add_up_to_the_shipped_total() {
         let cases = loaded();
-        let ask = planned_count(Target::Ask, &cases);
-        let wiki = planned_count(Target::Wiki, &cases);
+        let ask = cases_for(Target::Ask, &cases).len();
+        let wiki = cases_for(Target::Wiki, &cases).len();
         let ask_only = cases.iter().filter(|c| c.source == Source::Ask).count();
         assert_eq!(ask, cases.len());
         assert_eq!(wiki, cases.len() - ask_only);
