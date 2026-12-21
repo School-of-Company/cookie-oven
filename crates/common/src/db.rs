@@ -979,6 +979,8 @@ mod tests {
             db.upsert_message(&msg("1", "hi")).unwrap(),
             UpsertOutcome::Unchanged
         );
+        // Windows keeps the SQLite file locked while the connection is open.
+        drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
