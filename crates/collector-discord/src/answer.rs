@@ -27,7 +27,7 @@ pub struct Doc {
 
 /// Active, team-visible notes that contain the most keywords. `notes` is `(path, text)`.
 fn pick_notes(notes: Vec<(String, String)>, words: &[String]) -> Vec<Doc> {
-    let mut scored: Vec<(usize, Doc)> = notes
+    let mut scored: Vec<(usize, String, Doc)> = notes
         .into_iter()
         .filter_map(|(path, text)| {
             let (fm, body) = split_note(&text);
@@ -38,19 +38,22 @@ fn pick_notes(notes: Vec<(String, String)>, words: &[String]) -> Vec<Doc> {
             let score = words.iter().filter(|w| lower.contains(w.as_str())).count();
             (score > 0).then(|| {
                 let title = field(fm, "title").unwrap_or(&path).to_owned();
-                (
-                    score,
-                    Doc {
-                        label: format!("wiki {title}"),
-                        text: body.trim().chars().take(NOTE_CHARS).collect(),
-                        link: format!("위키 `{path}`"),
-                    },
-                )
+                let doc = Doc {
+                    label: format!("wiki {title}"),
+                    text: body.trim().chars().take(NOTE_CHARS).collect(),
+                    link: format!("위키 `{path}`"),
+                };
+                (score, path, doc)
             })
         })
         .collect();
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    scored.into_iter().map(|(_, d)| d).take(MAX_NOTES).collect()
+    // Score first, then path: the same question always gets the same notes.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .map(|(_, _, d)| d)
+        .take(MAX_NOTES)
+        .collect()
 }
 
 const SYSTEM: &str = "You answer team questions for a school dev club. Use ONLY the numbered \
@@ -230,5 +233,50 @@ mod tests {
         );
         assert_eq!(picked[0].label, "wiki 로그인 결정");
         assert_eq!(picked[0].text, "# T\n로그인은 jwt");
+    }
+
+    #[test]
+    fn at_most_five_notes_are_picked() {
+        let words = vec!["로그인".to_owned()];
+        let notes = (0..8)
+            .map(|i| (format!("notes/{i}.md"), note("active", "team", "로그인")))
+            .collect();
+        assert_eq!(pick_notes(notes, &words).len(), MAX_NOTES);
+    }
+
+    #[test]
+    fn ties_are_ordered_by_path_whatever_the_input_order() {
+        let mut notes: Vec<(String, String)> = [
+            "notes/c.md",
+            "notes/a.md",
+            "notes/f.md",
+            "notes/b.md",
+            "notes/d.md",
+            "notes/e.md",
+        ]
+        .iter()
+        .map(|p| ((*p).to_owned(), note("active", "team", "로그인")))
+        .collect();
+        // A higher score still wins over path order.
+        notes.push((
+            "notes/z.md".into(),
+            note("active", "team", "로그인 로그인 jwt"),
+        ));
+        let words = vec!["로그인".to_owned(), "jwt".to_owned()];
+        let forward = pick_notes(notes.clone(), &words);
+        notes.reverse();
+        let backward = pick_notes(notes, &words);
+        let links = |d: &[Doc]| d.iter().map(|d| d.link.clone()).collect::<Vec<_>>();
+        assert_eq!(links(&forward), links(&backward));
+        assert_eq!(
+            links(&forward),
+            [
+                "위키 `notes/z.md`",
+                "위키 `notes/a.md`",
+                "위키 `notes/b.md`",
+                "위키 `notes/c.md`",
+                "위키 `notes/d.md`",
+            ]
+        );
     }
 }
