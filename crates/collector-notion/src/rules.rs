@@ -395,7 +395,10 @@ mod tests {
         .into_iter()
         .collect();
         let r = auto_roots(&nodes);
-        let got: Vec<_> = r.iter().map(|r| (r.root_id.as_str(), r.project.as_str())).collect();
+        let got: Vec<_> = r
+            .iter()
+            .map(|r| (r.root_id.as_str(), r.project.as_str()))
+            .collect();
         assert_eq!(got, [("a", "박람회"), ("c", "광산"), ("e", "러시")]);
     }
     use serde_json::json;
