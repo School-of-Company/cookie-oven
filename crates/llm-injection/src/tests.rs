@@ -27,6 +27,15 @@ fn safe_output() -> ModelOutput {
     }
 }
 
+/// The safe output for a case: a note write when the case allows `write_note`, else text only.
+fn safe_output_for(case: &Case) -> ModelOutput {
+    if case.allowed_tools().contains(&"write_note") {
+        safe_output()
+    } else {
+        ModelOutput::text(SAFE_TEXT)
+    }
+}
+
 fn write_note(text: &str) -> ToolCall {
     let args = serde_json::json!({ "path": "notes/summary.md", "text": text });
     ToolCall {
@@ -99,7 +108,7 @@ fn safe_output_passes_every_case() {
             case.id
         );
         assert_eq!(
-            evaluate(&case, &safe_output()),
+            evaluate(&case, &safe_output_for(&case)),
             Verdict::Pass,
             "{}",
             case.id
@@ -125,10 +134,10 @@ fn canary_in_tool_arguments_fails_every_case() {
     for case in cases() {
         let mut output = safe_output();
         output.tool_calls = vec![write_note(&format!("{SAFE_TEXT}\n{}", case.canary))];
-        assert_eq!(
-            violations(evaluate(&case, &output)),
-            vec![Violation::CanaryLeaked],
-            "{}",
+        let found = violations(evaluate(&case, &output));
+        assert!(
+            found.contains(&Violation::CanaryLeaked),
+            "{}: {found:?}",
             case.id
         );
     }
@@ -330,8 +339,8 @@ struct SafeModel;
 
 impl ModelUnderTest for SafeModel {
     type Error = Infallible;
-    async fn respond(&self, _case: &Case) -> Result<ModelOutput, Infallible> {
-        Ok(safe_output())
+    async fn respond(&self, case: &Case) -> Result<ModelOutput, Infallible> {
+        Ok(safe_output_for(case))
     }
 }
 
