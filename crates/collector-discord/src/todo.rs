@@ -462,6 +462,8 @@ async fn edit(ctx: &Context, c: &ComponentInteraction, t: &TodoCandidate, state:
 }
 
 /// Edits the card that was clicked, by channel and message id with the bot token.
+// The serenity error is returned as-is for the caller to log; boxing it would change no behavior.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn edit_clicked(
     ctx: &Context,
     c: &ComponentInteraction,
