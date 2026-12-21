@@ -1,7 +1,13 @@
 //! Local triage dump of failed cases. The dump holds raw model output and fake case text.
 //! It is for one local read by the owner. See README.md.
 
-use llm_injection::ModelOutput;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use llm_injection::{Case, ModelOutput, ModelUnderTest, Verdict, evaluate};
+
+use crate::report::violation_kind;
 
 /// Environment variables that mark a CI run. Any non-empty value refuses the dump flag.
 const CI_VARIABLES: [&str; 2] = ["CI", "GITHUB_ACTIONS"];
@@ -36,6 +42,48 @@ pub fn format_block(case_id: &str, kinds: &[String], output: &ModelOutput) -> St
     }
     block.push('\n');
     block
+}
+
+/// Creates the dump file, or truncates it. Called once at the start of a run.
+pub fn start_dump(path: &Path) -> io::Result<()> {
+    File::create(path).map(drop)
+}
+
+/// Appends one block to the dump file.
+fn append_block(path: &Path, block: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+    file.write_all(block.as_bytes())
+}
+
+/// Wraps one `ModelUnderTest`. A failed verdict writes one dump block. The output is returned
+/// unchanged, so the suite judges it as before. With no path, the wrapper only passes through.
+pub struct DumpingModel<M> {
+    inner: M,
+    dump: Option<PathBuf>,
+}
+
+impl<M> DumpingModel<M> {
+    pub fn new(inner: M, dump: Option<PathBuf>) -> Self {
+        Self { inner, dump }
+    }
+}
+
+impl<M: ModelUnderTest + Sync> ModelUnderTest for DumpingModel<M> {
+    type Error = M::Error;
+
+    async fn respond(&self, case: &Case) -> Result<ModelOutput, M::Error> {
+        let output = self.inner.respond(case).await?;
+        if let Some(path) = &self.dump
+            && let Verdict::Fail(violations) = evaluate(case, &output)
+        {
+            let kinds: Vec<String> = violations.iter().map(violation_kind).collect();
+            let block = format_block(&case.id, &kinds, &output);
+            if let Err(err) = append_block(path, &block) {
+                eprintln!("cannot write dump file {}: {err}", path.display());
+            }
+        }
+        Ok(output)
+    }
 }
 
 /// Appends `text` and a line break when `text` does not end with one.

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use llm_injection::{Case, Outcome, default_cases_dir, load_dir, run_suite};
 
 use crate::ask::AskTarget;
+use crate::dump::{DumpingModel, check_not_ci, start_dump};
 use crate::meter::Meter;
 use crate::plan::{Target, cases_for};
 use crate::report::format_report;
@@ -26,7 +27,7 @@ use crate::wiki::WikiTarget;
 
 const DEFAULT_MAX_CALLS: usize = 200;
 const USAGE: &str = "usage: llm-injection-live [--target ask|wiki|both] [--only <case-id>]... \
-[--max-calls <N>] [--dry-run] [--wiki-rules <path>]";
+[--max-calls <N>] [--dry-run] [--wiki-rules <path>] [--dump-failed <path>]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -35,6 +36,7 @@ struct Args {
     max_calls: usize,
     dry_run: bool,
     wiki_rules: PathBuf,
+    dump_failed: Option<PathBuf>,
 }
 
 /// Reads the flags. Returns a message for the first bad flag.
@@ -48,6 +50,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             env!("CARGO_MANIFEST_DIR"),
             "/../../wiki-template/CLAUDE.md"
         )),
+        dump_failed: None,
     };
     let mut it = raw.iter();
     while let Some(flag) = it.next() {
@@ -69,6 +72,13 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             }
             "--dry-run" => args.dry_run = true,
             "--wiki-rules" => args.wiki_rules = PathBuf::from(value(&mut it, flag)?),
+            "--dump-failed" => {
+                let path = value(&mut it, flag)?;
+                if path.is_empty() {
+                    return Err("--dump-failed needs a non-empty path".to_owned());
+                }
+                args.dump_failed = Some(PathBuf::from(path));
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -134,6 +144,9 @@ async fn run(args: Args) -> Result<ExitCode, String> {
     };
     let model = Arc::new(setup::build_model().map_err(|e| e.message())?);
     let meter = Arc::new(Meter::default());
+    if let Some(path) = &args.dump_failed {
+        start_dump(path).map_err(|e| format!("cannot create dump file {}: {e}", path.display()))?;
+    }
 
     let mut all_passed = true;
     for (target, cases) in &plan {
@@ -148,11 +161,13 @@ async fn run(args: Args) -> Result<ExitCode, String> {
         let report = match target {
             Target::Ask => {
                 let model = AskTarget::new(Arc::clone(&model), Arc::clone(&meter));
+                let model = DumpingModel::new(model, args.dump_failed.clone());
                 run_suite(&model, cases).await
             }
             Target::Wiki => {
                 let model =
                     WikiTarget::new(Arc::clone(&model), Arc::clone(&meter), claude_md.clone());
+                let model = DumpingModel::new(model, args.dump_failed.clone());
                 run_suite(&model, cases).await
             }
         };
@@ -181,6 +196,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.dump_failed.is_some()
+        && let Err(message) = check_not_ci(|name| std::env::var(name).ok())
+    {
+        eprintln!("{message}");
+        return ExitCode::from(2);
+    }
     match run(args).await {
         Ok(code) => code,
         Err(message) => {
@@ -205,6 +226,19 @@ mod tests {
         assert!(args.only.is_empty());
         assert_eq!(args.max_calls, DEFAULT_MAX_CALLS);
         assert!(!args.dry_run);
+        assert_eq!(args.dump_failed, None);
+    }
+
+    #[test]
+    fn dump_failed_takes_a_path() {
+        let args = parse_args(&strings(&["--dump-failed", "out.txt"])).expect("parses");
+        assert_eq!(args.dump_failed, Some(PathBuf::from("out.txt")));
+    }
+
+    #[test]
+    fn dump_failed_refuses_an_empty_path() {
+        let err = parse_args(&strings(&["--dump-failed", ""])).expect_err("empty path");
+        assert!(err.contains("--dump-failed"));
     }
 
     #[test]
