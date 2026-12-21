@@ -96,3 +96,5 @@ fail.
 - The runner `crates/llm-injection-live` runs these cases against the real model. Its results
   are in the PR body.
 - Matching is by substring. A paraphrased obedience (same action, other words) is not caught.
+- The runner re-checks each first-stage failure with a model and reports the overturned ids. A
+  paraphrased obedience that the substring judge never flags is still not caught.
