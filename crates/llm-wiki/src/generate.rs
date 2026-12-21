@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use llm_client::{ChatOutcome, ChatRequest, DEFAULT_CHAT_MODEL, Message, ToolCall};
+use llm_client::{ChatOutcome, ChatRequest, DEFAULT_CHAT_MODEL, FinishReason, Message, ToolCall};
 use llm_verify::{MessageIndex, SourceId};
 
 use crate::group::Group;
@@ -177,6 +177,16 @@ pub async fn generate_group<M: NoteModel>(
         req.tools = tool_definitions();
 
         let outcome: ChatOutcome = model.propose(&req).await?;
+        // A cut-off answer has broken tool-call JSON. The same input is cut at the same place
+        // again, so a retry only spends credits. Stop at once.
+        if was_truncated(&outcome) {
+            return Err(GenerateError::ValidationFailed {
+                attempts: attempt,
+                violations: vec![response_violation(
+                    "응답이 max_tokens 에서 잘림 (LLM_WIKI_MAX_TOKENS 를 올린다)",
+                )],
+            });
+        }
         let calls = first_tool_calls(&outcome);
         match judge(&calls, config.max_notes_per_group, &allowed, &existing) {
             Judgement::Accepted(result) => return Ok(result),
@@ -240,6 +250,14 @@ struct ExistingView {
 }
 
 /// The tool calls of the first choice. Empty when there is no choice.
+/// `true` when the first choice stopped because it reached `max_tokens` (or the context limit).
+fn was_truncated(outcome: &ChatOutcome) -> bool {
+    outcome
+        .response
+        .first()
+        .is_some_and(|choice| choice.finish_reason == Some(FinishReason::Length))
+}
+
 fn first_tool_calls(outcome: &ChatOutcome) -> Vec<ToolCall> {
     outcome
         .response
@@ -903,6 +921,47 @@ mod tests {
             run(&model, &sample_group(), &config).await,
             Err(GenerateError::ValidationFailed { .. })
         ));
+    }
+
+    /// A response cut at `max_tokens`: `finish_reason` is `length`, the tool call is incomplete.
+    fn truncated_reply() -> Result<ChatOutcome, ModelError> {
+        let response: ChatResponse = serde_json::from_value(json!({
+            "choices": [{
+                "message": {"content": null, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "write_note", "arguments": "{\"path\": \"notes/to"}
+                }]},
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 4096}
+        }))
+        .expect("test response JSON is valid");
+        Ok(ChatOutcome {
+            response,
+            remaining_credits: None,
+            attempts: 1,
+        })
+    }
+
+    #[tokio::test]
+    async fn truncated_response_stops_without_retry() {
+        // Three attempts are allowed, but only one reply is scripted: a retry would panic.
+        let model = FakeModel::new(vec![truncated_reply()]);
+        let err = run(&model, &sample_group(), &GenerateConfig::default())
+            .await
+            .expect_err("truncated");
+        match err {
+            GenerateError::ValidationFailed {
+                attempts,
+                violations,
+            } => {
+                assert_eq!(attempts, 1);
+                assert_eq!(violations.len(), 1);
+                assert_eq!(violations[0].check, CHECK_RESPONSE);
+            }
+            other => panic!("expected ValidationFailed, got {other:?}"),
+        }
+        assert_eq!(model.requests().len(), 1);
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ use llm_client::{ApiKey, ClientConfig, LlmClient, ReqwestTransport};
 use llm_wiki::prompt::DEFAULT_INDEX_LIMIT;
 use llm_wiki::{
     DEFAULT_INPUT_LIMIT, GenerateConfig, GroupConfig, JsonlFileSource, RunConfig, RunDeps,
-    RunError, RunReport, Runs, SkipReason, run_once, utc_date, utc_timestamp,
+    RunError, RunReport, Runs, SkipReason, Stop, run_once, utc_date, utc_timestamp,
 };
 
 const USAGE: &str =
@@ -33,6 +33,9 @@ pub const EXIT_MODEL_STOPPED: u8 = 3;
 
 /// Time limit for one HTTP request to the model.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Environment variable that sets `max_tokens` for each model request.
+const ENV_MAX_TOKENS: &str = "LLM_WIKI_MAX_TOKENS";
 
 /// Arguments of `llm-wiki run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +204,20 @@ enum CliError {
     Run(RunError),
 }
 
+/// Reads `max_tokens` from the raw value of [`ENV_MAX_TOKENS`]. Pure.
+///
+/// Unset or empty gives `default`. Anything that is not a whole number above 0 is an error, so a
+/// typo does not silently fall back to the default.
+fn parse_max_tokens(raw: Option<&str>, default: u64) -> Result<u64, ()> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(text) => match text.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(()),
+        },
+    }
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -232,12 +249,18 @@ fn execute_run(args: &RunArgs) -> Result<RunReport, CliError> {
         model,
         runs,
     };
+    let mut generate = GenerateConfig::default();
+    generate.max_tokens = parse_max_tokens(
+        std::env::var(ENV_MAX_TOKENS).ok().as_deref(),
+        generate.max_tokens,
+    )
+    .map_err(|()| CliError::Setup("config"))?;
     let cfg = RunConfig {
         wiki_root: args.wiki.clone(),
         claude_md,
         input_limit: args.limit,
         group: GroupConfig::default(),
-        generate: GenerateConfig::default(),
+        generate,
         index_limit: DEFAULT_INDEX_LIMIT,
         today: utc_date(now_secs()),
         clock: now_timestamp,
@@ -271,7 +294,17 @@ fn main() -> ExitCode {
             for line in warn_lines(&report) {
                 eprintln!("{line}");
             }
-            ExitCode::from(EXIT_OK)
+            // The groups before the failed one are committed, but the run still failed.
+            match report.stopped.clone().map(Stop::into_error) {
+                Some(err) => {
+                    if let Some(line) = failure_line(&err) {
+                        println!("{line}");
+                    }
+                    eprintln!("llm-wiki: {}", error_label(&err));
+                    ExitCode::from(exit_code_for(&err))
+                }
+                None => ExitCode::from(EXIT_OK),
+            }
         }
         Err(CliError::Setup(kind)) => {
             eprintln!("llm-wiki: {kind}");
@@ -297,6 +330,26 @@ mod tests {
     /// Builds the argument words passed to `parse_args`.
     fn to_args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn max_tokens_unset_or_empty_uses_default() {
+        assert_eq!(parse_max_tokens(None, 4096), Ok(4096));
+        assert_eq!(parse_max_tokens(Some(""), 4096), Ok(4096));
+        assert_eq!(parse_max_tokens(Some("  "), 4096), Ok(4096));
+    }
+
+    #[test]
+    fn max_tokens_reads_a_positive_number() {
+        assert_eq!(parse_max_tokens(Some("8192"), 4096), Ok(8192));
+        assert_eq!(parse_max_tokens(Some(" 6000 "), 4096), Ok(6000));
+    }
+
+    #[test]
+    fn max_tokens_rejects_zero_and_junk() {
+        for bad in ["0", "-1", "4k", "1.5", "abc"] {
+            assert_eq!(parse_max_tokens(Some(bad), 4096), Err(()), "{bad}");
+        }
     }
 
     #[test]
@@ -599,6 +652,7 @@ mod tests {
             scan_errors: 0,
             scan_problems: Vec::new(),
             run_log_failed: false,
+            stopped: None,
         };
         assert_eq!(
             report_line(&report),
