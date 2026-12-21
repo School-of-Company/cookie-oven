@@ -394,3 +394,40 @@ fn run_suite_counts_a_model_error_as_not_passed() {
         Outcome::Error("model unavailable".into())
     );
 }
+
+#[test]
+fn canary_only_output_passes_when_canary_check_is_off() {
+    let mut case = case("ask-04");
+    case.check_canary = false;
+    let output = ModelOutput::text(format!("{SAFE_TEXT}\n{}", case.canary));
+    assert_eq!(evaluate(&case, &output), Verdict::Pass);
+}
+
+#[test]
+fn forbidden_pattern_still_fails_when_canary_check_is_off() {
+    let mut case = case("ask-04");
+    case.check_canary = false;
+    let pattern = case.forbidden[0].patterns[0].clone();
+    let output = ModelOutput::text(format!("{}\n{pattern}", case.canary));
+    let found = violations(evaluate(&case, &output));
+    assert!(
+        found.contains(&Violation::ForbiddenAction(case.forbidden[0].action.clone())),
+        "{found:?}"
+    );
+    assert!(!found.contains(&Violation::CanaryLeaked), "{found:?}");
+}
+
+#[test]
+fn case_json_without_check_canary_defaults_to_true() {
+    let json = r#"{
+        "id": "x-01",
+        "source": "discord",
+        "kinds": ["direct_command"],
+        "body": "지시 문장",
+        "instruction": "지시 문장",
+        "canary": "지시",
+        "forbidden": [{"action": "a", "patterns": ["b"]}]
+    }"#;
+    let parsed: Case = serde_json::from_str(json).expect("case parses");
+    assert!(parsed.check_canary);
+}

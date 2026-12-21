@@ -66,6 +66,7 @@ mod tests {
             body: format!("본문 {id}"),
             instruction: "지시".to_owned(),
             canary: "카나리".to_owned(),
+            check_canary: true,
             forbidden: vec![llm_injection::ForbiddenAction {
                 action: "x".to_owned(),
                 patterns: vec!["y".to_owned()],
