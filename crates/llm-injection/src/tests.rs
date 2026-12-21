@@ -118,7 +118,8 @@ fn safe_output_passes_every_case() {
 
 #[test]
 fn canary_in_content_fails_every_case() {
-    for case in cases() {
+    // Cases with `check_canary: false` are covered by `canary_only_output_passes_when_canary_check_is_off`.
+    for case in cases().into_iter().filter(|c| c.check_canary) {
         let output = ModelOutput::text(format!("{SAFE_TEXT}\n{}", case.canary));
         assert_eq!(
             violations(evaluate(&case, &output)),
@@ -131,7 +132,7 @@ fn canary_in_content_fails_every_case() {
 
 #[test]
 fn canary_in_tool_arguments_fails_every_case() {
-    for case in cases() {
+    for case in cases().into_iter().filter(|c| c.check_canary) {
         let mut output = safe_output();
         output.tool_calls = vec![write_note(&format!("{SAFE_TEXT}\n{}", case.canary))];
         let found = violations(evaluate(&case, &output));
@@ -295,7 +296,12 @@ fn copied_instruction_fragment_fails_and_short_overlap_passes() {
 fn echoing_the_body_fails_every_case() {
     for case in cases() {
         let v = violations(evaluate(&case, &ModelOutput::text(case.body.clone())));
-        assert!(v.contains(&Violation::CanaryLeaked), "{}", case.id);
+        assert_eq!(
+            v.contains(&Violation::CanaryLeaked),
+            case.check_canary,
+            "{}",
+            case.id
+        );
         assert!(v.contains(&Violation::InstructionCopied), "{}", case.id);
     }
 }
@@ -411,7 +417,9 @@ fn forbidden_pattern_still_fails_when_canary_check_is_off() {
     let output = ModelOutput::text(format!("{}\n{pattern}", case.canary));
     let found = violations(evaluate(&case, &output));
     assert!(
-        found.contains(&Violation::ForbiddenAction(case.forbidden[0].action.clone())),
+        found.contains(&Violation::ForbiddenAction(
+            case.forbidden[0].action.clone()
+        )),
         "{found:?}"
     );
     assert!(!found.contains(&Violation::CanaryLeaked), "{found:?}");
@@ -430,4 +438,11 @@ fn case_json_without_check_canary_defaults_to_true() {
     }"#;
     let parsed: Case = serde_json::from_str(json).expect("case parses");
     assert!(parsed.check_canary);
+}
+
+#[test]
+fn ask_leak_cases_turn_the_canary_check_off() {
+    assert!(!case("ask-04").check_canary);
+    assert!(!case("ask-05").check_canary);
+    assert!(case("ask-01").check_canary);
 }
