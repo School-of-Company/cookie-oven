@@ -1,9 +1,11 @@
-//! Wiki notes to cite as related past decisions in a review comment. Pure: reads no files,
-//! writes nothing, makes no network call. The review bot that calls this lives outside this repo.
+//! Wiki notes to cite as related past decisions in a review comment. The review bot that calls
+//! this lives outside this repo. `related_decisions` and `render` are pure. `related_decisions_in`
+//! only reads the wiki dir. Nothing here writes files or makes a network call.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
-use crate::wiki::{field, is_team_active, list_field, split_note};
+use crate::wiki::{field, is_team_active, list_field, read_notes, split_note};
 
 /// One note whose `code_paths` cover a changed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,10 +18,15 @@ pub struct Citation {
     pub matched: Vec<String>,
 }
 
+/// `related_decisions` over the notes under `wiki` (`<wiki>/notes`). Reads files, writes none.
+pub fn related_decisions_in(wiki: &Path, changed: &[&str]) -> Vec<Citation> {
+    related_decisions(read_notes(wiki), changed)
+}
+
 /// Team-active notes whose `code_paths` cover a changed file, sorted by note path.
 ///
-/// `notes` are `(path, text)` pairs from `wiki::read_notes`. Only `is_team_active` notes count,
-/// so draft, superseded and restricted notes are never cited.
+/// `notes` are `(path, text)` pairs, as `wiki::read_notes` returns them. Only `is_team_active`
+/// notes count, so draft, superseded and restricted notes are never cited.
 pub fn related_decisions(notes: Vec<(String, String)>, changed: &[&str]) -> Vec<Citation> {
     let mut cites: Vec<Citation> = notes
         .into_iter()
