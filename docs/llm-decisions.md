@@ -473,10 +473,10 @@ LLM 담당 작업(#21~#28, #43, #44, #47)을 하면서 내린 결정과 그 근�
 리뷰 봇 본체는 이 저장소에 없다. 이 이슈는 봇이 부를 라이브러리만 만든다 (`crates/common/src/review_cite.rs`).
 
 ### 14.1 관련 노트는 `is_team_active` 필터 하나로 고르고, 기존 `wiki.rs` 함수를 쓴다 — 구현, 2026-12-22 (#37)
-- 결정: 새 모듈 `review_cite.rs` 에 코드를 둔다. 노트 읽기는 `split_note` 와 `field` 를 쓰고, 노트 목록은 호출하는 쪽이 `read_notes` 로 넘긴다. 노트 선택은 `is_team_active` 하나로만 거른다. draft, superseded, restricted 노트는 이 필터에서 빠진다. 별도 필터는 쓰지 않는다. 프론트매터 리스트는 `wiki.rs` 의 새 함수 `list_field` 로 읽는다. 이 함수는 `key:` 아래의 `- 항목` 블록과 `key: []` 만 읽는다. 다른 인라인 값은 빈 목록으로 본다. 함수는 파일, DB, 네트워크에 아무것도 쓰지 않는다.
-- 근거: 판정 조건을 두 곳에 두면 한쪽만 고쳐질 수 있다. restricted 노트를 인용하지 않는다는 완료 조건을 `is_team_active` 한 곳에서 지킨다. `list_field` 는 `code_paths` 를 읽기 위해 필요하다. 항목 줄의 형식은 `names_project` (`cookie-mcp/src/draft.rs`) 와 맞춘다.
-- 버린 안: 인라인 리스트(`[a, b]`)도 파싱하기. 노트 규칙은 블록 리스트와 `[]` 만 쓰도록 되어 있어서(`wiki-template/CLAUDE.md`) 파싱 코드를 늘리지 않았다. 노트마다 따로 필터 함수를 두기. 조건이 어긋날 수 있다.
-- 한계: 인라인 리스트가 든 노트는 인용되지 않는다. 실패 방향은 "인용하지 않음"이다.
+- 결정: 새 모듈 `review_cite.rs` 에 코드를 둔다. wiki dir 은 `related_decisions_in` 이 `read_notes` 로 `<wiki>/notes` 를 읽고, 순수 함수 `related_decisions` 가 고른다. 노트 선택은 `is_team_active` 하나로만 거른다. draft, superseded, restricted 노트는 이 필터에서 빠진다. 별도 필터는 쓰지 않는다. 프론트매터 리스트는 `wiki.rs` 의 새 함수 `list_field` 로 읽는다. 이 함수는 `key:` 아래의 `- 항목` 블록과 `key: [a, "b"]` 한 줄 목록을 읽는다. 다른 값은 빈 목록으로 본다. 함수는 파일, DB, 네트워크에 아무것도 쓰지 않는다.
+- 근거: 판정 조건을 두 곳에 두면 한쪽만 고쳐질 수 있다. restricted 노트를 인용하지 않는다는 완료 조건을 `is_team_active` 한 곳에서 지킨다. `list_field` 는 `code_paths` 를 읽기 위해 필요하다. 노트는 LLM 이 쓰고, 검사 코드(`crates/llm-wiki/src/validate.rs`)는 `code_paths` 를 YAML 리스트로 파싱하므로 블록 형식과 한 줄 형식을 모두 받는다. 그래서 두 형식을 모두 읽는다. 항목 줄의 형식은 `names_project` (`cookie-mcp/src/draft.rs`) 와 맞춘다.
+- 버린 안: 블록 형식만 읽기. 한 줄 형식 노트가 조용히 인용에서 빠진다. 노트마다 따로 필터 함수를 두기. 조건이 어긋날 수 있다.
+- 한계: 쉼표가 든 경로는 한 줄 목록에서 잘못 나뉜다. 실제 경로에 쉼표는 드물다고 가정했다. 실제로 생성된 노트에서 두 형식을 확인하지는 않았다.
 
 ### 14.2 `code_paths` 는 같은 경로 또는 디렉터리 접두사로만 맞춘다. glob 은 쓰지 않는다 — 구현, 2026-12-22 (#37)
 - 결정: 노트 경로 P 가 바뀐 파일 F 와 맞는 경우는 F 가 P 와 같거나, F 가 P + `/` 로 시작할 때이다. P 끝의 `/` 는 있어도 없어도 같다. 앞의 `./` 는 양쪽에서 뗀다. 빈 항목은 아무 파일과도 맞지 않는다. `crates/foo` 는 `crates/foobar/x.rs` 와 맞지 않는다.
