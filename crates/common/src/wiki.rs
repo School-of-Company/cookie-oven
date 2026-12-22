@@ -18,15 +18,27 @@ pub fn field<'a>(fm: &'a str, key: &str) -> Option<&'a str> {
         .map(|v| v.trim().trim_matches('"'))
 }
 
-/// A top-level list field: `key:` then `  - item` or `- item` lines, quotes trimmed.
-/// `key: []` gives an empty list. Any other inline value gives an empty list too.
-/// The list ends at the first non-blank line that is not an item.
+/// A top-level list field, quotes trimmed. Two forms are read:
+/// a flow list on the key line (`key: []`, `key: [a, "b"]`, a trailing `# comment` is ignored),
+/// or a block list (`key:` then `  - item` or `- item` lines, ending at the first non-blank line
+/// that is not an item). Any other inline value gives an empty list.
 pub fn list_field<'a>(fm: &'a str, key: &str) -> Vec<&'a str> {
     let mut lines = fm.lines();
     let Some(inline) = lines.find_map(|l| l.strip_prefix(key)?.strip_prefix(':')) else {
         return Vec::new();
     };
-    if !inline.trim().is_empty() {
+    let inline = inline.trim();
+    if let Some(flow) = inline.strip_prefix('[') {
+        let Some(end) = flow.find(']') else {
+            return Vec::new();
+        };
+        return flow[..end]
+            .split(',')
+            .map(|item| item.trim().trim_matches(['"', '\'']))
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
+    if !inline.is_empty() {
         return Vec::new();
     }
     let mut items = Vec::new();
@@ -157,6 +169,16 @@ mod tests {
         assert!(list_field("title: x\n", "code_paths").is_empty());
         assert!(list_field("code_paths:\nstatus: active\n", "code_paths").is_empty());
         assert!(list_field("code_paths: a.rs\n", "code_paths").is_empty());
+    }
+
+    #[test]
+    fn list_field_reads_flow_list() {
+        assert_eq!(
+            list_field("code_paths: [\"crates/a/\", 'b.rs', c.rs]\n", "code_paths"),
+            vec!["crates/a/", "b.rs", "c.rs"]
+        );
+        assert!(list_field("code_paths: []  # 없으면 []\n", "code_paths").is_empty());
+        assert!(list_field("code_paths: [a.rs\n", "code_paths").is_empty());
     }
 
     #[test]
