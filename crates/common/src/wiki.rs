@@ -18,6 +18,46 @@ pub fn field<'a>(fm: &'a str, key: &str) -> Option<&'a str> {
         .map(|v| v.trim().trim_matches('"'))
 }
 
+/// A top-level list field, quotes trimmed. Two forms are read:
+/// a flow list on the key line (`key: []`, `key: [a, "b"]`, a trailing `# comment` is ignored),
+/// or a block list (`key:` then `  - item` or `- item` lines, ending at the first non-blank line
+/// that is not an item). Any other inline value gives an empty list.
+pub fn list_field<'a>(fm: &'a str, key: &str) -> Vec<&'a str> {
+    let mut lines = fm.lines();
+    let Some(inline) = lines.find_map(|l| l.strip_prefix(key)?.strip_prefix(':')) else {
+        return Vec::new();
+    };
+    let inline = inline.trim();
+    if let Some(flow) = inline.strip_prefix('[') {
+        let Some(end) = flow.find(']') else {
+            return Vec::new();
+        };
+        return flow[..end]
+            .split(',')
+            .map(|item| item.trim().trim_matches(['"', '\'']))
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
+    if !inline.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(item) = trimmed.strip_prefix("- ") else {
+            break;
+        };
+        let item = item.trim().trim_matches(['"', '\'']);
+        if !item.is_empty() {
+            items.push(item);
+        }
+    }
+    items
+}
+
 /// True for notes every team member may read: `status: active` and `visibility: team`.
 pub fn is_team_active(fm: &str) -> bool {
     field(fm, "status") == Some("active") && field(fm, "visibility") == Some("team")
@@ -112,6 +152,41 @@ mod tests {
         assert!(is_draft("status: draft\nvisibility: team"));
         assert!(!is_draft("status: active\nvisibility: team"));
         assert!(!is_draft("title: draft"));
+    }
+
+    #[test]
+    fn list_field_reads_block_items_and_quotes() {
+        let fm = "title: \"T\"\ncode_paths:\n  - \"crates/a/\"\n  - 'expo/x.kt'\n- src/b.rs\nstatus: active\n";
+        assert_eq!(
+            list_field(fm, "code_paths"),
+            vec!["crates/a/", "expo/x.kt", "src/b.rs"]
+        );
+    }
+
+    #[test]
+    fn list_field_empty_and_missing() {
+        assert!(list_field("code_paths: []\n", "code_paths").is_empty());
+        assert!(list_field("title: x\n", "code_paths").is_empty());
+        assert!(list_field("code_paths:\nstatus: active\n", "code_paths").is_empty());
+        assert!(list_field("code_paths: a.rs\n", "code_paths").is_empty());
+    }
+
+    #[test]
+    fn list_field_reads_flow_list() {
+        assert_eq!(
+            list_field("code_paths: [\"crates/a/\", 'b.rs', c.rs]\n", "code_paths"),
+            vec!["crates/a/", "b.rs", "c.rs"]
+        );
+        assert!(list_field("code_paths: []  # 없으면 []\n", "code_paths").is_empty());
+        assert!(list_field("code_paths: [a.rs\n", "code_paths").is_empty());
+    }
+
+    #[test]
+    fn list_field_stops_at_next_key() {
+        let fm = "code_paths:\n  - a.rs\n\n  - b.rs\nvisibility: team\n  - not-mine.rs\n";
+        assert_eq!(list_field(fm, "code_paths"), vec!["a.rs", "b.rs"]);
+        // A key that only starts with the same text is a different key.
+        assert!(list_field("code_paths_old:\n  - a.rs\n", "code_paths").is_empty());
     }
 
     #[test]
