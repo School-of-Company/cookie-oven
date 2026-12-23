@@ -426,6 +426,11 @@ pub fn named_owner(text: &str, assignee: &str) -> bool {
         let Some(end) = after.find('"') else {
             break;
         };
+        if after[..end].contains('\n') {
+            // A mention never spans lines. Search again from just after this opening quote.
+            rest = after;
+            continue;
+        }
         if after[..end]
             .split([',', '/', '·'])
             .any(|part| part.trim().to_lowercase() == want)
@@ -489,7 +494,7 @@ impl Drafter {
             Ok(Self { model, wiki, rt })
         })();
         built
-            .inspect_err(|e| eprintln!("draft_todos off: {e:#}"))
+            .inspect_err(|e| eprintln!("draft tools off: {e:#}"))
             .ok()
     }
 
@@ -527,58 +532,7 @@ impl Drafter {
                 None => bail!("the model did not return drafts"),
             }
         };
-        let (returned, kept, body) = match kind {
-            Kind::Todos => {
-                let raw: RawDrafts =
-                    serde_json::from_value(args).context("the model returned malformed drafts")?;
-                let returned = raw.items.len();
-                let items = validate(raw.items, &notes);
-                let kept = items.len();
-                let body = json!({
-                    "status": "draft",
-                    "project": project,
-                    "note": "초안입니다. 사람이 확인하고 승인해야 등록됩니다.",
-                    "items": items,
-                });
-                (returned, kept, body)
-            }
-            Kind::Roles => {
-                let raw: RawRoles =
-                    serde_json::from_value(args).context("the model returned malformed drafts")?;
-                let returned = raw.items.len();
-                let items = validate_roles(raw.items, &notes);
-                let kept = items.len();
-                let body = json!({
-                    "status": "draft",
-                    "project": project,
-                    "kind": "roles",
-                    "note": "초안입니다. 사람이 확인하고 승인해야 반영됩니다.",
-                    "items": items,
-                });
-                (returned, kept, body)
-            }
-            Kind::Plan => {
-                let raw: RawPlan =
-                    serde_json::from_value(args).context("the model returned malformed drafts")?;
-                let returned = raw.items.len();
-                let sections = validate_plan(raw.items, &notes);
-                let kept: usize = sections
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|m| m.values())
-                    .filter_map(Value::as_array)
-                    .map(Vec::len)
-                    .sum();
-                let body = json!({
-                    "status": "draft",
-                    "project": project,
-                    "kind": "plan",
-                    "note": "초안입니다. 사람이 확인하고 승인해야 반영됩니다.",
-                    "sections": sections,
-                });
-                (returned, kept, body)
-            }
-        };
+        let (returned, kept, body) = assemble(kind, project, args, &notes)?;
         eprintln!(
             "{}: notes={} tries={tries} returned={returned} kept={kept}",
             kind.tool(),
@@ -586,6 +540,68 @@ impl Drafter {
         );
         Ok(body)
     }
+}
+
+/// Builds the reply of one draft call from the model's arguments. Returns the item count the
+/// model sent, the count kept, and the reply. Pure: no model and no I/O, so tests can call it.
+fn assemble(
+    kind: Kind,
+    project: &str,
+    args: Value,
+    notes: &[Note],
+) -> Result<(usize, usize, Value)> {
+    Ok(match kind {
+        Kind::Todos => {
+            let raw: RawDrafts =
+                serde_json::from_value(args).context("the model returned malformed drafts")?;
+            let returned = raw.items.len();
+            let items = validate(raw.items, notes);
+            let kept = items.len();
+            let body = json!({
+                "status": "draft",
+                "project": project,
+                "note": "초안입니다. 사람이 확인하고 승인해야 등록됩니다.",
+                "items": items,
+            });
+            (returned, kept, body)
+        }
+        Kind::Roles => {
+            let raw: RawRoles =
+                serde_json::from_value(args).context("the model returned malformed drafts")?;
+            let returned = raw.items.len();
+            let items = validate_roles(raw.items, notes);
+            let kept = items.len();
+            let body = json!({
+                "status": "draft",
+                "project": project,
+                "kind": "roles",
+                "note": "초안입니다. 사람이 확인하고 승인해야 반영됩니다.",
+                "items": items,
+            });
+            (returned, kept, body)
+        }
+        Kind::Plan => {
+            let raw: RawPlan =
+                serde_json::from_value(args).context("the model returned malformed drafts")?;
+            let returned = raw.items.len();
+            let sections = validate_plan(raw.items, notes);
+            let kept: usize = sections
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(Value::as_array)
+                .map(Vec::len)
+                .sum();
+            let body = json!({
+                "status": "draft",
+                "project": project,
+                "kind": "plan",
+                "note": "초안입니다. 사람이 확인하고 승인해야 반영됩니다.",
+                "sections": sections,
+            });
+            (returned, kept, body)
+        }
+    })
 }
 
 #[cfg(test)]
