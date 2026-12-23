@@ -238,7 +238,13 @@ pub fn read_note_state(wiki_root: &Path, rel: &str) -> Result<NoteState, OutboxE
     let is_meeting = fm.get("type").and_then(Value::as_str) == Some("meeting");
     let is_active = fm.get("status").and_then(Value::as_str) == Some("active");
     let linked = !matches!(fm.get("hub_task_key"), None | Some(Value::Null));
-    let rows = rows_from_yaml(fm.get("action_items"))?;
+    // A note that emits nothing is not parsed further. Its rows may be in an old layout (15.9),
+    // and that must not fail the run on every later commit of the note.
+    let rows = if is_meeting && is_active && !linked {
+        rows_from_yaml(fm.get("action_items"))?
+    } else {
+        Vec::new()
+    };
     Ok(NoteState {
         path: rel.to_owned(),
         is_meeting,
@@ -511,5 +517,23 @@ mod tests {
         // BE decides (#113). When the BE accepts `null`, this test must change.
         let json = be_judgment(PATH, &sample_items(None));
         assert!(serde_json::from_value::<common::TodoJudgment>(json).is_err());
+    }
+
+    #[test]
+    fn draft_note_with_bad_rows_is_read_and_emits_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let rel = "notes/meeting/draft.md";
+        std::fs::create_dir_all(dir.path().join("notes/meeting")).expect("dir");
+        let text = "---\ntype: meeting\nstatus: draft\nhub_task_key: null\naction_items:\n  - id: 1\n    task: a\n    mentioned: 없음\n    source: []\n  - task: b\n    mentioned: 없음\n    source: []\n---\n# 제목\n";
+        std::fs::write(dir.path().join(rel), text).expect("write");
+        let state = read_note_state(dir.path(), rel).expect("draft note is read without rows");
+        assert!(derive(&state, &HashMap::new()).is_empty());
+
+        let active = text.replace("status: draft", "status: active");
+        std::fs::write(dir.path().join(rel), active).expect("write");
+        assert!(matches!(
+            read_note_state(dir.path(), rel),
+            Err(OutboxError::Rows(_))
+        ));
     }
 }
