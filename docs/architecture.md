@@ -455,6 +455,17 @@ candidate takes the new values. `applying` rows left at start are reported, neve
 `item_key` (from #36) stays fixed while the content changes; a `new` with a known key is a
 duplicate. Tables made before these columns are rebuilt on open (`todo::migrate`), rows kept.
 
+## Draft tools over HTTP (`crates/cookie-mcp/src/http.rs`, #114)
+
+`cookie-mcp --http ADDR` serves the draft tools to the startup web button:
+`POST /draft/<kind>` with `Authorization: Bearer $COOKIE_DRAFT_TOKEN` and body `{"project": "..."}`
+runs the `draft_<kind>` tool and returns its JSON. Only `draft_*` tools are reachable; the DB is opened
+read-only and `propose_todo` is off. It needs `COOKIE_DRAFT_TOKEN` (32+ characters), `WIKI_DIR` and
+the LLM env, or it does not start. Status: 401 bad or missing token, 404 unknown path or kind,
+405 not POST, 400 body not a JSON object, 413 body over 4 KB, 422 the tool refused (message in
+`error`). Calls run one at a time. Bind it to localhost or behind a TLS proxy; the token travels in
+clear otherwise. stderr gets method, path and status only.
+
 ## Not built yet
 
 Image OCR or masking, GitHub issue and review comments, files other than images and `.txt`/`.csv`, the `/질문` answer module (#35), forum channels,
