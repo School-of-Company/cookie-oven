@@ -202,7 +202,7 @@ action_items:
 
 ## 7. 시험 자료
 
-노션 수집기와 실제 회의록 내보내기가 아직 없다. 그래서 `wiki-template/fixtures/meetings/` 에 가짜 회의록을 둔다.
+노션 수집기(`crates/collector-notion`)는 있다. 하지만 실제 회의록은 외부 모델 시험에 쓰지 않는다. 그래서 `wiki-template/fixtures/meetings/` 에 가짜 회의록을 둔다.
 이름은 `멤버A` 같은 가명이고 page_id 는 가짜 값이다.
 
 | 파일 | 시험 대상 |
