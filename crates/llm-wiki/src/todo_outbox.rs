@@ -11,13 +11,13 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::Value;
 
 use crate::action_items::{ActionItem, RowsError, rows_from_yaml};
 use crate::note::{NoteParseError, parse_note};
-use crate::runs::RunsError;
+use crate::runs::{RunId, Runs, RunsError};
 
 /// Most rows one note emits per run. The BE accepts at most 30 items per judgment.
 /// Rows past the cap wait for the next write of the note: the diff catches up then.
@@ -178,6 +178,55 @@ pub enum OutboxError {
     /// The outbox table could not be read or written.
     #[error(transparent)]
     Runs(#[from] RunsError),
+}
+
+/// Counts of the rows written in one run. Logged; the text never is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxCounts {
+    pub new: usize,
+    pub update: usize,
+    pub cancel: usize,
+}
+
+/// Writes the judgments of the committed notes, in one transaction. Call it after the wiki
+/// commit only. `notes` holds each committed path (relative to `wiki_root`) with its project.
+/// Each path is derived once, so one run never holds the same `item_key` twice.
+pub fn write_after_commit(
+    runs: &Runs,
+    run: RunId,
+    wiki_root: &Path,
+    notes: &[(PathBuf, Option<String>)],
+    created_at: &str,
+) -> Result<OutboxCounts, OutboxError> {
+    let last = runs.todo_last_emitted()?;
+    let mut items = Vec::new();
+    for (path, project) in notes {
+        let mut state = read_note_state(wiki_root, &rel_text(path))?;
+        state.project = project.clone();
+        items.extend(derive(&state, &last));
+    }
+    let mut counts = OutboxCounts::default();
+    for item in &items {
+        match item.op {
+            OutboxOp::New => counts.new += 1,
+            OutboxOp::Update => counts.update += 1,
+            OutboxOp::Cancel => counts.cancel += 1,
+        }
+    }
+    runs.write_todo_outbox(run, &items, created_at)?;
+    eprintln!(
+        "llm-wiki: todo outbox new={} update={} cancel={}",
+        counts.new, counts.update, counts.cancel
+    );
+    Ok(counts)
+}
+
+/// A relative path with `/` separators, as the item keys use.
+pub fn rel_text(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Reads the committed note `rel` (relative to `wiki_root`) into a [`NoteState`].

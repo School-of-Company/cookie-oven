@@ -119,7 +119,8 @@ pub fn exit_code_for(err: &RunError) -> u8 {
         | RunError::Deletion(_)
         | RunError::Supersede(_)
         | RunError::Edit(_)
-        | RunError::Git(_) => EXIT_ERROR,
+        | RunError::Git(_)
+        | RunError::Outbox(_) => EXIT_ERROR,
     }
 }
 
@@ -139,6 +140,7 @@ pub fn error_label(err: &RunError) -> &'static str {
         RunError::Supersede(_) => "supersede",
         RunError::Edit(_) => "edit",
         RunError::Git(_) => "git",
+        RunError::Outbox(_) => "outbox",
     }
 }
 
