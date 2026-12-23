@@ -6,16 +6,20 @@
 //! so the caller must not move `last_seq` past it.
 //! Feedback sent back to the model names check numbers and messages only, never note text.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use llm_client::{ChatOutcome, ChatRequest, DEFAULT_CHAT_MODEL, FinishReason, Message, ToolCall};
 use llm_verify::{MessageIndex, SourceId};
+use serde_yaml_ng::Value;
 
+use crate::action_items::{
+    ActionItem, Applied, Command, RowsError, apply, rewrite_note, rows_from_yaml,
+};
 use crate::group::Group;
 use crate::index::{SourceSet, StemMap, WikiIndex};
 use crate::model::{ModelError, NoteModel};
-use crate::note::normalize_newlines;
+use crate::note::{ParsedNote, normalize_newlines, parse_note};
 use crate::prompt::{
     DEFAULT_INDEX_LIMIT, DEFAULT_RELATED_LIMIT, RelatedNote, build_system_prompt, render_group,
     render_index, render_related, select_related,
@@ -24,6 +28,16 @@ use crate::tools::{Proposal, SkipReason, parse_proposal, tool_definitions};
 use crate::validate::{
     ExistingNotes, FactMap, ValidationContext, Violation, existing_note_of, facts_of, validate_note,
 };
+
+/// Check number for action item command problems. These are about the model's command list, not
+/// the note checklist in `CLAUDE.md`.
+const CHECK_ACTION_COMMANDS: u8 = CHECK_RESPONSE;
+/// Check 5: an action item cites a source id that the note does not list in `source`.
+const CHECK_ACTION_SOURCE: u8 = 5;
+/// Check 12: action item commands on a note that is not `type: meeting`.
+const CHECK_MEETING_ONLY: u8 = 12;
+/// Check 2: the stored action items of an existing note cannot be read.
+const CHECK_STORED_ROWS: u8 = 2;
 
 /// Check number for rules that are about the response, not the note checklist in `CLAUDE.md`.
 pub const CHECK_RESPONSE: u8 = 0;
@@ -89,8 +103,11 @@ pub struct RunContext {
 pub struct ProposedNote {
     /// Path relative to the wiki folder.
     pub path: String,
-    /// Full markdown, frontmatter included.
+    /// Full markdown, frontmatter included. For a `type: meeting` note, the action item frontmatter
+    /// and table are the code's rendering, not the model's text.
     pub content: String,
+    /// What the commands changed. `Some` for a `type: meeting` note, `None` for other notes.
+    pub action_changes: Option<Applied>,
 }
 
 /// The result for one group.
@@ -165,6 +182,7 @@ pub async fn generate_group<M: NoteModel>(
         facts: existing_facts,
         wiki_paths: index.notes.iter().map(|n| n.path.clone()).collect(),
         updatable: updatable_notes(&related, config.max_note_chars),
+        action_rows: stored_action_rows(&related, config.max_note_chars),
         deleted: scope.deleted.clone(),
         earlier_paths: ctx.extra_stems.values().cloned().collect(),
     };
@@ -233,6 +251,23 @@ fn updatable_notes(related: &[RelatedNote], max_chars: usize) -> ExistingNotes {
         .collect()
 }
 
+/// The stored action items of each related note whose full text was shown, by path. `Err` when
+/// the stored list cannot be read.
+fn stored_action_rows(
+    related: &[RelatedNote],
+    max_chars: usize,
+) -> BTreeMap<String, Result<Vec<ActionItem>, RowsError>> {
+    related
+        .iter()
+        .filter_map(|note| {
+            let text = note.full_text(max_chars)?;
+            let parsed = parse_note(text).ok()?;
+            let rows = rows_from_yaml(parsed.frontmatter.get("action_items"));
+            Some((note.path.clone(), rows))
+        })
+        .collect()
+}
+
 /// What the wiki already holds, as the checks read it. Built once for each group.
 struct ExistingView {
     /// File stems in the wiki and written earlier in this run, with their paths.
@@ -243,6 +278,8 @@ struct ExistingView {
     wiki_paths: BTreeSet<String>,
     /// Notes whose full text was shown, by path. Only these may be rewritten.
     updatable: ExistingNotes,
+    /// Stored action items of those notes, by path.
+    action_rows: BTreeMap<String, Result<Vec<ActionItem>, RowsError>>,
     /// Source ids deleted in this batch.
     deleted: HashSet<SourceId>,
     /// Paths of the notes that earlier groups of this run proposed. Check 1 refuses them again.
@@ -366,12 +403,19 @@ fn judge(
         match proposal {
             Err(err) => own.push(response_violation(format!("도구 형식 오류: {err}"))),
             Ok(Proposal::Skip { .. }) => {}
-            Ok(Proposal::WriteNote { path, content, .. }) => {
-                own.extend(validate_note(path, content, &ctx));
+            Ok(Proposal::WriteNote {
+                path,
+                content,
+                action_items,
+            }) => {
+                let settled = settle_action_items(path, content, action_items.as_deref(), existing);
+                own.extend(settled.violations);
+                own.extend(validate_note(path, &settled.text, &ctx));
                 if own.is_empty() {
                     notes.push(ProposedNote {
                         path: path.clone(),
-                        content: content.clone(),
+                        content: settled.text,
+                        action_changes: settled.applied,
                     });
                 }
             }
@@ -404,6 +448,124 @@ fn judge(
     Judgement::Rejected {
         violations: all,
         retry,
+    }
+}
+
+/// The result of applying one proposal's action item commands to its note.
+struct Settled {
+    /// The note text to validate and store. For a meeting note, its rows are the code's rendering.
+    text: String,
+    /// What the commands changed. `None` for a note that is not a meeting, or when they failed.
+    applied: Option<Applied>,
+    /// Command problems, named by kind only.
+    violations: Vec<Violation>,
+}
+
+/// Applies the commands of one proposal. A `type: meeting` note gets its `action_items` frontmatter
+/// and its table replaced with the rows the code holds. Any other note gets no commands.
+fn settle_action_items(
+    path: &str,
+    content: &str,
+    commands: Option<&[Command]>,
+    existing: &ExistingView,
+) -> Settled {
+    let commands = commands.unwrap_or(&[]);
+    let parsed = parse_note(content).ok();
+    let is_meeting = parsed
+        .as_ref()
+        .and_then(|note| note.frontmatter.get("type"))
+        .and_then(Value::as_str)
+        == Some("meeting");
+    let mut settled = Settled {
+        text: content.to_owned(),
+        applied: None,
+        violations: Vec::new(),
+    };
+    if !is_meeting {
+        if !commands.is_empty() {
+            settled.violations.push(Violation {
+                check: CHECK_MEETING_ONLY,
+                message: "action_items commands in a note that is not type meeting".to_owned(),
+            });
+        }
+        return settled;
+    }
+
+    let stored = match existing.action_rows.get(path) {
+        Some(Ok(rows)) => rows.clone(),
+        Some(Err(_)) => {
+            settled.violations.push(Violation {
+                check: CHECK_STORED_ROWS,
+                message: "stored action_items of the existing note cannot be read".to_owned(),
+            });
+            return settled;
+        }
+        // A path not shown in full has no stored rows here. Check 13 refuses that rewrite.
+        None => Vec::new(),
+    };
+
+    let listed = frontmatter_source_ids(parsed.as_ref());
+    let cites_unlisted = commands
+        .iter()
+        .flat_map(command_source_ids)
+        .any(|id| !listed.contains(id));
+    if cites_unlisted {
+        settled.violations.push(Violation {
+            check: CHECK_ACTION_SOURCE,
+            message: "action_items command cites a source id not in `source`".to_owned(),
+        });
+    }
+
+    let rows = match apply(&stored, commands) {
+        Ok(applied) => {
+            if applied.dropped_duplicates > 0 {
+                eprintln!(
+                    "llm-wiki: dropped {} duplicate action item(s)",
+                    applied.dropped_duplicates
+                );
+            }
+            let items = applied.items.clone();
+            settled.applied = Some(applied);
+            items
+        }
+        Err(errors) => {
+            for error in errors {
+                let at = error.command.map_or(String::new(), |n| format!(" {n}"));
+                settled.violations.push(Violation {
+                    check: CHECK_ACTION_COMMANDS,
+                    message: format!("action_items command{at}: {:?}", error.kind),
+                });
+            }
+            stored
+        }
+    };
+    if let Some(text) = rewrite_note(content, &rows) {
+        settled.text = text;
+    }
+    settled
+}
+
+/// The source ids listed in a note's frontmatter `source`.
+fn frontmatter_source_ids(note: Option<&ParsedNote>) -> Vec<String> {
+    note.and_then(|n| n.frontmatter.get("source"))
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The source ids a command cites.
+fn command_source_ids(command: &Command) -> Vec<&String> {
+    match command {
+        Command::Add(row) => row.source.iter().collect(),
+        Command::Update { source, .. } => source.iter().collect(),
+        Command::Remove { replaced_by, .. } => replaced_by
+            .iter()
+            .flat_map(|row| row.source.iter())
+            .collect(),
     }
 }
 
@@ -668,6 +830,7 @@ mod tests {
             GroupOutcome::Notes(vec![ProposedNote {
                 path: SAMPLE_PATH.to_owned(),
                 content: SAMPLE_NOTE.to_owned(),
+                action_changes: None,
             }])
         );
         assert_eq!(model.requests().len(), 1);
@@ -1059,5 +1222,224 @@ mod tests {
         let reqs = model.requests();
         assert_eq!(reqs.len(), 2);
         assert!(tool_texts(&reqs[1]).iter().any(|t| t.contains("점검 6")));
+    }
+}
+
+#[cfg(test)]
+mod action_settle_tests {
+    use super::*;
+    use crate::action_items::{NewRow, RemoveReason};
+
+    const MEETING: &str = include_str!("../testdata/2026-11-03-wiki-rules-sync.md");
+    const MEETING_PATH: &str = "notes/meeting/2026-11-03-wiki-rules-sync.md";
+    const DECISION: &str = include_str!("../testdata/2026-11-02-source-id-format.md");
+    const DECISION_PATH: &str = "notes/decision/2026-11-02-source-id-format.md";
+    const SRC_1: &str = "discord:900000000000000201";
+    const SRC_9: &str = "discord:900000000000000999";
+
+    fn view(rows: BTreeMap<String, Result<Vec<ActionItem>, RowsError>>) -> ExistingView {
+        ExistingView {
+            stems: StemMap::new(),
+            facts: FactMap::new(),
+            wiki_paths: BTreeSet::new(),
+            updatable: ExistingNotes::new(),
+            action_rows: rows,
+            deleted: HashSet::new(),
+            earlier_paths: BTreeSet::new(),
+        }
+    }
+
+    /// The view of a wiki that holds the sample meeting note, with its stored rows.
+    fn meeting_view() -> ExistingView {
+        let parsed = crate::note::parse_note(MEETING).expect("sample parses");
+        let rows = rows_from_yaml(parsed.frontmatter.get("action_items"));
+        view(BTreeMap::from([(MEETING_PATH.to_owned(), rows)]))
+    }
+
+    fn add(task: &str, source: &str) -> Command {
+        Command::Add(NewRow {
+            task: task.to_owned(),
+            mentioned: "없음".to_owned(),
+            source: vec![source.to_owned()],
+        })
+    }
+
+    fn kinds(settled: &Settled) -> Vec<(u8, String)> {
+        settled
+            .violations
+            .iter()
+            .map(|v| (v.check, v.message.clone()))
+            .collect()
+    }
+
+    fn frontmatter_of(text: &str) -> serde_yaml_ng::Mapping {
+        crate::note::parse_note(text)
+            .expect("parses")
+            .frontmatter
+            .clone()
+    }
+
+    #[test]
+    fn add_command_is_applied_and_the_model_table_is_replaced() {
+        let cmds = [add("새 할 일", SRC_1)];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+        assert!(settled.violations.is_empty(), "{:?}", kinds(&settled));
+        let applied = settled.applied.expect("applied");
+        assert_eq!(applied.added, [3]);
+        let fm = frontmatter_of(&settled.text);
+        let rows = fm["action_items"].as_sequence().expect("list");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["id"].as_u64(), Some(3));
+        assert!(
+            settled
+                .text
+                .contains("| 3 | 새 할 일 | null | null | 없음 | `discord:900000000000000201` |")
+        );
+        assert!(
+            settled
+                .text
+                .contains("| 1 | 샘플 노트 세 개 작성 | null | null |")
+        );
+    }
+
+    #[test]
+    fn rewritten_meeting_note_passes_the_full_validator() {
+        let cmds = [add("새 할 일", SRC_1)];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+        let sources: SourceSet = [
+            "discord:900000000000000201",
+            "discord:900000000000000202",
+            "discord:900000000000000203",
+            "discord:900000000000000204",
+        ]
+        .iter()
+        .filter_map(|s| SourceId::parse(s))
+        .collect();
+        let allowed = AllowedSources(vec![&sources]);
+        let stems = StemMap::from([
+            (
+                "2026-11-02-source-id-format".to_owned(),
+                "notes/decision/2026-11-02-source-id-format.md".to_owned(),
+            ),
+            (
+                "2026-11-04-attachment-handling".to_owned(),
+                "notes/topic/2026-11-04-attachment-handling.md".to_owned(),
+            ),
+        ]);
+        let facts = FactMap::new();
+        let notes = ExistingNotes::new();
+        let paths = BTreeSet::new();
+        let deleted = HashSet::new();
+        let earlier = BTreeSet::new();
+        let batch = StemMap::new();
+        let ctx = ValidationContext {
+            allowed_sources: &allowed,
+            existing_stems: &stems,
+            batch_stems: &batch,
+            existing_facts: &facts,
+            batch_facts: &facts,
+            updatable_notes: &notes,
+            wiki_paths: &paths,
+            deleted_sources: &deleted,
+            earlier_paths: &earlier,
+        };
+        let violations = validate_note(MEETING_PATH, &settled.text, &ctx);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn no_commands_numbers_legacy_rows_and_keeps_them() {
+        let settled = settle_action_items(MEETING_PATH, MEETING, None, &meeting_view());
+        assert!(settled.violations.is_empty());
+        let applied = settled.applied.expect("applied");
+        assert!(applied.added.is_empty());
+        let fm = frontmatter_of(&settled.text);
+        let ids: Vec<u64> = fm["action_items"]
+            .as_sequence()
+            .expect("list")
+            .iter()
+            .map(|r| r["id"].as_u64().expect("id"))
+            .collect();
+        assert_eq!(ids, [1, 2]);
+    }
+
+    #[test]
+    fn commands_on_a_non_meeting_note_are_check_12_and_the_text_is_kept() {
+        let cmds = [add("할 일", SRC_1)];
+        let settled = settle_action_items(DECISION_PATH, DECISION, Some(&cmds), &meeting_view());
+        assert_eq!(settled.text, DECISION);
+        assert_eq!(settled.applied, None);
+        assert_eq!(settled.violations.len(), 1);
+        assert_eq!(settled.violations[0].check, CHECK_MEETING_ONLY);
+    }
+
+    #[test]
+    fn unknown_id_is_a_command_violation_named_by_kind() {
+        let cmds = [Command::Update {
+            id: 9,
+            mentioned: "없음".to_owned(),
+            source: vec![SRC_1.to_owned()],
+        }];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+        assert_eq!(settled.applied, None);
+        assert_eq!(
+            kinds(&settled),
+            [(
+                CHECK_ACTION_COMMANDS,
+                "action_items command 1: UnknownId".to_owned()
+            )]
+        );
+        assert!(!settled.violations[0].message.contains("샘플"));
+    }
+
+    #[test]
+    fn remove_with_replacement_adds_a_row_in_the_table() {
+        let cmds = [Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(NewRow {
+                task: "대체 할 일".to_owned(),
+                mentioned: "없음".to_owned(),
+                source: vec![SRC_1.to_owned()],
+            }),
+        }];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+        assert!(settled.violations.is_empty(), "{:?}", kinds(&settled));
+        assert!(!settled.text.contains("| 1 | 샘플 노트 세 개 작성"));
+        assert!(settled.text.contains("| 3 | 대체 할 일 |"));
+    }
+
+    #[test]
+    fn command_source_not_in_frontmatter_is_check_5() {
+        let cmds = [add("할 일", SRC_9)];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+        assert_eq!(settled.violations.len(), 1);
+        assert_eq!(settled.violations[0].check, CHECK_ACTION_SOURCE);
+    }
+
+    #[test]
+    fn unreadable_stored_rows_are_check_2_and_the_text_is_kept() {
+        let rows = BTreeMap::from([(MEETING_PATH.to_owned(), Err(RowsError::MixedIds))]);
+        let settled = settle_action_items(MEETING_PATH, MEETING, None, &view(rows));
+        assert_eq!(settled.text, MEETING);
+        assert_eq!(settled.violations.len(), 1);
+        assert_eq!(settled.violations[0].check, CHECK_STORED_ROWS);
+    }
+
+    #[test]
+    fn stored_rows_of_the_existing_note_are_used_for_ids() {
+        let rows = BTreeMap::from([(
+            MEETING_PATH.to_owned(),
+            Ok(vec![ActionItem {
+                id: 7,
+                task: "기존".to_owned(),
+                mentioned: "없음".to_owned(),
+                source: vec![SRC_1.to_owned()],
+                removed: None,
+            }]),
+        )]);
+        let cmds = [add("새것", SRC_1)];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &view(rows));
+        assert_eq!(settled.applied.expect("applied").added, [8]);
     }
 }
