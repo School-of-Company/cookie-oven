@@ -93,6 +93,11 @@ pub enum ProposalError {
     ActionItemsNotList,
     #[error("action_items command {index} has a bad shape")]
     BadActionCommand { index: usize },
+    /// `add` or `update` carries `reason` or `replaced_by`. Those fields belong to `remove`.
+    #[error(
+        "action_items command {index}: 완료·취소·대체는 update 가 아니라 remove 를 쓴다(reason, replaced_by 는 remove 에만 있다)"
+    )]
+    RemoveFieldOnNonRemove { index: usize },
 }
 
 /// The allowed `skip_group` reasons, as the JSON schema `enum` lists them.
@@ -192,7 +197,20 @@ fn command_list(value: &Value) -> Result<Vec<Command>, ProposalError> {
     items
         .iter()
         .enumerate()
-        .map(|(i, item)| command_of(item).ok_or(ProposalError::BadActionCommand { index: i + 1 }))
+        .map(|(i, item)| {
+            let index = i + 1;
+            // Only `remove` may carry `reason` or `replaced_by`. Other extra keys are ignored.
+            if let Some(obj) = item.as_object()
+                && matches!(
+                    obj.get("op").and_then(Value::as_str),
+                    Some("add" | "update")
+                )
+                && (obj.contains_key("reason") || obj.contains_key("replaced_by"))
+            {
+                return Err(ProposalError::RemoveFieldOnNonRemove { index });
+            }
+            command_of(item).ok_or(ProposalError::BadActionCommand { index })
+        })
         .collect()
 }
 
@@ -577,6 +595,58 @@ mod tests {
         assert_eq!(
             parse_proposal(&c),
             Err(ProposalError::BadActionCommand { index: 1 })
+        );
+    }
+
+    #[test]
+    fn update_with_reason_done_is_a_command_error() {
+        let c = action_call(json!([
+            {"op": "update", "id": 2, "task": "배포", "mentioned": "없음", "source": ["notion:p1"], "reason": "done"}
+        ]));
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::RemoveFieldOnNonRemove { index: 1 })
+        );
+    }
+
+    #[test]
+    fn add_with_replaced_by_is_a_command_error_even_when_null() {
+        let c = action_call(json!([
+            {"op": "add", "task": "새 일", "mentioned": "없음", "source": ["notion:p1"], "replaced_by": null}
+        ]));
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::RemoveFieldOnNonRemove { index: 1 })
+        );
+    }
+
+    #[test]
+    fn remove_field_error_gives_the_korean_rule_and_no_argument_text() {
+        let err = ProposalError::RemoveFieldOnNonRemove { index: 3 };
+        let text = err.to_string();
+        assert!(text.contains("완료·취소·대체는 update 가 아니라 remove 를 쓴다"));
+        assert!(text.contains("action_items command 3"));
+    }
+
+    #[test]
+    fn update_with_extra_task_and_no_removal_keys_is_still_valid() {
+        let c = action_call(json!([
+            {"op": "update", "id": 2, "task": "배포 (수정)", "mentioned": "기한 \"11/6\"", "source": ["notion:p1"], "note": "무시"}
+        ]));
+        let Ok(Proposal::WriteNote {
+            action_items: Some(commands),
+            ..
+        }) = parse_proposal(&c)
+        else {
+            panic!("expected commands");
+        };
+        assert_eq!(
+            commands,
+            vec![Command::Update {
+                id: 2,
+                mentioned: "기한 \"11/6\"".to_owned(),
+                source: vec!["notion:p1".to_owned()],
+            }]
         );
     }
 
