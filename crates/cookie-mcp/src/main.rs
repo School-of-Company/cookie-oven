@@ -233,7 +233,7 @@ fn call_tool(
             if project.chars().count() > 100 {
                 bail!("project is longer than 100 characters");
             }
-            drafter.draft(project)?
+            drafter.draft(draft::Kind::Todos, project)?
         }
         other => bail!("unknown tool {other}"),
     })
