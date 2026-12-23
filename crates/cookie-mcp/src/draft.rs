@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn named_owner_checks_each_mention_on_its_own_line() {
         assert!(named_owner("담당 \"오타\n| x | 담당 \"종윤\" |", "종윤"));
-        assert!(!named_owner("담당 \"오타\n종윤\"", "종윤"));
+        assert!(!named_owner("담당 \"오타,\n종윤\"", "종윤"));
         assert!(named_owner("담당 \"민수\"\n담당 \"지훈\"", "지훈"));
         assert!(named_owner("담당 \"민수 · 지훈\"", "지훈"));
     }
