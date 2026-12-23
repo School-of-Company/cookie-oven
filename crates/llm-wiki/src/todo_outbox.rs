@@ -202,6 +202,8 @@ pub fn read_note_state(wiki_root: &Path, rel: &str) -> Result<NoteState, OutboxE
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value as Json, json};
+
     use super::*;
     use crate::action_items::RemoveReason;
 
@@ -371,5 +373,94 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].item_key, format!("{PATH}#31"));
         assert_eq!(second[0].op, OutboxOp::New);
+    }
+
+    /// The JSON shape the BE reads (`common::TodoJudgment`, #113). `update` and `cancel` need an
+    /// `id` there. #113 resolves it from `item_key`, so this test puts in the placeholder `1`.
+    fn be_judgment(note: &str, items: &[OutboxItem]) -> Json {
+        let items: Vec<Json> = items
+            .iter()
+            .map(|i| match i.op {
+                OutboxOp::New => json!({
+                    "op": "new", "item_key": i.item_key, "project": i.project,
+                    "title": i.title, "description": i.description, "due": null,
+                    "reason": i.reason, "evidence": i.evidence,
+                }),
+                OutboxOp::Update => json!({
+                    "op": "update", "id": 1, "item_key": i.item_key,
+                    "title": i.title, "description": i.description, "due": null,
+                    "reason": i.reason, "evidence": i.evidence,
+                }),
+                OutboxOp::Cancel => json!({
+                    "op": "cancel", "id": 1, "item_key": i.item_key,
+                    "reason": i.reason, "evidence": i.evidence,
+                }),
+            })
+            .collect();
+        json!({ "note": note, "items": items })
+    }
+
+    fn sample_items(project: Option<&str>) -> Vec<OutboxItem> {
+        vec![
+            OutboxItem {
+                note: PATH.to_owned(),
+                item_key: format!("{PATH}#1"),
+                op: OutboxOp::New,
+                title: "배포 목요일".to_owned(),
+                description: format!("원문 언급: 없음\n출처 노트: {PATH}"),
+                project: project.map(str::to_owned),
+                evidence: vec!["slack:1".to_owned()],
+                reason: REASON_NEW.to_owned(),
+            },
+            OutboxItem {
+                note: PATH.to_owned(),
+                item_key: format!("{PATH}#2"),
+                op: OutboxOp::Update,
+                title: "예산 안 올리기".to_owned(),
+                description: format!("원문 언급: 기한 \"11/6\"\n출처 노트: {PATH}"),
+                project: project.map(str::to_owned),
+                evidence: vec!["slack:2".to_owned(), "slack:3".to_owned()],
+                reason: REASON_UPDATE.to_owned(),
+            },
+            OutboxItem {
+                note: PATH.to_owned(),
+                item_key: format!("{PATH}#3"),
+                op: OutboxOp::Cancel,
+                title: "옛 할 일".to_owned(),
+                description: format!("원문 언급: 없음\n출처 노트: {PATH}"),
+                project: project.map(str::to_owned),
+                evidence: vec!["slack:4".to_owned()],
+                reason: format!("{REASON_CANCEL_PREFIX}done"),
+            },
+        ]
+    }
+
+    #[test]
+    fn be_contract_reads_new_update_and_cancel() {
+        let json = be_judgment(PATH, &sample_items(Some("cookie")));
+        let judgment: common::TodoJudgment =
+            serde_json::from_value(json).expect("BE contract accepts the outbox shape");
+        assert_eq!(judgment.note, PATH);
+        assert_eq!(judgment.items.len(), 3);
+        assert!(matches!(judgment.items[0].op, common::TodoOp::New { .. }));
+        assert!(matches!(
+            judgment.items[1].op,
+            common::TodoOp::Update { .. }
+        ));
+        assert!(matches!(
+            judgment.items[2].op,
+            common::TodoOp::Cancel { .. }
+        ));
+        assert_eq!(judgment.items[2].reason, "회의 노트 액션 아이템 제거: done");
+        assert_eq!(judgment.items[1].evidence.len(), 2);
+    }
+
+    #[test]
+    fn be_contract_refuses_null_project_for_new_rows() {
+        // Known gap: `common::TodoOp::New.project` is a `String` (BE-owned). A row with an
+        // unknown project sends `null` and the BE refuses it. Reported to the coordinator; the
+        // BE decides (#113). When the BE accepts `null`, this test must change.
+        let json = be_judgment(PATH, &sample_items(None));
+        assert!(serde_json::from_value::<common::TodoJudgment>(json).is_err());
     }
 }
