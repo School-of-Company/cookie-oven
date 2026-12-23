@@ -245,8 +245,11 @@ fn sources_of(obj: &Map<String, Value>) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Row ids start at 1. `0`, a negative number and a number above `u32::MAX` are bad shapes.
 fn id_of(obj: &Map<String, Value>) -> Option<u32> {
-    u32::try_from(obj.get("id")?.as_u64()?).ok()
+    u32::try_from(obj.get("id")?.as_u64()?)
+        .ok()
+        .filter(|id| *id >= 1)
 }
 
 /// Reads one tool call as a [`Proposal`].
@@ -623,6 +626,17 @@ mod tests {
         let err = parse_proposal(&c).expect_err("not a list");
         assert_eq!(err, ProposalError::ActionItemsNotList);
         assert!(!err.to_string().contains("비밀"));
+    }
+
+    #[test]
+    fn id_zero_is_a_bad_command() {
+        let c = action_call(
+            json!([{"op": "update", "id": 0, "mentioned": "없음", "source": ["notion:p1"]}]),
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::BadActionCommand { index: 1 })
+        );
     }
 
     #[test]
