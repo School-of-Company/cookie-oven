@@ -966,4 +966,74 @@ mod tests {
         let many = (0..20).map(|i| raw(&format!("t{i}"), None, &[1])).collect();
         assert_eq!(validate(many, &notes()).len(), MAX_ITEMS);
     }
+
+    #[test]
+    fn named_owner_checks_each_mention_on_its_own_line() {
+        assert!(named_owner("담당 \"오타\n| x | 담당 \"종윤\" |", "종윤"));
+        assert!(!named_owner("담당 \"오타\n종윤\"", "종윤"));
+        assert!(named_owner("담당 \"민수\"\n담당 \"지훈\"", "지훈"));
+        assert!(named_owner("담당 \"민수 · 지훈\"", "지훈"));
+    }
+
+    #[test]
+    fn roles_return_at_most_twelve_of_twenty_valid() {
+        let many = (0..20).map(|_| raw_role("BE", None, &[1])).collect();
+        assert_eq!(validate_roles(many, &notes()).len(), MAX_ITEMS);
+    }
+
+    #[test]
+    fn plan_drops_an_item_whose_text_is_only_spaces() {
+        let out = validate_plan(
+            vec![RawPoint {
+                section: "goal".into(),
+                text: "   ".into(),
+                evidence: vec![1],
+            }],
+            &notes(),
+        );
+        assert!(out["goal"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn assemble_gives_each_kind_its_own_shape() {
+        let todos = assemble(
+            Kind::Todos,
+            "expo",
+            json!({"items": [{"title": "a", "description": "b", "evidence": [1]}]}),
+            &notes(),
+        )
+        .unwrap();
+        assert_eq!(todos.0, 1);
+        assert_eq!(todos.1, 1);
+        assert_eq!(todos.2["status"], "draft");
+        assert!(todos.2.get("kind").is_none());
+        assert_eq!(todos.2["items"].as_array().unwrap().len(), 1);
+
+        let roles = assemble(
+            Kind::Roles,
+            "expo",
+            json!({"items": [{"part": "BE", "evidence": [1]}]}),
+            &notes(),
+        )
+        .unwrap();
+        assert_eq!(roles.2["status"], "draft");
+        assert_eq!(roles.2["kind"], "roles");
+        assert_eq!(roles.2["items"].as_array().unwrap().len(), 1);
+
+        let plan = assemble(
+            Kind::Plan,
+            "expo",
+            json!({"items": [{"section": "risks", "text": "t", "evidence": [1]}]}),
+            &notes(),
+        )
+        .unwrap();
+        assert_eq!(plan.2["status"], "draft");
+        assert_eq!(plan.2["kind"], "plan");
+        let sections = plan.2["sections"].as_object().unwrap();
+        assert_eq!(sections.len(), SECTIONS.len());
+        for s in SECTIONS {
+            assert!(sections.contains_key(s));
+        }
+        assert_eq!(plan.1, 1);
+    }
 }

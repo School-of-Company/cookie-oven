@@ -420,6 +420,15 @@ mod tests {
     }
 
     #[test]
+    fn draft_roles_and_plan_fail_without_a_drafter() {
+        let db = db();
+        for name in ["draft_roles", "draft_plan"] {
+            let r = call(&db, name, json!({"project": "expo"}));
+            assert_eq!(r["isError"], true, "{name}");
+        }
+    }
+
+    #[test]
     fn draft_tools_are_listed_only_with_a_drafter() {
         let names = |list: Value| -> Vec<String> {
             list.as_array()
