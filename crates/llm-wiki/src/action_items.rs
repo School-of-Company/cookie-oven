@@ -1,0 +1,997 @@
+//! Action item rows of a `type: meeting` note.
+//!
+//! The model never writes rows. It sends [`Command`]s. This module applies them, assigns ids,
+//! keeps removed rows (so an id is never reused), and renders the rows for the frontmatter and
+//! for the `## 액션 아이템` table. Pure: no file or network access.
+
+use std::collections::BTreeSet;
+
+use serde_yaml_ng::{Mapping, Value};
+
+/// Most commands one `action_items` list may hold.
+pub const MAX_COMMANDS: usize = 30;
+
+const TABLE_HEADER: &str = "| ID | 할 일 | 담당자 | 기한 | 원문 언급 | 출처 |";
+const TABLE_SEPARATOR: &str = "|---|---|---|---|---|---|";
+/// The table text when no row is active.
+pub const NO_ACTIVE_ROWS: &str = "없음";
+
+/// Why a row was removed. The yaml values are `done`, `cancelled` and `replaced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveReason {
+    Done,
+    Cancelled,
+    Replaced,
+}
+
+impl RemoveReason {
+    /// Every allowed value, in schema order.
+    pub const ALL: [RemoveReason; 3] = [Self::Done, Self::Cancelled, Self::Replaced];
+
+    /// The value stored in frontmatter and sent to the model.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Replaced => "replaced",
+        }
+    }
+
+    /// Accepts only the exact values of [`RemoveReason::as_str`].
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.as_str() == s)
+    }
+}
+
+/// One row of the action item list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionItem {
+    /// Assigned by code. Never reused in the same note.
+    pub id: u32,
+    /// The task text. Changed only by a new row.
+    pub task: String,
+    /// The `원문 언급` value (`담당 "..."`, `기한 "..."`, or `없음`).
+    pub mentioned: String,
+    /// Source ids that back the row. No duplicates.
+    pub source: Vec<String>,
+    /// `None` for an active row. `Some` for a removed row, which stays in the list.
+    pub removed: Option<RemoveReason>,
+}
+
+/// The content of a new row: an `add`, or the `replaced_by` of a `remove`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRow {
+    pub task: String,
+    pub mentioned: String,
+    pub source: Vec<String>,
+}
+
+/// One change the model asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Adds a row.
+    Add(NewRow),
+    /// Changes the `mentioned` value of an active row and appends new source ids. The task is
+    /// not changed.
+    Update {
+        id: u32,
+        mentioned: String,
+        source: Vec<String>,
+    },
+    /// Marks an active row as removed. `replaced_by` adds a new row when it is `Some`.
+    Remove {
+        id: u32,
+        reason: RemoveReason,
+        replaced_by: Option<NewRow>,
+    },
+}
+
+/// What [`apply`] did. `items` is the full list, removed rows included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub items: Vec<ActionItem>,
+    /// Ids of rows added in this batch, in order.
+    pub added: Vec<u32>,
+    /// Ids of rows changed by `update`, in order. An id may repeat when it is updated twice.
+    pub updated: Vec<u32>,
+    /// Ids of rows removed in this batch, in order.
+    pub removed: Vec<u32>,
+    /// New rows dropped because their normalized task equals an earlier row or an earlier new row.
+    pub dropped_duplicates: usize,
+}
+
+/// The kind of problem with one command. Names no text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdErrorKind {
+    /// More than [`MAX_COMMANDS`] commands.
+    TooManyCommands,
+    /// The id is not in the list.
+    UnknownId,
+    /// The row was already removed, earlier or in this batch.
+    AlreadyRemoved,
+    /// The task is empty after trimming.
+    EmptyTask,
+    /// The source list is empty.
+    EmptySource,
+    /// The task or `mentioned` has a line break or `|`, which would break the table.
+    BadText,
+}
+
+/// One rejected command. `command` is the 1-based position, or `None` for the whole list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmdError {
+    pub command: Option<usize>,
+    pub kind: CmdErrorKind,
+}
+
+/// The stored rows could not be read. Names no text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RowsError {
+    #[error("action_items is not a list")]
+    NotList,
+    #[error("action_items row {row} is malformed")]
+    BadRow { row: usize },
+    #[error("action_items mixes rows with and without id")]
+    MixedIds,
+    #[error("action_items ids repeat")]
+    DuplicateId,
+}
+
+/// Normalizes a task for the duplicate check: trim, collapse whitespace runs into one space,
+/// ASCII lowercase. Nothing else changes, so `예산 안 올리기` and `예산안 올리기` stay different.
+pub fn normalize_task(task: &str) -> String {
+    task.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Reads the rows of a note's `action_items` value.
+///
+/// A missing or `null` value is an empty list. Rows with no `id` get ids 1..n in list order.
+/// Rows must either all have an `id` or all lack one. Ids must be unique. A row with no `source`
+/// has an empty list. A row with no `removed` (or `null`) is active.
+pub fn rows_from_yaml(value: Option<&Value>) -> Result<Vec<ActionItem>, RowsError> {
+    let seq = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Sequence(seq)) => seq,
+        Some(_) => return Err(RowsError::NotList),
+    };
+    let mut parsed = Vec::with_capacity(seq.len());
+    for (i, item) in seq.iter().enumerate() {
+        parsed.push(row_from_yaml(item, i + 1)?);
+    }
+    let with_id = parsed.iter().filter(|(id, _)| id.is_some()).count();
+    if with_id == 0 {
+        return Ok(parsed
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, mut row))| {
+                row.id = u32::try_from(i + 1).unwrap_or(u32::MAX);
+                row
+            })
+            .collect());
+    }
+    if with_id != parsed.len() {
+        return Err(RowsError::MixedIds);
+    }
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::with_capacity(parsed.len());
+    for (_, row) in parsed {
+        if !seen.insert(row.id) {
+            return Err(RowsError::DuplicateId);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Reads one row. Returns the id as written (if any) and the row.
+fn row_from_yaml(value: &Value, row: usize) -> Result<(Option<u32>, ActionItem), RowsError> {
+    let bad = RowsError::BadRow { row };
+    let map: &Mapping = value.as_mapping().ok_or(bad.clone())?;
+    let id = match map.get("id") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(bad.clone())?,
+        ),
+    };
+    let task = map
+        .get("task")
+        .and_then(Value::as_str)
+        .ok_or(bad.clone())?
+        .to_owned();
+    let mentioned = map
+        .get("mentioned")
+        .and_then(Value::as_str)
+        .ok_or(bad.clone())?
+        .to_owned();
+    let source = match map.get("source") {
+        None => Vec::new(),
+        Some(v) => string_list(v).ok_or(bad.clone())?,
+    };
+    let removed = match map.get("removed") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(RemoveReason::parse)
+                .ok_or(bad.clone())?,
+        ),
+    };
+    let row = ActionItem {
+        id: id.unwrap_or(0),
+        task,
+        mentioned,
+        source,
+        removed,
+    };
+    Ok((id, row))
+}
+
+fn string_list(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_sequence()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Applies `cmds` to `existing` in order. Returns the new list, or every command error found.
+///
+/// Rules: new ids are `1 + max id` of the list, removed rows included, and never reused. An
+/// `add` (or `replaced_by`) whose normalized task equals an existing row or an earlier new row is
+/// dropped and counted, not refused. Other problems are errors.
+pub fn apply(existing: &[ActionItem], cmds: &[Command]) -> Result<Applied, Vec<CmdError>> {
+    if cmds.len() > MAX_COMMANDS {
+        return Err(vec![CmdError {
+            command: None,
+            kind: CmdErrorKind::TooManyCommands,
+        }]);
+    }
+    let mut items = existing.to_vec();
+    let mut seen: BTreeSet<String> = existing
+        .iter()
+        .map(|row| normalize_task(&row.task))
+        .collect();
+    let mut next_id = existing
+        .iter()
+        .map(|row| row.id)
+        .max()
+        .map_or(1, |max| max.saturating_add(1));
+    let mut out = Applied::default();
+    let mut errors = Vec::new();
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        let at = Some(i + 1);
+        match cmd {
+            Command::Add(row) => {
+                if let Some(kind) = check_new_row(row) {
+                    errors.push(CmdError { command: at, kind });
+                } else if !seen.insert(normalize_task(&row.task)) {
+                    out.dropped_duplicates += 1;
+                } else {
+                    items.push(new_item(next_id, row));
+                    out.added.push(next_id);
+                    next_id = next_id.saturating_add(1);
+                }
+            }
+            Command::Update {
+                id,
+                mentioned,
+                source,
+            } => {
+                let row = match items.iter_mut().find(|row| row.id == *id) {
+                    None => {
+                        errors.push(CmdError {
+                            command: at,
+                            kind: CmdErrorKind::UnknownId,
+                        });
+                        continue;
+                    }
+                    Some(row) if row.removed.is_some() => {
+                        errors.push(CmdError {
+                            command: at,
+                            kind: CmdErrorKind::AlreadyRemoved,
+                        });
+                        continue;
+                    }
+                    Some(row) => row,
+                };
+                if has_bad_text(mentioned) {
+                    errors.push(CmdError {
+                        command: at,
+                        kind: CmdErrorKind::BadText,
+                    });
+                    continue;
+                }
+                if source.is_empty() {
+                    errors.push(CmdError {
+                        command: at,
+                        kind: CmdErrorKind::EmptySource,
+                    });
+                    continue;
+                }
+                row.mentioned = mentioned.clone();
+                append_sources(&mut row.source, source);
+                out.updated.push(*id);
+            }
+            Command::Remove {
+                id,
+                reason,
+                replaced_by,
+            } => {
+                let row = match items.iter_mut().find(|row| row.id == *id) {
+                    None => {
+                        errors.push(CmdError {
+                            command: at,
+                            kind: CmdErrorKind::UnknownId,
+                        });
+                        continue;
+                    }
+                    Some(row) if row.removed.is_some() => {
+                        errors.push(CmdError {
+                            command: at,
+                            kind: CmdErrorKind::AlreadyRemoved,
+                        });
+                        continue;
+                    }
+                    Some(row) => row,
+                };
+                row.removed = Some(*reason);
+                out.removed.push(*id);
+                if let Some(new) = replaced_by {
+                    if let Some(kind) = check_new_row(new) {
+                        errors.push(CmdError { command: at, kind });
+                    } else if !seen.insert(normalize_task(&new.task)) {
+                        out.dropped_duplicates += 1;
+                    } else {
+                        items.push(new_item(next_id, new));
+                        out.added.push(next_id);
+                        next_id = next_id.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    out.items = items;
+    Ok(out)
+}
+
+/// The first problem with a new row, or `None`.
+fn check_new_row(row: &NewRow) -> Option<CmdErrorKind> {
+    if normalize_task(&row.task).is_empty() {
+        return Some(CmdErrorKind::EmptyTask);
+    }
+    if row.source.is_empty() {
+        return Some(CmdErrorKind::EmptySource);
+    }
+    if has_bad_text(&row.task) || has_bad_text(&row.mentioned) {
+        return Some(CmdErrorKind::BadText);
+    }
+    None
+}
+
+fn has_bad_text(text: &str) -> bool {
+    text.contains(['|', '\n', '\r'])
+}
+
+fn new_item(id: u32, row: &NewRow) -> ActionItem {
+    let mut source = Vec::new();
+    append_sources(&mut source, &row.source);
+    ActionItem {
+        id,
+        task: row.task.clone(),
+        mentioned: row.mentioned.clone(),
+        source,
+        removed: None,
+    }
+}
+
+/// Appends each id that is not already in `target`. Keeps the order of `extra`.
+fn append_sources(target: &mut Vec<String>, extra: &[String]) {
+    for id in extra {
+        if !target.contains(id) {
+            target.push(id.clone());
+        }
+    }
+}
+
+/// The frontmatter value of `action_items`: every row, removed rows included.
+///
+/// Keys per row: `id, task, owner, due, mentioned, source, removed`. `owner` and `due` are always
+/// `null`.
+pub fn render_frontmatter(items: &[ActionItem]) -> Value {
+    Value::Sequence(items.iter().map(row_value).collect())
+}
+
+fn row_value(row: &ActionItem) -> Value {
+    let mut map = Mapping::new();
+    map.insert(Value::from("id"), Value::from(u64::from(row.id)));
+    map.insert(Value::from("task"), Value::from(row.task.as_str()));
+    map.insert(Value::from("owner"), Value::Null);
+    map.insert(Value::from("due"), Value::Null);
+    map.insert(
+        Value::from("mentioned"),
+        Value::from(row.mentioned.as_str()),
+    );
+    map.insert(
+        Value::from("source"),
+        Value::Sequence(row.source.iter().map(|s| Value::from(s.as_str())).collect()),
+    );
+    map.insert(
+        Value::from("removed"),
+        match row.removed {
+            None => Value::Null,
+            Some(reason) => Value::from(reason.as_str()),
+        },
+    );
+    Value::Mapping(map)
+}
+
+/// The body table of the active rows, without a trailing newline. Removed rows are not shown.
+/// Returns `없음` when no row is active.
+pub fn render_table(items: &[ActionItem]) -> String {
+    let active: Vec<&ActionItem> = items.iter().filter(|row| row.removed.is_none()).collect();
+    if active.is_empty() {
+        return NO_ACTIVE_ROWS.to_owned();
+    }
+    let mut lines = vec![TABLE_HEADER.to_owned(), TABLE_SEPARATOR.to_owned()];
+    for row in active {
+        let sources: Vec<String> = row.source.iter().map(|s| format!("`{s}`")).collect();
+        lines.push(format!(
+            "| {} | {} | null | null | {} | {} |",
+            row.id,
+            collapse_spaces(&row.task),
+            collapse_spaces(&row.mentioned),
+            sources.join(", "),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn src(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn new_row(task: &str, source: &[&str]) -> NewRow {
+        NewRow {
+            task: task.to_owned(),
+            mentioned: "없음".to_owned(),
+            source: src(source),
+        }
+    }
+
+    fn add(task: &str) -> Command {
+        Command::Add(new_row(task, &["notion:p1"]))
+    }
+
+    fn row(id: u32, task: &str) -> ActionItem {
+        ActionItem {
+            id,
+            task: task.to_owned(),
+            mentioned: "없음".to_owned(),
+            source: src(&["notion:p1"]),
+            removed: None,
+        }
+    }
+
+    fn kinds(err: &[CmdError]) -> Vec<CmdErrorKind> {
+        err.iter().map(|e| e.kind).collect()
+    }
+
+    // --- normalization -------------------------------------------------------
+
+    #[test]
+    fn normalize_trims_collapses_and_lowercases_ascii() {
+        assert_eq!(normalize_task("  Fix  Login "), "fix login");
+        assert_eq!(normalize_task("Fix\tLogin\n"), "fix login");
+    }
+
+    #[test]
+    fn normalize_keeps_spacing_inside_korean_words() {
+        assert_ne!(
+            normalize_task("예산 안 올리기"),
+            normalize_task("예산안 올리기")
+        );
+    }
+
+    #[test]
+    fn normalize_keeps_signs_digits_and_underscores() {
+        assert_ne!(normalize_task("-5%"), normalize_task("5%"));
+        assert_ne!(normalize_task("2¹⁰"), normalize_task("210"));
+        assert_ne!(normalize_task("__init__"), normalize_task("init"));
+    }
+
+    #[test]
+    fn normalize_is_ascii_only() {
+        assert_eq!(normalize_task("ÉCOLE"), "École");
+        assert_ne!(normalize_task("École"), normalize_task("école"));
+    }
+
+    #[test]
+    fn near_duplicate_pairs_are_not_dropped_by_apply() {
+        let pairs = [
+            ("예산 안 올리기", "예산안 올리기"),
+            ("-5%", "5%"),
+            ("2¹⁰", "210"),
+            ("__init__", "init"),
+        ];
+        for (a, b) in pairs {
+            let out = apply(&[row(1, a)], &[add(b)]).expect("valid add");
+            assert_eq!(out.dropped_duplicates, 0, "{a} / {b}");
+            assert_eq!(out.items.len(), 2, "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn same_task_after_normalization_is_dropped_and_counted() {
+        let out = apply(&[row(1, "Fix Login")], &[add("  fix  login ")]).expect("valid add");
+        assert_eq!(out.dropped_duplicates, 1);
+        assert_eq!(out.items.len(), 1);
+        assert!(out.added.is_empty());
+    }
+
+    // --- ids -----------------------------------------------------------------
+
+    #[test]
+    fn first_add_gets_id_one() {
+        let out = apply(&[], &[add("a")]).expect("valid");
+        assert_eq!(out.items[0].id, 1);
+        assert_eq!(out.added, [1]);
+    }
+
+    #[test]
+    fn new_ids_follow_the_largest_existing_id() {
+        let out = apply(&[row(1, "a"), row(4, "b")], &[add("c"), add("d")]).expect("valid");
+        assert_eq!(out.added, [5, 6]);
+    }
+
+    #[test]
+    fn removed_rows_count_for_the_next_id() {
+        let existing = vec![ActionItem {
+            removed: Some(RemoveReason::Done),
+            ..row(3, "a")
+        }];
+        let out = apply(&existing, &[add("b")]).expect("valid");
+        assert_eq!(out.added, [4]);
+    }
+
+    #[test]
+    fn removed_row_stays_in_the_list() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Done,
+            replaced_by: None,
+        };
+        let out = apply(&[row(1, "a")], &[cmd]).expect("valid");
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.items[0].removed, Some(RemoveReason::Done));
+        assert_eq!(out.removed, [1]);
+    }
+
+    #[test]
+    fn id_of_a_removed_row_is_never_reused_in_the_same_batch() {
+        let cmds = [
+            Command::Remove {
+                id: 1,
+                reason: RemoveReason::Cancelled,
+                replaced_by: None,
+            },
+            add("b"),
+        ];
+        let out = apply(&[row(1, "a")], &cmds).expect("valid");
+        assert_eq!(out.added, [2]);
+    }
+
+    // --- update --------------------------------------------------------------
+
+    #[test]
+    fn update_changes_mentioned_and_keeps_task() {
+        let cmd = Command::Update {
+            id: 1,
+            mentioned: "기한 \"11/6\"".to_owned(),
+            source: src(&["notion:p2"]),
+        };
+        let out = apply(&[row(1, "보고서 작성")], &[cmd]).expect("valid");
+        assert_eq!(out.items[0].task, "보고서 작성");
+        assert_eq!(out.items[0].mentioned, "기한 \"11/6\"");
+        assert_eq!(out.updated, [1]);
+    }
+
+    #[test]
+    fn update_appends_new_sources_without_duplicates() {
+        let cmd = Command::Update {
+            id: 1,
+            mentioned: "없음".to_owned(),
+            source: src(&["notion:p1", "notion:p2", "notion:p2"]),
+        };
+        let out = apply(&[row(1, "a")], &[cmd]).expect("valid");
+        assert_eq!(out.items[0].source, ["notion:p1", "notion:p2"]);
+    }
+
+    #[test]
+    fn update_of_unknown_id_is_an_error() {
+        let cmd = Command::Update {
+            id: 9,
+            mentioned: "없음".to_owned(),
+            source: src(&["notion:p1"]),
+        };
+        let err = apply(&[row(1, "a")], &[cmd]).expect_err("unknown id");
+        assert_eq!(kinds(&err), [CmdErrorKind::UnknownId]);
+    }
+
+    #[test]
+    fn update_of_removed_row_is_an_error() {
+        let existing = vec![ActionItem {
+            removed: Some(RemoveReason::Done),
+            ..row(1, "a")
+        }];
+        let cmd = Command::Update {
+            id: 1,
+            mentioned: "없음".to_owned(),
+            source: src(&["notion:p1"]),
+        };
+        let err = apply(&existing, &[cmd]).expect_err("removed row");
+        assert_eq!(kinds(&err), [CmdErrorKind::AlreadyRemoved]);
+    }
+
+    #[test]
+    fn update_with_empty_source_is_an_error() {
+        let cmd = Command::Update {
+            id: 1,
+            mentioned: "없음".to_owned(),
+            source: Vec::new(),
+        };
+        let err = apply(&[row(1, "a")], &[cmd]).expect_err("empty source");
+        assert_eq!(kinds(&err), [CmdErrorKind::EmptySource]);
+    }
+
+    // --- remove --------------------------------------------------------------
+
+    #[test]
+    fn remove_of_unknown_id_is_an_error() {
+        let cmd = Command::Remove {
+            id: 2,
+            reason: RemoveReason::Done,
+            replaced_by: None,
+        };
+        let err = apply(&[row(1, "a")], &[cmd]).expect_err("unknown id");
+        assert_eq!(kinds(&err), [CmdErrorKind::UnknownId]);
+    }
+
+    #[test]
+    fn remove_twice_in_one_batch_is_an_error() {
+        let remove = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Done,
+            replaced_by: None,
+        };
+        let err = apply(&[row(1, "a")], &[remove.clone(), remove]).expect_err("twice");
+        assert_eq!(kinds(&err), [CmdErrorKind::AlreadyRemoved]);
+    }
+
+    #[test]
+    fn replaced_by_adds_a_new_row() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(new_row("배포 목요일로 변경", &["notion:p1"])),
+        };
+        let out = apply(&[row(1, "배포 금요일")], &[cmd]).expect("valid");
+        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.items[1].id, 2);
+        assert_eq!(out.items[1].task, "배포 목요일로 변경");
+        assert_eq!(out.added, [2]);
+        assert_eq!(out.removed, [1]);
+    }
+
+    #[test]
+    fn replaced_by_equal_to_an_existing_task_is_dropped() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(new_row("  배포 Day ", &["notion:p1"])),
+        };
+        let existing = vec![row(1, "배포 금요일"), row(2, "배포 day")];
+        let out = apply(&existing, &[cmd]).expect("valid");
+        assert_eq!(out.dropped_duplicates, 1);
+        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.removed, [1]);
+    }
+
+    #[test]
+    fn replaced_by_equal_to_a_removed_row_is_dropped() {
+        let existing = vec![
+            ActionItem {
+                removed: Some(RemoveReason::Done),
+                ..row(1, "배포 준비")
+            },
+            row(2, "다른 일"),
+        ];
+        let cmd = Command::Remove {
+            id: 2,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(new_row("배포 준비", &["notion:p1"])),
+        };
+        let out = apply(&existing, &[cmd]).expect("valid");
+        assert_eq!(out.dropped_duplicates, 1);
+        assert_eq!(out.items.len(), 2);
+    }
+
+    #[test]
+    fn replaced_by_null_only_removes() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: None,
+        };
+        let out = apply(&[row(1, "a")], &[cmd]).expect("valid");
+        assert_eq!(out.items.len(), 1);
+        assert!(out.added.is_empty());
+    }
+
+    // --- add ----------------------------------------------------------------
+
+    #[test]
+    fn add_twice_with_the_same_task_in_one_batch_drops_the_second() {
+        let out = apply(&[], &[add("결정 공유"), add(" 결정   공유 ")]).expect("valid");
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.dropped_duplicates, 1);
+    }
+
+    #[test]
+    fn add_with_empty_task_is_an_error() {
+        let err = apply(&[], &[add("   ")]).expect_err("empty task");
+        assert_eq!(kinds(&err), [CmdErrorKind::EmptyTask]);
+    }
+
+    #[test]
+    fn add_with_empty_source_is_an_error() {
+        let cmd = Command::Add(new_row("a", &[]));
+        let err = apply(&[], &[cmd]).expect_err("empty source");
+        assert_eq!(kinds(&err), [CmdErrorKind::EmptySource]);
+    }
+
+    #[test]
+    fn replaced_by_with_empty_task_is_an_error() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(new_row("", &["notion:p1"])),
+        };
+        let err = apply(&[row(1, "a")], &[cmd]).expect_err("empty task");
+        assert_eq!(kinds(&err), [CmdErrorKind::EmptyTask]);
+    }
+
+    #[test]
+    fn task_with_pipe_or_line_break_is_an_error() {
+        let err = apply(&[], &[add("a | b"), add("c\nd")]).expect_err("bad text");
+        assert_eq!(kinds(&err), [CmdErrorKind::BadText, CmdErrorKind::BadText]);
+    }
+
+    #[test]
+    fn more_than_thirty_commands_is_an_error() {
+        let cmds: Vec<Command> = (0..31).map(|i| add(&format!("일 {i}"))).collect();
+        let err = apply(&[], &cmds).expect_err("too many");
+        assert_eq!(
+            err,
+            [CmdError {
+                command: None,
+                kind: CmdErrorKind::TooManyCommands
+            }]
+        );
+    }
+
+    #[test]
+    fn exactly_thirty_commands_is_allowed() {
+        let cmds: Vec<Command> = (0..30).map(|i| add(&format!("일 {i}"))).collect();
+        let out = apply(&[], &cmds).expect("30 is allowed");
+        assert_eq!(out.items.len(), 30);
+    }
+
+    #[test]
+    fn every_error_in_a_batch_is_reported_with_its_position() {
+        let cmds = [
+            add("ok"),
+            Command::Update {
+                id: 7,
+                mentioned: "없음".to_owned(),
+                source: src(&["notion:p1"]),
+            },
+            add("   "),
+        ];
+        let err = apply(&[], &cmds).expect_err("two errors");
+        assert_eq!(
+            err,
+            [
+                CmdError {
+                    command: Some(2),
+                    kind: CmdErrorKind::UnknownId
+                },
+                CmdError {
+                    command: Some(3),
+                    kind: CmdErrorKind::EmptyTask
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn no_commands_keeps_the_list() {
+        let existing = vec![row(1, "a"), row(2, "b")];
+        let out = apply(&existing, &[]).expect("no-op");
+        assert_eq!(out.items, existing);
+        assert_eq!(out.dropped_duplicates, 0);
+    }
+
+    // --- reading stored rows --------------------------------------------------
+
+    fn yaml(text: &str) -> Value {
+        serde_yaml_ng::from_str(text).expect("test yaml is valid")
+    }
+
+    #[test]
+    fn rows_without_id_get_ids_in_list_order() {
+        let value = yaml(
+            "- task: 첫째\n  mentioned: 없음\n  source: [notion:p1]\n- task: 둘째\n  mentioned: 없음\n  source: [notion:p1]\n",
+        );
+        let rows = rows_from_yaml(Some(&value)).expect("legacy rows");
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(rows[0].task, "첫째");
+    }
+
+    #[test]
+    fn missing_source_is_empty_and_missing_removed_is_active() {
+        let value = yaml("- task: a\n  mentioned: 없음\n");
+        let rows = rows_from_yaml(Some(&value)).expect("rows");
+        assert!(rows[0].source.is_empty());
+        assert_eq!(rows[0].removed, None);
+    }
+
+    #[test]
+    fn null_removed_is_active() {
+        let value =
+            yaml("- id: 1\n  task: a\n  mentioned: 없음\n  source: [notion:p1]\n  removed: null\n");
+        let rows = rows_from_yaml(Some(&value)).expect("rows");
+        assert_eq!(rows[0].removed, None);
+    }
+
+    #[test]
+    fn stored_ids_and_removed_values_are_read() {
+        let value = yaml(
+            "- id: 3\n  task: a\n  mentioned: 없음\n  source: [notion:p1]\n  removed: done\n- id: 5\n  task: b\n  mentioned: 없음\n  source: [notion:p2]\n",
+        );
+        let rows = rows_from_yaml(Some(&value)).expect("rows");
+        assert_eq!(rows[0].id, 3);
+        assert_eq!(rows[0].removed, Some(RemoveReason::Done));
+        assert_eq!(rows[1].id, 5);
+    }
+
+    #[test]
+    fn mixed_ids_are_an_error() {
+        let value = yaml("- id: 1\n  task: a\n  mentioned: 없음\n- task: b\n  mentioned: 없음\n");
+        assert_eq!(rows_from_yaml(Some(&value)), Err(RowsError::MixedIds));
+    }
+
+    #[test]
+    fn repeated_ids_are_an_error() {
+        let value =
+            yaml("- id: 1\n  task: a\n  mentioned: 없음\n- id: 1\n  task: b\n  mentioned: 없음\n");
+        assert_eq!(rows_from_yaml(Some(&value)), Err(RowsError::DuplicateId));
+    }
+
+    #[test]
+    fn unknown_removed_value_is_a_bad_row_without_echo() {
+        let value = yaml("- id: 1\n  task: a\n  mentioned: 없음\n  removed: 비밀\n");
+        let err = rows_from_yaml(Some(&value)).expect_err("bad removed");
+        assert_eq!(err, RowsError::BadRow { row: 1 });
+        assert!(!err.to_string().contains("비밀"));
+    }
+
+    #[test]
+    fn non_list_value_is_an_error() {
+        let value = yaml("abc");
+        assert_eq!(rows_from_yaml(Some(&value)), Err(RowsError::NotList));
+    }
+
+    #[test]
+    fn missing_or_null_value_is_no_rows() {
+        assert_eq!(rows_from_yaml(None), Ok(Vec::new()));
+        assert_eq!(rows_from_yaml(Some(&Value::Null)), Ok(Vec::new()));
+    }
+
+    // --- rendering -----------------------------------------------------------
+
+    #[test]
+    fn frontmatter_rows_have_the_seven_keys_in_order() {
+        let items = vec![ActionItem {
+            removed: Some(RemoveReason::Cancelled),
+            ..row(2, "취소된 일")
+        }];
+        let value = render_frontmatter(&items);
+        let first = value.as_sequence().expect("seq")[0]
+            .as_mapping()
+            .expect("mapping");
+        let keys: Vec<&str> = first.keys().filter_map(Value::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "id",
+                "task",
+                "owner",
+                "due",
+                "mentioned",
+                "source",
+                "removed"
+            ]
+        );
+        let back = rows_from_yaml(Some(&render_frontmatter(&items))).expect("round trip");
+        assert_eq!(back, items);
+    }
+
+    #[test]
+    fn frontmatter_owner_and_due_are_null() {
+        let value = render_frontmatter(&[row(1, "a")]);
+        let first = &value.as_sequence().expect("seq")[0];
+        assert!(first["owner"].is_null());
+        assert!(first["due"].is_null());
+    }
+
+    #[test]
+    fn table_has_only_active_rows_and_the_id_column() {
+        let items = vec![
+            ActionItem {
+                removed: Some(RemoveReason::Done),
+                ..row(1, "끝난 일")
+            },
+            ActionItem {
+                mentioned: "담당 \"멤버B\", 기한 \"11/6\"".to_owned(),
+                source: src(&["notion:p1", "notion:p2"]),
+                ..row(2, "남은 일")
+            },
+        ];
+        let table = render_table(&items);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(
+            lines[0],
+            "| ID | 할 일 | 담당자 | 기한 | 원문 언급 | 출처 |"
+        );
+        assert_eq!(lines[1], "|---|---|---|---|---|---|");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[2],
+            "| 2 | 남은 일 | null | null | 담당 \"멤버B\", 기한 \"11/6\" | `notion:p1`, `notion:p2` |"
+        );
+    }
+
+    #[test]
+    fn table_without_active_rows_says_none() {
+        let items = vec![ActionItem {
+            removed: Some(RemoveReason::Done),
+            ..row(1, "a")
+        }];
+        assert_eq!(render_table(&items), "없음");
+        assert_eq!(render_table(&[]), "없음");
+    }
+
+    #[test]
+    fn removed_reason_strings_round_trip() {
+        for reason in RemoveReason::ALL {
+            assert_eq!(RemoveReason::parse(reason.as_str()), Some(reason));
+        }
+        assert_eq!(RemoveReason::parse("Done"), None);
+    }
+}

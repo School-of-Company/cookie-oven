@@ -7,6 +7,7 @@
 //! Step B: parsing wiki notes ([`note`]), indexing the wiki folder ([`index`]) and checking
 //! a new note against the rules in `CLAUDE.md` ([`validate`]).
 
+pub mod action_items;
 pub mod deletions;
 pub mod edits;
 pub mod frontmatter_edit;
