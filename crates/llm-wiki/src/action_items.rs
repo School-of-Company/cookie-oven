@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::frontmatter_edit::{closing_index, set_top_block};
+use crate::note::parse_note;
 
 /// Most commands one `action_items` list may hold.
 pub const MAX_COMMANDS: usize = 30;
@@ -119,6 +120,10 @@ pub enum CmdErrorKind {
     EmptySource,
     /// The task or `mentioned` has a line break or `|`, which would break the table.
     BadText,
+    /// `replaced_by` has the same task as the row it replaces. The replacement would be lost.
+    SelfReplacement,
+    /// The next row id would pass `u32::MAX`.
+    IdOverflow,
 }
 
 /// One rejected command. `command` is the 1-based position, or `None` for the whole list.
@@ -199,6 +204,7 @@ fn row_from_yaml(value: &Value, row: usize) -> Result<(Option<u32>, ActionItem),
         Some(v) => Some(
             v.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n >= 1)
                 .ok_or(bad.clone())?,
         ),
     };
@@ -263,7 +269,7 @@ pub fn apply(existing: &[ActionItem], cmds: &[Command]) -> Result<Applied, Vec<C
         .iter()
         .map(|row| row.id)
         .max()
-        .map_or(1, |max| max.saturating_add(1));
+        .map_or(Some(1), |max| max.checked_add(1));
     let mut out = Applied::default();
     let mut errors = Vec::new();
 
@@ -276,9 +282,16 @@ pub fn apply(existing: &[ActionItem], cmds: &[Command]) -> Result<Applied, Vec<C
                 } else if !seen.insert(normalize_task(&row.task)) {
                     out.dropped_duplicates += 1;
                 } else {
-                    items.push(new_item(next_id, row));
-                    out.added.push(next_id);
-                    next_id = next_id.saturating_add(1);
+                    match allocate_id(&mut next_id) {
+                        Some(id) => {
+                            items.push(new_item(id, row));
+                            out.added.push(id);
+                        }
+                        None => errors.push(CmdError {
+                            command: at,
+                            kind: CmdErrorKind::IdOverflow,
+                        }),
+                    }
                 }
             }
             Command::Update {
@@ -343,6 +356,15 @@ pub fn apply(existing: &[ActionItem], cmds: &[Command]) -> Result<Applied, Vec<C
                     }
                     Some(row) => row,
                 };
+                if let Some(new) = replaced_by
+                    && normalize_task(&new.task) == normalize_task(&row.task)
+                {
+                    errors.push(CmdError {
+                        command: at,
+                        kind: CmdErrorKind::SelfReplacement,
+                    });
+                    continue;
+                }
                 row.removed = Some(*reason);
                 out.removed.push(*id);
                 if let Some(new) = replaced_by {
@@ -351,9 +373,16 @@ pub fn apply(existing: &[ActionItem], cmds: &[Command]) -> Result<Applied, Vec<C
                     } else if !seen.insert(normalize_task(&new.task)) {
                         out.dropped_duplicates += 1;
                     } else {
-                        items.push(new_item(next_id, new));
-                        out.added.push(next_id);
-                        next_id = next_id.saturating_add(1);
+                        match allocate_id(&mut next_id) {
+                            Some(id) => {
+                                items.push(new_item(id, new));
+                                out.added.push(id);
+                            }
+                            None => errors.push(CmdError {
+                                command: at,
+                                kind: CmdErrorKind::IdOverflow,
+                            }),
+                        }
                     }
                 }
             }
@@ -364,6 +393,13 @@ pub fn apply(existing: &[ActionItem], cmds: &[Command]) -> Result<Applied, Vec<C
     }
     out.items = items;
     Ok(out)
+}
+
+/// Takes the next id and advances the counter. `None` when no id is left.
+fn allocate_id(next: &mut Option<u32>) -> Option<u32> {
+    let id = (*next)?;
+    *next = id.checked_add(1);
+    Some(id)
 }
 
 /// The first problem with a new row, or `None`.
@@ -463,8 +499,11 @@ fn collapse_spaces(text: &str) -> String {
 }
 
 /// Writes `items` into a note: the frontmatter `action_items` and the body of `## 액션 아이템`.
-/// Whatever the note held there before is replaced. Returns `None` when the note has no
-/// frontmatter. A note with no `## 액션 아이템` heading keeps its body, so the body check reports it.
+/// Whatever the note held there before is replaced.
+///
+/// Returns `None` when the note has no frontmatter, or when the result does not hold exactly the
+/// rendered rows. A note with no `## 액션 아이템` heading keeps its body, so the body check reports
+/// it. The heading search skips code fences.
 pub fn rewrite_note(content: &str, items: &[ActionItem]) -> Option<String> {
     let text = content.replace("\r\n", "\n");
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
@@ -476,25 +515,46 @@ pub fn rewrite_note(content: &str, items: &[ActionItem]) -> Option<String> {
     let block_lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
     let close = set_top_block(&mut lines, close, "action_items", &block_lines, "\n");
 
-    if let Some(heading) = lines
-        .iter()
-        .enumerate()
-        .skip(close + 1)
-        .find(|(_, line)| line.trim_end() == TABLE_SECTION)
-        .map(|(i, _)| i)
+    let fenced = fence_flags(&lines);
+    let mut table_written = false;
+    if let Some(heading) =
+        (close + 1..lines.len()).find(|&i| !fenced[i] && lines[i].trim_end() == TABLE_SECTION)
     {
-        let end = lines
-            .iter()
-            .enumerate()
-            .skip(heading + 1)
-            .find(|(_, line)| line.starts_with("## "))
-            .map_or(lines.len(), |(i, _)| i);
+        let end = (heading + 1..lines.len())
+            .find(|&i| !fenced[i] && lines[i].starts_with("## "))
+            .unwrap_or(lines.len());
         let mut body = vec!["\n".to_owned()];
         body.extend(render_table(items).lines().map(|line| format!("{line}\n")));
         body.push("\n".to_owned());
         lines.splice(heading + 1..end, body);
+        table_written = true;
     }
-    Some(lines.concat())
+
+    let written = lines.concat();
+    // Defense in depth: the note must hold exactly the rows of `items`, so no model row survives.
+    let parsed = parse_note(&written).ok()?;
+    if parsed.frontmatter.get("action_items") != Some(&render_frontmatter(items)) {
+        return None;
+    }
+    if table_written && !written.contains(&render_table(items)) {
+        return None;
+    }
+    Some(written)
+}
+
+/// For each line, `true` when it is inside a code fence or is a fence line.
+fn fence_flags(lines: &[String]) -> Vec<bool> {
+    let mut fence = false;
+    lines
+        .iter()
+        .map(|line| {
+            if line.trim_start().starts_with("```") {
+                fence = !fence;
+                return true;
+            }
+            fence
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -560,6 +620,67 @@ mod rewrite_tests {
         let note = "---\ntitle: t\n---\n# t\n본문\n";
         let out = rewrite_note(note, &[]).expect("has frontmatter");
         assert!(out.ends_with("---\n# t\n본문\n"), "{out}");
+    }
+
+    fn model_rows_note() -> String {
+        "---\ntitle: t\ntype: meeting\nvisibility: team\naction_items: # 코드가 쓴다. 모델은 쓰지 않는다\n  - id: 1\n    task: 모델이 쓴 옛 행\n    owner: null\n    due: null\n    mentioned: 없음\n    source: [notion:p1]\n    removed: done\n\n  # 모델 주석\n  - id: 1\n    task: 다른 행\n    owner: null\n    due: null\n    mentioned: 없음\n    source: [notion:p1]\n    removed: null\nabsent: []\n---\n# t\n\n## 액션 아이템\n\n| 할 일 |\n|---|\n| 모델 표 |\n\n## 관련 노트\n- x\n".to_owned()
+    }
+
+    #[test]
+    fn comment_after_key_does_not_keep_model_rows() {
+        let out = rewrite_note(&model_rows_note(), &[item(2, "새 일")]).expect("rewritten");
+        assert!(!out.contains("모델이 쓴 옛 행"), "{out}");
+        assert!(!out.contains("다른 행"), "{out}");
+        assert!(out.contains("- id: 2\n"), "{out}");
+    }
+
+    #[test]
+    fn model_rows_with_reused_removed_id_are_gone() {
+        let out = rewrite_note(&model_rows_note(), &[item(2, "새 일")]).expect("rewritten");
+        let parsed = parse_note(&out).expect("parses");
+        let rows = parsed.frontmatter["action_items"]
+            .as_sequence()
+            .expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"].as_u64(), Some(2));
+        assert_eq!(out.matches("id: 1").count(), 0, "{out}");
+    }
+
+    #[test]
+    fn blank_and_comment_lines_inside_model_block_are_replaced_too() {
+        let note = "---\naction_items:\n  - task: a\n\n  # 주석\n  - task: b\nvisibility: team\n---\n# t\n";
+        let out = rewrite_note(note, &[]).expect("rewritten");
+        assert!(
+            !out.contains("task: a") && !out.contains("task: b"),
+            "{out}"
+        );
+        assert!(out.contains("visibility: team\n---\n# t\n"), "{out}");
+    }
+
+    #[test]
+    fn duplicate_action_items_key_is_refused() {
+        let note = "---\naction_items: []\naction_items:\n  - task: x\n---\n# t\n";
+        assert_eq!(rewrite_note(note, &[]), None);
+    }
+
+    #[test]
+    fn heading_inside_a_code_fence_is_not_the_table() {
+        let note = "---\naction_items: []\n---\n# t\n\n```\n## 액션 아이템\n| 옛 |\n```\n\n## 액션 아이템\n\n| 옛 표 |\n\n## 관련 노트\n- x\n";
+        let out = rewrite_note(note, &[item(1, "새 일")]).expect("rewritten");
+        assert!(out.contains("```\n## 액션 아이템\n| 옛 |\n```\n"), "{out}");
+        assert!(!out.contains("옛 표"), "{out}");
+        assert!(out.contains("| 1 | 새 일 |"), "{out}");
+    }
+
+    #[test]
+    fn section_end_inside_a_fence_does_not_cut_the_table() {
+        let note = "---\naction_items: []\n---\n# t\n\n## 액션 아이템\n\n```\n## 예시\n```\n\n| 옛 표 |\n\n## 관련 노트\n- x\n";
+        let out = rewrite_note(note, &[item(1, "새 일")]).expect("rewritten");
+        // The whole section body is replaced, fenced example included. The fence does not end
+        // the section early, so the old table after it is gone too.
+        assert!(!out.contains("옛 표"), "{out}");
+        assert!(!out.contains("## 예시"), "{out}");
+        assert!(out.contains("| 1 | 새 일 |"), "{out}");
     }
 
     #[test]
@@ -951,6 +1072,63 @@ mod tests {
         let out = apply(&existing, &[]).expect("no-op");
         assert_eq!(out.items, existing);
         assert_eq!(out.dropped_duplicates, 0);
+    }
+
+    #[test]
+    fn replacement_with_the_removed_rows_own_task_is_an_error() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Cancelled,
+            replaced_by: Some(new_row("  배포   금요일 ", &["notion:p1"])),
+        };
+        let err = apply(&[row(1, "배포 금요일")], &[cmd]).expect_err("self replacement");
+        assert_eq!(kinds(&err), [CmdErrorKind::SelfReplacement]);
+    }
+
+    #[test]
+    fn replacement_matching_another_row_is_still_dropped_not_refused() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(new_row("다른 일", &["notion:p1"])),
+        };
+        let out = apply(&[row(1, "배포"), row(2, "다른 일")], &[cmd]).expect("valid");
+        assert_eq!(out.dropped_duplicates, 1);
+        assert_eq!(out.removed, [1]);
+    }
+
+    #[test]
+    fn add_after_the_largest_id_is_an_overflow_error() {
+        let err = apply(&[row(u32::MAX, "a")], &[add("b")]).expect_err("no id left");
+        assert_eq!(kinds(&err), [CmdErrorKind::IdOverflow]);
+    }
+
+    #[test]
+    fn replacement_after_the_largest_id_is_an_overflow_error() {
+        let cmd = Command::Remove {
+            id: 1,
+            reason: RemoveReason::Replaced,
+            replaced_by: Some(new_row("새 일", &["notion:p1"])),
+        };
+        let err = apply(&[row(u32::MAX, "a"), row(1, "b")], &[cmd]).expect_err("no id left");
+        assert_eq!(kinds(&err), [CmdErrorKind::IdOverflow]);
+    }
+
+    #[test]
+    fn last_usable_id_is_given_and_then_overflow() {
+        let out = apply(&[row(u32::MAX - 1, "a")], &[add("b")]).expect("one id left");
+        assert_eq!(out.added, [u32::MAX]);
+        let err = apply(&out.items, &[add("c")]).expect_err("now full");
+        assert_eq!(kinds(&err), [CmdErrorKind::IdOverflow]);
+    }
+
+    #[test]
+    fn stored_id_zero_is_a_bad_row() {
+        let value = yaml("- id: 0\n  task: a\n  mentioned: 없음\n");
+        assert_eq!(
+            rows_from_yaml(Some(&value)),
+            Err(RowsError::BadRow { row: 1 })
+        );
     }
 
     // --- reading stored rows --------------------------------------------------
