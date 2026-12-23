@@ -4,7 +4,8 @@
 //!
 //! Env: DATABASE_PATH (default `data/cookie.db`, relative to the working directory).
 //! The DB is opened read-only. Tools return masked, stored text only; nothing is written.
-//! `WIKI_DIR` plus the LLM env adds `draft_todos` (#38), which returns drafts and writes nothing.
+//! `WIKI_DIR` plus the LLM env adds `draft_todos`, `draft_roles` and `draft_plan` (#38), which
+//! return drafts and write nothing.
 //! `--allow-propose` (give it to the facilitator bot only) opens the DB read-write and adds
 //! `propose_todo`, which can only add a to-do candidate. A person still approves each candidate
 //! on its Discord card before anything reaches Hub (#32).
@@ -59,17 +60,30 @@ fn tools(propose: bool, drafting: bool) -> Value {
         }
     ]);
     if drafting {
-        list.as_array_mut().unwrap().push(json!({
-            "name": "draft_todos",
-            "description": "Draft to-do items for one project from its wiki notes (#38). Returns drafts only: every item has status 'draft', the wiki notes it rests on, and an assignee only when a cited note names one. Nothing is saved or registered; a person reviews and approves.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": {"type": "string", "description": "Project name, e.g. 'expo' (see list_projects)"}
-                },
-                "required": ["project"]
-            }
-        }));
+        let project_arg = json!({
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Project name, e.g. 'expo' (see list_projects)"}
+            },
+            "required": ["project"]
+        });
+        list.as_array_mut().unwrap().extend([
+            json!({
+                "name": "draft_todos",
+                "description": "Draft to-do items for one project from its wiki notes (#38). Returns drafts only: every item has status 'draft', the wiki notes it rests on, and an assignee only when a cited note names one. Nothing is saved or registered; a person reviews and approves.",
+                "inputSchema": project_arg.clone(),
+            }),
+            json!({
+                "name": "draft_roles",
+                "description": "Draft team role assignments for one project from its wiki notes (#38). Returns drafts only: every item has status 'draft', one team part with its duties, the wiki notes it rests on, and an assignee only when a cited note names one. Nothing is saved or registered; a person reviews and approves.",
+                "inputSchema": project_arg.clone(),
+            }),
+            json!({
+                "name": "draft_plan",
+                "description": "Draft plan points for one project from its wiki notes (#38): goal, scope, steps, risks and open questions. Returns drafts only: every point has status 'draft' and the wiki notes it rests on. Nothing is saved or registered; a person reviews and approves.",
+                "inputSchema": project_arg,
+            }),
+        ]);
     }
     if propose {
         list.as_array_mut().unwrap().push(json!({
@@ -226,14 +240,19 @@ fn call_tool(
             })).collect::<Vec<_>>()
         }),
         "propose_todo" if propose => propose_todo(db, args)?,
-        "draft_todos" if let Some(drafter) = drafter => {
+        "draft_todos" | "draft_roles" | "draft_plan" if let Some(drafter) = drafter => {
             let Some(project) = str_arg(args, "project") else {
                 bail!("project is required");
             };
             if project.chars().count() > 100 {
                 bail!("project is longer than 100 characters");
             }
-            drafter.draft(draft::Kind::Todos, project)?
+            let kind = match name {
+                "draft_roles" => draft::Kind::Roles,
+                "draft_plan" => draft::Kind::Plan,
+                _ => draft::Kind::Todos,
+            };
+            drafter.draft(kind, project)?
         }
         other => bail!("unknown tool {other}"),
     })
@@ -398,6 +417,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn draft_tools_are_listed_only_with_a_drafter() {
+        let names = |list: Value| -> Vec<String> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(
+            !names(tools(false, false))
+                .iter()
+                .any(|n| n.starts_with("draft_"))
+        );
+        let all = names(tools(false, true));
+        assert_eq!(&all[3..], ["draft_todos", "draft_roles", "draft_plan"]);
     }
 
     #[test]
