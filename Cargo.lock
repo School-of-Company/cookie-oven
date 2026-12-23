@@ -254,7 +254,11 @@ name = "cookie-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "common",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "llm-budget",
  "llm-client",
  "serde",

@@ -1,6 +1,7 @@
 //! Read-only MCP server over the cookie DB, for an agent such as Hermes (#62).
 //!
-//!   cookie-mcp        MCP over stdio: one JSON-RPC message per line in, one per line out
+//!   cookie-mcp              MCP over stdio: one JSON-RPC message per line in, one per line out
+//!   cookie-mcp --http ADDR  the draft tools only, over REST with a bearer token (see `http`)
 //!
 //! Env: DATABASE_PATH (default `data/cookie.db`, relative to the working directory).
 //! The DB is opened read-only. Tools return masked, stored text only; nothing is written.
@@ -11,6 +12,7 @@
 //! Nothing is logged to stdout except protocol messages; stderr gets counts, never text.
 
 mod draft;
+mod http;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -283,7 +285,12 @@ fn main() -> Result<()> {
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "data/cookie.db".to_owned())
         .into();
-    let propose = std::env::args().any(|a| a == "--allow-propose");
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--http") {
+        let addr = args.get(i + 1).context("--http needs an address")?.clone();
+        return serve_http(&path, addr);
+    }
+    let propose = args.iter().any(|a| a == "--allow-propose");
     let db = if propose {
         Db::open(&path)
     } else {
@@ -309,6 +316,19 @@ fn main() -> Result<()> {
             writeln!(out, "{r}")?;
             out.flush()?;
         }
+    }
+    Ok(())
+}
+
+/// REST mode: read-only DB, no `propose_todo`, and nothing starts without the token and drafter.
+fn serve_http(path: &std::path::Path, addr: String) -> Result<()> {
+    let token = http::token_from_env()?;
+    let db = Db::open_read_only(path).with_context(|| format!("open {}", path.display()))?;
+    let Some(drafter) = Drafter::from_env() else {
+        bail!("--http needs WIKI_DIR and the LLM env");
+    };
+    for (tool, args, done) in http::spawn(addr, token)? {
+        let _ = done.send(call_tool(&db, &tool, &args, false, Some(&drafter)));
     }
     Ok(())
 }
