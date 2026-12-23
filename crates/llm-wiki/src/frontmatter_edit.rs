@@ -88,3 +88,37 @@ pub(crate) fn append_body_line(
     lines.push(format!("{marker}{eol}"));
     true
 }
+
+/// Replaces the top-level block of `key` with `block`. A block is the key line plus the lines
+/// after it that are indented or start with `-`. An inline value (`key: []`) is one line. When the
+/// key is missing, the block is added before the closing line. `block` lines carry no line ending.
+/// Returns the new index of the closing line.
+pub(crate) fn set_top_block(
+    lines: &mut Vec<String>,
+    close: usize,
+    key: &str,
+    block: &[String],
+    eol: &str,
+) -> usize {
+    let new: Vec<String> = block.iter().map(|line| format!("{line}{eol}")).collect();
+    match top_key_index(lines, close, key) {
+        Some(at) => {
+            let inline = lines[at]
+                .split_once(':')
+                .is_some_and(|(_, value)| !value.trim().is_empty());
+            let mut end = at + 1;
+            if !inline {
+                while end < close && (lines[end].starts_with(' ') || lines[end].starts_with('-')) {
+                    end += 1;
+                }
+            }
+            let old_len = end - at;
+            lines.splice(at..end, new.iter().cloned());
+            close + new.len() - old_len
+        }
+        None => {
+            lines.splice(close..close, new.iter().cloned());
+            close + new.len()
+        }
+    }
+}

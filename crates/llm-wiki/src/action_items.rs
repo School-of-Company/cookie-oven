@@ -8,11 +8,15 @@ use std::collections::BTreeSet;
 
 use serde_yaml_ng::{Mapping, Value};
 
+use crate::frontmatter_edit::{closing_index, set_top_block};
+
 /// Most commands one `action_items` list may hold.
 pub const MAX_COMMANDS: usize = 30;
 
 const TABLE_HEADER: &str = "| ID | 할 일 | 담당자 | 기한 | 원문 언급 | 출처 |";
 const TABLE_SEPARATOR: &str = "|---|---|---|---|---|---|";
+/// The body heading that holds the table.
+const TABLE_SECTION: &str = "## 액션 아이템";
 /// The table text when no row is active.
 pub const NO_ACTIVE_ROWS: &str = "없음";
 
@@ -456,6 +460,118 @@ pub fn render_table(items: &[ActionItem]) -> String {
 
 fn collapse_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Writes `items` into a note: the frontmatter `action_items` and the body of `## 액션 아이템`.
+/// Whatever the note held there before is replaced. Returns `None` when the note has no
+/// frontmatter. A note with no `## 액션 아이템` heading keeps its body, so the body check reports it.
+pub fn rewrite_note(content: &str, items: &[ActionItem]) -> Option<String> {
+    let text = content.replace("\r\n", "\n");
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    let close = closing_index(&lines)?;
+
+    let mut block = Mapping::new();
+    block.insert(Value::from("action_items"), render_frontmatter(items));
+    let yaml = serde_yaml_ng::to_string(&Value::Mapping(block)).ok()?;
+    let block_lines: Vec<String> = yaml.lines().map(str::to_owned).collect();
+    let close = set_top_block(&mut lines, close, "action_items", &block_lines, "\n");
+
+    if let Some(heading) = lines
+        .iter()
+        .enumerate()
+        .skip(close + 1)
+        .find(|(_, line)| line.trim_end() == TABLE_SECTION)
+        .map(|(i, _)| i)
+    {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(heading + 1)
+            .find(|(_, line)| line.starts_with("## "))
+            .map_or(lines.len(), |(i, _)| i);
+        let mut body = vec!["\n".to_owned()];
+        body.extend(render_table(items).lines().map(|line| format!("{line}\n")));
+        body.push("\n".to_owned());
+        lines.splice(heading + 1..end, body);
+    }
+    Some(lines.concat())
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+    use crate::note::parse_note;
+
+    const NOTE: &str = "---\ntitle: t\ntype: meeting\nvisibility: team\naction_items:\n  - task: 옛 할 일\n    owner: null\n    due: null\n    mentioned: 없음\nabsent: []\n---\n# t\n\n## 액션 아이템\n\n| 할 일 | 담당자 |\n|---|---|\n| 옛 | null |\n\n## 관련 노트\n- x\n";
+
+    fn item(id: u32, task: &str) -> ActionItem {
+        ActionItem {
+            id,
+            task: task.to_owned(),
+            mentioned: "없음".to_owned(),
+            source: vec!["notion:p1".to_owned()],
+            removed: None,
+        }
+    }
+
+    #[test]
+    fn rewrite_replaces_block_and_table_and_keeps_other_lines() {
+        let out = rewrite_note(NOTE, &[item(1, "새 할 일")]).expect("has frontmatter");
+        assert!(
+            out.contains("visibility: team\naction_items:\n- id: 1\n"),
+            "{out}"
+        );
+        assert!(out.contains("\nabsent: []\n---\n# t\n"), "{out}");
+        assert!(!out.contains("옛 할 일"));
+        assert!(out.contains("## 액션 아이템\n\n| ID | 할 일 |"), "{out}");
+        assert!(out.contains(
+            "| 1 | 새 할 일 | null | null | 없음 | `notion:p1` |\n\n## 관련 노트\n- x\n"
+        ));
+        let parsed = parse_note(&out).expect("still parses");
+        assert_eq!(
+            parsed.frontmatter["action_items"][0]["id"].as_u64(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn empty_rows_write_an_empty_list_and_none() {
+        let out = rewrite_note(NOTE, &[]).expect("has frontmatter");
+        assert!(out.contains("action_items: []\n"), "{out}");
+        assert!(
+            out.contains("| 없음 |") || out.contains("\n없음\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn missing_key_is_added_before_the_closing_line() {
+        let note = "---\ntitle: t\ntype: meeting\n---\n# t\n";
+        let out = rewrite_note(note, &[item(1, "a")]).expect("has frontmatter");
+        assert!(
+            out.starts_with("---\ntitle: t\ntype: meeting\naction_items:\n- id: 1\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("---\n# t\n"));
+    }
+
+    #[test]
+    fn note_without_heading_keeps_its_body() {
+        let note = "---\ntitle: t\n---\n# t\n본문\n";
+        let out = rewrite_note(note, &[]).expect("has frontmatter");
+        assert!(out.ends_with("---\n# t\n본문\n"), "{out}");
+    }
+
+    #[test]
+    fn no_frontmatter_is_none() {
+        assert_eq!(rewrite_note("# t\n", &[]), None);
+    }
+
+    #[test]
+    fn crlf_input_is_written_with_lf() {
+        let out = rewrite_note(&NOTE.replace('\n', "\r\n"), &[]).expect("has frontmatter");
+        assert!(!out.contains('\r'));
+    }
 }
 
 #[cfg(test)]
