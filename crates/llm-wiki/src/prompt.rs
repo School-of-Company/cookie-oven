@@ -66,6 +66,12 @@ pub fn build_system_prompt(claude_md: &str) -> String {
     format!("{SYSTEM_HEAD}\n\n# 위키 규칙 (CLAUDE.md)\n\n{claude_md}")
 }
 
+/// `claude_md` with the meeting-notes rules appended. Only Notion groups get it: the rules are
+/// about meeting notes, and those come from Notion.
+pub fn with_meeting_rules(claude_md: &str, rules: &str) -> String {
+    format!("{claude_md}\n\n# 회의록 규칙 (rules/meeting-notes.md)\n\n{rules}")
+}
+
 /// Renders one group as a block of message lines, oldest first.
 ///
 /// Each line has the form `[<source_id>] <YYYY-MM-DD HH:MM UTC> <author>: <body>`. Line breaks in
@@ -282,6 +288,14 @@ mod tests {
         let prompt = build_system_prompt(claude);
         assert!(prompt.starts_with(SYSTEM_HEAD));
         assert!(prompt.ends_with(claude));
+    }
+
+    #[test]
+    fn meeting_rules_follow_claude_md() {
+        let prompt = build_system_prompt(&with_meeting_rules("# 위키", "## 처리 메모"));
+        let wiki = prompt.find("# 위키").unwrap();
+        let rules = prompt.find("# 회의록 규칙").unwrap();
+        assert!(wiki < rules && prompt.ends_with("## 처리 메모"));
     }
 
     #[test]
