@@ -539,8 +539,13 @@ fn settle_action_items(
             stored
         }
     };
-    if let Some(text) = rewrite_note(content, &rows) {
-        settled.text = text;
+    match rewrite_note(content, &rows) {
+        Some(text) => settled.text = text,
+        // The model's text must not be stored with its own rows. The note is refused.
+        None => settled.violations.push(Violation {
+            check: CHECK_STORED_ROWS,
+            message: "action_items could not be written into the note".to_owned(),
+        }),
     }
     settled
 }
