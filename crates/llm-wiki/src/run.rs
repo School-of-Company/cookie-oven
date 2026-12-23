@@ -768,6 +768,7 @@ mod tests {
             edited_at: if edited { Some(1_700_000_100) } else { None },
             deleted,
             batch_id: None,
+            project: None,
         }
     }
 

@@ -249,6 +249,7 @@ mod tests {
             edited_at: None,
             deleted: false,
             batch_id: None,
+            project: None,
         }
     }
 
