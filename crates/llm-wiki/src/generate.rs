@@ -340,7 +340,7 @@ fn judge(
     // no facts here; validate_note reports that note.
     let mut batch_facts = FactMap::new();
     for proposal in proposals.iter().flatten() {
-        if let Proposal::WriteNote { path, content } = proposal
+        if let Proposal::WriteNote { path, content, .. } = proposal
             && let Some(facts) = facts_of(content)
         {
             batch_facts.insert(stem_of(path), facts);
@@ -366,7 +366,7 @@ fn judge(
         match proposal {
             Err(err) => own.push(response_violation(format!("도구 형식 오류: {err}"))),
             Ok(Proposal::Skip { .. }) => {}
-            Ok(Proposal::WriteNote { path, content }) => {
+            Ok(Proposal::WriteNote { path, content, .. }) => {
                 own.extend(validate_note(path, content, &ctx));
                 if own.is_empty() {
                     notes.push(ProposedNote {

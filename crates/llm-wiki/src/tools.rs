@@ -6,7 +6,9 @@
 use std::str::FromStr;
 
 use llm_client::{Tool, ToolCall};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+use crate::action_items::{Command, MAX_COMMANDS, NewRow, RemoveReason};
 
 pub const TOOL_WRITE_NOTE: &str = "write_note";
 pub const TOOL_SKIP_GROUP: &str = "skip_group";
@@ -64,7 +66,12 @@ impl FromStr for SkipReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Proposal {
     /// A note to write. `path` is relative to the wiki folder. `content` is the full markdown.
-    WriteNote { path: String, content: String },
+    /// `action_items` holds the commands for a `type: meeting` note. `None` when the call had none.
+    WriteNote {
+        path: String,
+        content: String,
+        action_items: Option<Vec<Command>>,
+    },
     /// No note for this group.
     Skip { reason: SkipReason },
 }
@@ -82,11 +89,59 @@ pub enum ProposalError {
     NotString { field: &'static str },
     #[error("skip reason is not one of the allowed values")]
     UnknownSkipReason,
+    #[error("action_items is not a list")]
+    ActionItemsNotList,
+    #[error("action_items command {index} has a bad shape")]
+    BadActionCommand { index: usize },
 }
 
 /// The allowed `skip_group` reasons, as the JSON schema `enum` lists them.
 fn skip_reason_values() -> Vec<&'static str> {
     SkipReason::ALL.iter().map(|r| r.as_str()).collect()
+}
+
+/// The JSON schema of `write_note.action_items`. JSON schema cannot make the fields of a command
+/// depend on `op` without `oneOf`, so the parser checks them: `task` for `add`, `id` and `reason`
+/// and `replaced_by` for `remove`.
+fn action_items_schema() -> Value {
+    let row_properties = json!({
+        "task": { "type": "string", "description": "새 할 일 문장" },
+        "mentioned": { "type": "string", "description": "원문 언급 값. 없으면 \"없음\"" },
+        "source": { "type": "array", "items": { "type": "string" } }
+    });
+    json!({
+        "type": "array",
+        "maxItems": MAX_COMMANDS,
+        "description": "액션 아이템 변경 명령. meeting 노트에서만 쓴다. 명령에 없는 행은 그대로 둔다.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "op": { "type": "string", "enum": ["add", "update", "remove"] },
+                "task": { "type": "string", "description": "add 의 할 일 문장" },
+                "mentioned": { "type": "string", "description": "add, update 의 원문 언급 값" },
+                "source": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "add, update 의 출처 ID. 노트 frontmatter source 에 있어야 한다"
+                },
+                "id": { "type": "integer", "minimum": 1, "description": "update, remove 의 행 번호" },
+                "reason": {
+                    "type": "string",
+                    "enum": ["done", "cancelled", "replaced"],
+                    "description": "remove 의 이유"
+                },
+                "replaced_by": {
+                    "type": ["object", "null"],
+                    "properties": row_properties,
+                    "required": ["task", "mentioned", "source"],
+                    "additionalProperties": false,
+                    "description": "remove 에 필수. 대체한 새 할 일이면 객체, 아니면 null"
+                }
+            },
+            "required": ["op"],
+            "additionalProperties": false
+        }
+    })
 }
 
 /// The tool list sent with each request: `write_note` and `skip_group`, nothing else.
@@ -105,7 +160,8 @@ pub fn tool_definitions() -> Vec<Tool> {
                     "content": {
                         "type": "string",
                         "description": "frontmatter 를 포함한 노트 전체 마크다운"
-                    }
+                    },
+                    "action_items": action_items_schema()
                 },
                 "required": ["path", "content"],
                 "additionalProperties": false
@@ -130,6 +186,69 @@ pub fn tool_definitions() -> Vec<Tool> {
     ]
 }
 
+/// Reads the `action_items` array. Errors name the position of the bad command only.
+fn command_list(value: &Value) -> Result<Vec<Command>, ProposalError> {
+    let items = value.as_array().ok_or(ProposalError::ActionItemsNotList)?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| command_of(item).ok_or(ProposalError::BadActionCommand { index: i + 1 }))
+        .collect()
+}
+
+/// Reads one command. `None` when the shape does not match the command's `op`.
+fn command_of(item: &Value) -> Option<Command> {
+    let obj = item.as_object()?;
+    match obj.get("op")?.as_str()? {
+        "add" => Some(Command::Add(new_row_of(obj)?)),
+        "update" => Some(Command::Update {
+            id: id_of(obj)?,
+            mentioned: text_of(obj, "mentioned")?,
+            source: sources_of(obj)?,
+        }),
+        "remove" => {
+            let reason = RemoveReason::parse(&text_of(obj, "reason")?)?;
+            // `replaced_by` must be present: `null` or a row. A missing key is a bad shape.
+            let replaced_by = match obj.get("replaced_by")? {
+                Value::Null => None,
+                Value::Object(row) => Some(new_row_of(row)?),
+                _ => return None,
+            };
+            Some(Command::Remove {
+                id: id_of(obj)?,
+                reason,
+                replaced_by,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Reads `task`, `mentioned` and `source` of a new row.
+fn new_row_of(obj: &Map<String, Value>) -> Option<NewRow> {
+    Some(NewRow {
+        task: text_of(obj, "task")?,
+        mentioned: text_of(obj, "mentioned")?,
+        source: sources_of(obj)?,
+    })
+}
+
+fn text_of(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)?.as_str().map(str::to_owned)
+}
+
+fn sources_of(obj: &Map<String, Value>) -> Option<Vec<String>> {
+    obj.get("source")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn id_of(obj: &Map<String, Value>) -> Option<u32> {
+    u32::try_from(obj.get("id")?.as_u64()?).ok()
+}
+
 /// Reads one tool call as a [`Proposal`].
 pub fn parse_proposal(call: &ToolCall) -> Result<Proposal, ProposalError> {
     let name = call.function.name.as_str();
@@ -151,9 +270,14 @@ pub fn parse_proposal(call: &ToolCall) -> Result<Proposal, ProposalError> {
         }
     };
     if name == TOOL_WRITE_NOTE {
+        let action_items = match obj.get("action_items") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(command_list(value)?),
+        };
         Ok(Proposal::WriteNote {
             path: string_field("path")?,
             content: string_field("content")?,
+            action_items,
         })
     } else {
         let reason = string_field("reason")?.parse::<SkipReason>()?;
@@ -194,6 +318,7 @@ mod tests {
             Ok(Proposal::WriteNote {
                 path: "notes/topic/2026-11-02-x.md".to_owned(),
                 content: "---\n".to_owned(),
+                action_items: None,
             })
         );
     }
@@ -357,7 +482,166 @@ mod tests {
             Ok(Proposal::WriteNote {
                 path: "a.md".to_owned(),
                 content: "x".to_owned(),
+                action_items: None,
             })
+        );
+    }
+
+    fn action_call(items: Value) -> ToolCall {
+        call(
+            TOOL_WRITE_NOTE,
+            &json!({"path": "a.md", "content": "x", "action_items": items}).to_string(),
+        )
+    }
+
+    fn row(task: &str, mentioned: &str, source: &[&str]) -> NewRow {
+        NewRow {
+            task: task.to_owned(),
+            mentioned: mentioned.to_owned(),
+            source: source.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn write_note_without_action_items_has_none() {
+        let c = call(TOOL_WRITE_NOTE, r#"{"path":"a.md","content":"x"}"#);
+        assert!(matches!(
+            parse_proposal(&c),
+            Ok(Proposal::WriteNote {
+                action_items: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn null_action_items_is_none() {
+        let c = call(
+            TOOL_WRITE_NOTE,
+            r#"{"path":"a.md","content":"x","action_items":null}"#,
+        );
+        assert!(matches!(
+            parse_proposal(&c),
+            Ok(Proposal::WriteNote {
+                action_items: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_add_update_and_remove_commands() {
+        let c = action_call(json!([
+            {"op": "add", "task": "로그인 API 명세", "mentioned": "없음", "source": ["notion:p1"]},
+            {"op": "update", "id": 2, "mentioned": "기한 \"11/6\"", "source": ["notion:p2"]},
+            {"op": "remove", "id": 1, "reason": "replaced",
+             "replaced_by": {"task": "배포 목요일", "mentioned": "없음", "source": ["notion:p1"]}},
+            {"op": "remove", "id": 3, "reason": "done", "replaced_by": null}
+        ]));
+        let Ok(Proposal::WriteNote {
+            action_items: Some(commands),
+            ..
+        }) = parse_proposal(&c)
+        else {
+            panic!("expected commands");
+        };
+        assert_eq!(
+            commands,
+            vec![
+                Command::Add(row("로그인 API 명세", "없음", &["notion:p1"])),
+                Command::Update {
+                    id: 2,
+                    mentioned: "기한 \"11/6\"".to_owned(),
+                    source: vec!["notion:p2".to_owned()],
+                },
+                Command::Remove {
+                    id: 1,
+                    reason: RemoveReason::Replaced,
+                    replaced_by: Some(row("배포 목요일", "없음", &["notion:p1"])),
+                },
+                Command::Remove {
+                    id: 3,
+                    reason: RemoveReason::Done,
+                    replaced_by: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_without_replaced_by_key_is_a_bad_command() {
+        let c = action_call(json!([{"op": "remove", "id": 1, "reason": "done"}]));
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::BadActionCommand { index: 1 })
+        );
+    }
+
+    #[test]
+    fn bad_command_error_names_the_index_not_the_text() {
+        let c = action_call(json!([
+            {"op": "add", "task": "ok", "mentioned": "없음", "source": ["notion:p1"]},
+            {"op": "add", "task": "비밀 문장", "mentioned": "없음"}
+        ]));
+        let err = parse_proposal(&c).expect_err("missing source");
+        assert_eq!(err, ProposalError::BadActionCommand { index: 2 });
+        assert!(!err.to_string().contains("비밀"));
+    }
+
+    #[test]
+    fn unknown_op_is_a_bad_command_without_echo() {
+        let c = action_call(json!([{"op": "비밀 명령", "task": "x"}]));
+        let err = parse_proposal(&c).expect_err("unknown op");
+        assert_eq!(err, ProposalError::BadActionCommand { index: 1 });
+        assert!(!err.to_string().contains("비밀"));
+    }
+
+    #[test]
+    fn negative_or_fractional_id_is_a_bad_command() {
+        let c = action_call(
+            json!([{"op": "update", "id": -1, "mentioned": "없음", "source": ["notion:p1"]}]),
+        );
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::BadActionCommand { index: 1 })
+        );
+    }
+
+    #[test]
+    fn unknown_reason_is_a_bad_command() {
+        let c =
+            action_call(json!([{"op": "remove", "id": 1, "reason": "지움", "replaced_by": null}]));
+        assert_eq!(
+            parse_proposal(&c),
+            Err(ProposalError::BadActionCommand { index: 1 })
+        );
+    }
+
+    #[test]
+    fn action_items_that_are_not_a_list_are_reported() {
+        let c = action_call(json!("비밀 문장"));
+        let err = parse_proposal(&c).expect_err("not a list");
+        assert_eq!(err, ProposalError::ActionItemsNotList);
+        assert!(!err.to_string().contains("비밀"));
+    }
+
+    #[test]
+    fn write_note_schema_has_action_items_and_still_two_tools() {
+        let tools = tool_definitions();
+        assert_eq!(tools.len(), 2);
+        let write = tools
+            .iter()
+            .find(|t| t.function.name == TOOL_WRITE_NOTE)
+            .expect("write_note");
+        let props = &write.function.parameters["properties"];
+        assert_eq!(props["action_items"]["type"], "array");
+        assert_eq!(
+            props["action_items"]["items"]["properties"]["op"]["enum"],
+            json!(["add", "update", "remove"])
+        );
+        assert_eq!(
+            props["action_items"]["items"]["properties"]["replaced_by"]["type"],
+            json!(["object", "null"])
         );
     }
 }
