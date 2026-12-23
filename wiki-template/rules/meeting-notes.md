@@ -73,6 +73,7 @@ page_id 의 표기(하이픈 포함 여부, 대소문자)도 정해지지 않았
   - `remove`: 끝난 행. `id`, `reason`(`done`, `cancelled`, `replaced` 중 하나)을 쓴다.
     `replaced_by` 는 반드시 쓴다. 대체한 새 할 일이 있으면 `{task, mentioned, source}` 객체, 없으면 `null` 이다.
 - 할 일을 대체하면 `remove` 의 `replaced_by` 로 새 할 일을 준다. 새 할 일을 `add` 로 따로 보내지 않는다.
+- 할 일이 끝났거나 취소되면 `remove` 를 쓴다(`reason`: `done` 또는 `cancelled`). `update` 는 기한이나 진행 언급이 바뀔 때만 쓴다.
 - `id` 는 기존 노트의 행 번호를 그대로 쓴다. 기존 노트가 없으면 `update` 와 `remove` 를 보내지 않는다.
   기존 노트의 `id` 가 없는 옛 행은 목록 순서대로 1 부터 번호가 붙은 것으로 본다.
 - 명령에 없는 행은 그대로 둔다. 원문에 다시 나왔다고 행을 고치거나 새로 만들지 않는다.
