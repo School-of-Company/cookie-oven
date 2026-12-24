@@ -613,3 +613,10 @@ LLM 담당 작업(#21~#28, #43, #44, #47)을 하면서 내린 결정과 그 근�
 - 근거: 실모델 실행 `flash-next` 에서 모델이 끝난 할 일을 `{"op":"update","id":2,...,"reason":"done"}` 으로 보냈다. 파서가 `reason` 을 무시해서 행이 활성으로 남았고 취소 대기도 생기지 않았다. 조용히 실패하던 경로를 재시도로 바꿨다.
 - 함께 한 것: `CLAUDE.md` 10절과 `meeting-notes.md` 3.3절에 "끝났거나 취소되면 `remove`, `update` 는 기한이나 진행 언급이 바뀔 때만" 한 줄을 넣었다.
 - 아직 안 한 것: 같은 실행에서 `replaced_by` 가 없는 `remove` 를 실모델 재시험으로 다시 확인하지 않았다.
+
+### 16.24 meeting 응답은 빈 `action_items` 와 `코드가 채운다` 한 줄만 쓰고, 비교 결과는 명령으로만 낸다 — 구현, 2026-12-24 (#36)
+- 결정: `meeting` 노트의 frontmatter 는 `action_items: []` 만 쓴다. `## 액션 아이템` 아래에는 `코드가 채운다` 한 줄만 쓴다. 5.1절의 추출과 비교는 응답 본문에 글로 쓰지 않고, 액션 아이템 결과는 `action_items` 명령으로만 낸다. `CLAUDE.md` 10절과 `write_note` 를 설명하는 줄에 "응답 본문에 분석이나 초안을 쓰지 않고 바로 도구를 부른다"를 넣었다.
+- 근거: 실모델 `flash-next`, 가짜 노션 회의록, 2라운드 x 2회. origin/main 은 4/4 성공했고 완성 응답은 800~1100 토큰이었다. 이 브랜치는 2/4 가 `finish_reason=length`(`max_tokens` 4096)로 잘렸다. 잘린 응답은 `content` 에 재추출과 비교 분석을 길게 쓴 뒤, 코드가 덮어쓸 frontmatter 행과 표까지 썼다. 13.5 에 따라 그룹이 바로 실패하고 실행이 멈춘다.
+- 코드 확인: 코드는 검증 전에 노트를 다시 쓴다(`settle_action_items` 가 `rewrite_note` 후 `validate_note` 를 부른다). 그래서 `코드가 채운다` 줄과 `action_items: []` 는 검증을 통과한다. 단위 테스트 `placeholder_content_passes_validation_after_the_code_rewrite` 가 이를 확인한다.
+- 바꾼 것: 프롬프트와 테스트만 바꿨다. Rust 로직은 바꾸지 않았다.
+- 아직 안 한 것: 실모델 재측정은 하지 않았다. 코디네이터가 측정한다. 이 결정의 효과는 측정 전 추정이다.
