@@ -193,8 +193,9 @@ superseded_by: "[[2026-11-20-wiki-store-sqlite]]"
 | `meeting` | `요약`, `결정`, `액션 아이템`, `미해결 질문`, `관련 노트` |
 | `topic` | `요약`, `내용`, `관련 노트` |
 
-`meeting` 의 `## 액션 아이템` 제목은 쓰고, 그 아래 표와 frontmatter `action_items` 는 모델이 쓰지 않는다.
-코드가 명령을 적용해서 두 곳을 만든다. 모델은 `write_note` 의 `action_items` 에 명령만 보낸다.
+`meeting` 노트에서 모델은 frontmatter 에 `action_items: []` 를 쓰고, `## 액션 아이템` 아래에는 `코드가 채운다` 한 줄만 쓴다.
+행과 표는 쓰지 않는다. 코드가 명령을 적용해서 두 곳을 만든다. 모델은 `write_note` 의 `action_items` 에 명령만 보낸다.
+응답 본문에 분석이나 초안을 쓰지 않고 바로 도구를 부른다.
 
 - 명령은 `add`, `update`, `remove` 이다. `remove` 는 `replaced_by` 를 반드시 쓴다(`null` 또는 새 할 일 객체).
 - 명령에 없는 행은 그대로 둔다. `id` 는 기존 노트의 행 번호를 쓴다. 옛 행에 `id` 가 없으면 목록 순서대로 1 부터 붙은 번호이다.
