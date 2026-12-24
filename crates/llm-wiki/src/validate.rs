@@ -1294,6 +1294,30 @@ mod tests {
     }
 
     #[test]
+    fn removed_row_source_is_cited_by_the_code_owned_list() {
+        use crate::action_items::{ActionItem, RemoveReason, rewrite_note};
+        // Source 203 is cited only by row 2 (done). After the rewrite, the removed list cites it.
+        let note = "---\ntitle: 회의\ntype: meeting\nstatus: active\nsource:\n  - discord:900000000000000201\n  - discord:900000000000000202\n  - discord:900000000000000203\ncode_paths: []\ntags: []\nvisibility: team\nhub_task_key: null\nsupersedes: []\nsuperseded_by: null\nowner: null\ndue: null\nmeeting_date: 2026-11-03\nattendees: [멤버A]\nabsent: []\naction_items: []\ncreated: 2026-11-03\nupdated: 2026-11-03\n---\n\n# 회의\n\n## 요약\n\n회의를 했다 (`discord:900000000000000201`).\n\n## 결정\n\n없음.\n\n## 액션 아이템\n\n코드가 채운다\n\n## 미해결 질문\n\n없음.\n\n## 관련 노트\n\n없음.\n";
+        let row = |id: u32, task: &str, source: &str| ActionItem {
+            id,
+            task: task.to_owned(),
+            mentioned: "없음".to_owned(),
+            source: vec![source.to_owned()],
+            removed: None,
+        };
+        let mut done = row(2, "배포 준비", "discord:900000000000000203");
+        done.removed = Some(RemoveReason::Done);
+        let items = [
+            row(1, "문서 정리", "discord:900000000000000202"),
+            done,
+            row(3, "리뷰 요청", "discord:900000000000000201"),
+        ];
+        let text = rewrite_note(note, &items).expect("rewritten");
+        assert!(text.contains("- 완료 2: 배포 준비 (`discord:900000000000000203`)"));
+        assert_eq!(check_with(MEETING_PATH, &text), vec![]);
+    }
+
+    #[test]
     fn non_integer_id_is_reported_without_echo() {
         let text = SAMPLE_MEETING.replace(
             "  - task: 샘플 노트 세 개 작성\n",

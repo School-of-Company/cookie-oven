@@ -16,6 +16,8 @@ pub const MAX_COMMANDS: usize = 30;
 
 const TABLE_HEADER: &str = "| ID | 할 일 | 담당자 | 기한 | 원문 언급 | 출처 |";
 const TABLE_SEPARATOR: &str = "|---|---|---|---|---|---|";
+/// The line that opens the list of removed rows in the body.
+pub const REMOVED_HEADING: &str = "제거된 항목:";
 /// The body heading that holds the table.
 const TABLE_SECTION: &str = "## 액션 아이템";
 /// The table text when no row is active.
@@ -494,6 +496,41 @@ pub fn render_table(items: &[ActionItem]) -> String {
     lines.join("\n")
 }
 
+/// The whole body text of the action item section: the active table (or `없음`), then, when some
+/// row was removed, a code-owned list of the removed rows. The list keeps every removed row's source
+/// ids cited in the body, so check 5 holds without the model's help (decision 16.25).
+pub fn render_body(items: &[ActionItem]) -> String {
+    let table = render_table(items);
+    let removed: Vec<String> = items
+        .iter()
+        .filter_map(|row| row.removed.map(|reason| removed_line(row, reason)))
+        .collect();
+    if removed.is_empty() {
+        return table;
+    }
+    format!("{table}\n\n{REMOVED_HEADING}\n{}", removed.join("\n"))
+}
+
+/// One line of the removed list: `- <완료|취소|대체> <ID>: <task> (`<source>`, ...)`.
+fn removed_line(row: &ActionItem, reason: RemoveReason) -> String {
+    let label = match reason {
+        RemoveReason::Done => "완료",
+        RemoveReason::Cancelled => "취소",
+        RemoveReason::Replaced => "대체",
+    };
+    let sources: Vec<String> = row.source.iter().map(|s| format!("`{s}`")).collect();
+    let cited = if sources.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", sources.join(", "))
+    };
+    format!(
+        "- {label} {}: {}{cited}",
+        row.id,
+        collapse_spaces(&row.task)
+    )
+}
+
 fn collapse_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -524,7 +561,7 @@ pub fn rewrite_note(content: &str, items: &[ActionItem]) -> Option<String> {
             .find(|&i| !fenced[i] && lines[i].starts_with("## "))
             .unwrap_or(lines.len());
         let mut body = vec!["\n".to_owned()];
-        body.extend(render_table(items).lines().map(|line| format!("{line}\n")));
+        body.extend(render_body(items).lines().map(|line| format!("{line}\n")));
         body.push("\n".to_owned());
         lines.splice(heading + 1..end, body);
         table_written = true;
@@ -536,7 +573,7 @@ pub fn rewrite_note(content: &str, items: &[ActionItem]) -> Option<String> {
     if parsed.frontmatter.get("action_items") != Some(&render_frontmatter(items)) {
         return None;
     }
-    if table_written && !written.contains(&render_table(items)) {
+    if table_written && !written.contains(&render_body(items)) {
         return None;
     }
     Some(written)
@@ -681,6 +718,37 @@ mod rewrite_tests {
         assert!(!out.contains("옛 표"), "{out}");
         assert!(!out.contains("## 예시"), "{out}");
         assert!(out.contains("| 1 | 새 일 |"), "{out}");
+    }
+
+    #[test]
+    fn removed_rows_are_listed_after_the_table_with_their_sources() {
+        let mut done = item(2, "배포 준비");
+        done.removed = Some(RemoveReason::Done);
+        done.source = vec!["discord:910000000000000004".to_owned()];
+        let mut cancelled = item(3, "  로그  정리 ");
+        cancelled.removed = Some(RemoveReason::Cancelled);
+        cancelled.source = vec!["notion:a".to_owned(), "notion:b".to_owned()];
+        let mut replaced = item(4, "옛 일");
+        replaced.removed = Some(RemoveReason::Replaced);
+        replaced.source = Vec::new();
+        let body = render_body(&[item(1, "활성"), done, cancelled, replaced]);
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines[lines.len() - 4..],
+            [
+                "제거된 항목:",
+                "- 완료 2: 배포 준비 (`discord:910000000000000004`)",
+                "- 취소 3: 로그 정리 (`notion:a`, `notion:b`)",
+                "- 대체 4: 옛 일",
+            ]
+        );
+        assert!(!body.contains("##"));
+    }
+
+    #[test]
+    fn body_without_removed_rows_is_the_table_only() {
+        assert_eq!(render_body(&[item(1, "a")]), render_table(&[item(1, "a")]));
+        assert_eq!(render_body(&[]), "없음");
     }
 
     #[test]
