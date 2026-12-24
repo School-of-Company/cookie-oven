@@ -67,7 +67,7 @@ impl Default for GenerateConfig {
     fn default() -> Self {
         Self {
             model: DEFAULT_CHAT_MODEL.to_owned(),
-            max_tokens: 4096,
+            max_tokens: 8192,
             max_attempts: 3,
             max_notes_per_group: 5,
             index_limit: DEFAULT_INDEX_LIMIT,
@@ -920,7 +920,7 @@ mod tests {
         let names: Vec<&str> = req.tools.iter().map(|t| t.function.name.as_str()).collect();
         assert_eq!(names, ["write_note", "skip_group"]);
         assert!(!req.chat_template_kwargs.enable_thinking);
-        assert_eq!(req.max_tokens, Some(4096));
+        assert_eq!(req.max_tokens, Some(8192));
     }
 
     #[tokio::test]
@@ -1102,7 +1102,7 @@ mod tests {
                 }]},
                 "finish_reason": "length"
             }],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 4096}
+            "usage": {"prompt_tokens": 1, "completion_tokens": 8192}
         }))
         .expect("test response JSON is valid");
         Ok(ChatOutcome {
