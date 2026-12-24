@@ -1308,10 +1308,8 @@ mod action_settle_tests {
         );
     }
 
-    #[test]
-    fn rewritten_meeting_note_passes_the_full_validator() {
-        let cmds = [add("새 할 일", SRC_1)];
-        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+    /// The full validator for a meeting note at `MEETING_PATH`, with the sample's sources and links.
+    fn validate_meeting_text(text: &str) -> Vec<Violation> {
         let sources: SourceSet = [
             "discord:900000000000000201",
             "discord:900000000000000202",
@@ -1349,7 +1347,51 @@ mod action_settle_tests {
             deleted_sources: &deleted,
             earlier_paths: &earlier,
         };
-        let violations = validate_note(MEETING_PATH, &settled.text, &ctx);
+        validate_note(MEETING_PATH, text, &ctx)
+    }
+
+    #[test]
+    fn rewritten_meeting_note_passes_the_full_validator() {
+        let cmds = [add("새 할 일", SRC_1)];
+        let settled = settle_action_items(MEETING_PATH, MEETING, Some(&cmds), &meeting_view());
+        let violations = validate_meeting_text(&settled.text);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    /// The sample meeting as the model writes it: `action_items: []` and the placeholder line only.
+    fn placeholder_meeting() -> String {
+        let start = MEETING.find("action_items:").expect("block");
+        let end = MEETING.find("created:").expect("created");
+        let text = format!("{}action_items: []\n{}", &MEETING[..start], &MEETING[end..]);
+        let start = text.find("## 액션 아이템\n").expect("heading");
+        let end = text.find("## 미해결 질문").expect("next heading");
+        format!(
+            "{}## 액션 아이템\n\n코드가 채운다\n\n{}",
+            &text[..start],
+            &text[end..]
+        )
+    }
+
+    #[test]
+    fn placeholder_content_passes_validation_after_the_code_rewrite() {
+        let text = placeholder_meeting();
+        assert!(text.contains("코드가 채운다"));
+        // The model text itself is not stored: the rewrite replaces the placeholder with the rows.
+        let cmds = [add("새 할 일", SRC_1)];
+        let settled = settle_action_items(MEETING_PATH, &text, Some(&cmds), &meeting_view());
+        assert!(settled.violations.is_empty(), "{:?}", kinds(&settled));
+        assert!(!settled.text.contains("코드가 채운다"));
+        assert!(settled.text.contains("| 3 | 새 할 일 |"));
+        let violations = validate_meeting_text(&settled.text);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn placeholder_content_without_commands_passes_validation() {
+        let text = placeholder_meeting();
+        let settled = settle_action_items(MEETING_PATH, &text, None, &meeting_view());
+        assert!(settled.violations.is_empty(), "{:?}", kinds(&settled));
+        let violations = validate_meeting_text(&settled.text);
         assert!(violations.is_empty(), "{violations:?}");
     }
 
