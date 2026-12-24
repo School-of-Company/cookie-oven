@@ -44,6 +44,7 @@ use crate::lock::{LockError, RunLock};
 use crate::model::NoteModel;
 use crate::note::parse_note;
 use crate::prompt::civil_from_days;
+use crate::prompt::with_meeting_rules;
 use crate::runs::{ErrorKind, Outcome, RunId, RunSummary, Runs, RunsError};
 use crate::state::{StateError, read_last_seq};
 use crate::supersede::{SupersedeError, plan_disk_supersessions, supersede_text};
@@ -69,6 +70,9 @@ pub struct RunConfig {
     pub wiki_root: PathBuf,
     /// Full text of the wiki's `CLAUDE.md`.
     pub claude_md: String,
+    /// Text of `<wiki>/rules/meeting-notes.md`, added to the prompt of Notion groups only.
+    /// `None` when it cannot be read; a run with a Notion group then stops before any model call.
+    pub meeting_rules: Option<String>,
     /// Most change records read in one run.
     pub input_limit: usize,
     pub group: GroupConfig,
@@ -171,6 +175,9 @@ pub enum RunError {
     /// The change input could not be read or grouped.
     #[error("input error")]
     Input(#[from] InputError),
+    /// A Notion group needs the meeting-notes rules and they could not be read. Nothing was changed.
+    #[error("meeting-notes rules missing for a notion group")]
+    MeetingRulesMissing,
     /// The wiki folder could not be scanned.
     #[error("cannot scan wiki folder")]
     Scan(#[source] io::Error),
@@ -249,6 +256,9 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let edited = edited_source_ids(&records);
     let mut batch = group(&records, &cfg.group)?;
     sort_groups_by_first_seq(&mut batch.groups);
+    if cfg.meeting_rules.is_none() && batch.groups.iter().any(is_notion) {
+        return Err(RunError::MeetingRulesMissing);
+    }
     let mut to_seq = batch.max_seq.unwrap_or(last_seq);
     let mut deletion_ids = batch.deletions.clone();
     let mut groups_handled = batch.groups.len();
@@ -576,7 +586,8 @@ async fn generate_all<M: NoteModel>(
     let mut stop: Option<(usize, RunError)> = None;
     for (index_of_group, group) in batch.groups.iter().enumerate() {
         let key = group_key(group);
-        match generate_group(model, &cfg.claude_md, group, &scope, &ctx, generate_cfg).await {
+        let claude_md = rules_for(cfg, group);
+        match generate_group(model, &claude_md, group, &scope, &ctx, generate_cfg).await {
             Ok(GroupOutcome::Notes(found)) => {
                 let group_edited: HashSet<SourceId> =
                     edited_source_ids(&group.records).into_iter().collect();
@@ -670,6 +681,18 @@ fn index_for_edits(index: &WikiIndex, written: &[WrittenNote]) -> WikiIndex {
 }
 
 /// `<source>:<channel_id>:<first seq>`. The first seq is the smallest `seq` in the group.
+fn is_notion(group: &Group) -> bool {
+    group.key.source == "notion"
+}
+
+/// The rules text for `group`'s prompt: `CLAUDE.md`, plus the meeting-notes rules for Notion.
+fn rules_for(cfg: &RunConfig, group: &Group) -> String {
+    match cfg.meeting_rules.as_deref() {
+        Some(rules) if is_notion(group) => with_meeting_rules(&cfg.claude_md, rules),
+        _ => cfg.claude_md.clone(),
+    }
+}
+
 fn group_key(group: &Group) -> String {
     let first = group.records.iter().map(|r| r.seq).min().unwrap_or(0);
     format!("{}:{}:{first}", group.key.source, group.key.channel_id)
@@ -740,9 +763,11 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         RunError::Outbox(_) => (Outcome::Failed, ErrorKind::Outbox, None, Vec::new()),
         RunError::Git(_) => (Outcome::Failed, ErrorKind::Git, None, Vec::new()),
         RunError::State(_) => (Outcome::Failed, ErrorKind::State, None, Vec::new()),
-        RunError::Lock(_) | RunError::Runs(_) | RunError::Input(_) | RunError::Scan(_) => {
-            (Outcome::Failed, ErrorKind::Other, None, Vec::new())
-        }
+        RunError::Lock(_)
+        | RunError::Runs(_)
+        | RunError::Input(_)
+        | RunError::Scan(_)
+        | RunError::MeetingRulesMissing => (Outcome::Failed, ErrorKind::Other, None, Vec::new()),
     };
     RunSummary {
         finished_at: (cfg.clock)(),
@@ -820,6 +845,7 @@ mod tests {
         RunConfig {
             wiki_root: p("wiki"),
             claude_md: String::new(),
+            meeting_rules: Some(String::new()),
             input_limit: DEFAULT_INPUT_LIMIT,
             group: GroupConfig::default(),
             generate: GenerateConfig::default(),
@@ -944,6 +970,56 @@ mod tests {
             SourceId::parse("discord:900000000000000105").expect("seq 5"),
         ];
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn meeting_rules_only_reach_notion_groups() {
+        let mut c = cfg();
+        c.claude_md = "# 위키".to_owned();
+        c.meeting_rules = Some("## 처리 메모".to_owned());
+        let of = |source: &str| Group {
+            key: GroupKey {
+                source: source.to_owned(),
+                channel_id: "c1".to_owned(),
+            },
+            records: Vec::new(),
+        };
+        assert!(rules_for(&c, &of("notion")).contains("## 처리 메모"));
+        assert_eq!(rules_for(&c, &of("discord")), "# 위키");
+    }
+
+    struct VecSource(Vec<ChangeRecord>);
+    impl ChangeSource for VecSource {
+        fn fetch(&self, _: u64, _: usize) -> Result<Vec<ChangeRecord>, InputError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct NoModel;
+    impl NoteModel for NoModel {
+        async fn propose(
+            &self,
+            _: &llm_client::ChatRequest,
+        ) -> Result<llm_client::ChatOutcome, crate::model::ModelError> {
+            panic!("the model must not be called")
+        }
+    }
+
+    #[tokio::test]
+    async fn notion_group_without_meeting_rules_stops_before_the_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut c = cfg();
+        c.wiki_root = dir.path().to_path_buf();
+        c.meeting_rules = None;
+        let mut rec = change(1, "notion:p1", false, false);
+        rec.channel_id = "root".to_owned();
+        let deps = RunDeps {
+            source: VecSource(vec![rec]),
+            model: NoModel,
+            runs: Runs::open(&dir.path().join("llm.db")).expect("runs"),
+        };
+        let err = run_once(&deps, &c).await.expect_err("must stop");
+        assert!(matches!(err, RunError::MeetingRulesMissing));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! The BE command (#113) reads the rows with `committed = 1`. The generator never reads the
 //! original DB. Rows hold note paths and source ids. They never hold message text in logs.
 //!
-//! Decisions: `docs/llm-decisions.md` 15.1, 15.2, 15.3, 15.6.
+//! Decisions: `docs/llm-decisions.md` 16.1, 16.2, 16.3, 16.6.
 //!
 //! [`derive`] is pure. It compares one committed note with the last rows written for it and
 //! returns the rows to write now. [`read_note_state`] reads the committed file from disk.
@@ -89,7 +89,7 @@ pub struct NoteState {
     pub path: String,
     /// `type` is `meeting`.
     pub is_meeting: bool,
-    /// `status` is `active`. `draft` and `superseded` notes emit nothing (15.3).
+    /// `status` is `active`. `draft` and `superseded` notes emit nothing (16.3).
     pub is_active: bool,
     /// `hub_task_key` is set (not null). Such notes emit nothing.
     pub linked: bool,
@@ -238,7 +238,7 @@ pub fn read_note_state(wiki_root: &Path, rel: &str) -> Result<NoteState, OutboxE
     let is_meeting = fm.get("type").and_then(Value::as_str) == Some("meeting");
     let is_active = fm.get("status").and_then(Value::as_str) == Some("active");
     let linked = !matches!(fm.get("hub_task_key"), None | Some(Value::Null));
-    // A note that emits nothing is not parsed further. Its rows may be in an old layout (15.9),
+    // A note that emits nothing is not parsed further. Its rows may be in an old layout (16.9),
     // and that must not fail the run on every later commit of the note.
     let rows = if is_meeting && is_active && !linked {
         rows_from_yaml(fm.get("action_items"))?

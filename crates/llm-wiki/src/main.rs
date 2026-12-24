@@ -120,7 +120,8 @@ pub fn exit_code_for(err: &RunError) -> u8 {
         | RunError::Supersede(_)
         | RunError::Edit(_)
         | RunError::Git(_)
-        | RunError::Outbox(_) => EXIT_ERROR,
+        | RunError::Outbox(_)
+        | RunError::MeetingRulesMissing => EXIT_ERROR,
     }
 }
 
@@ -141,6 +142,7 @@ pub fn error_label(err: &RunError) -> &'static str {
         RunError::Edit(_) => "edit",
         RunError::Git(_) => "git",
         RunError::Outbox(_) => "outbox",
+        RunError::MeetingRulesMissing => "meeting-rules",
     }
 }
 
@@ -260,6 +262,8 @@ fn execute_run(args: &RunArgs) -> Result<RunReport, CliError> {
     let cfg = RunConfig {
         wiki_root: args.wiki.clone(),
         claude_md,
+        // Missing is not an error here: only a run with a Notion group needs it.
+        meeting_rules: std::fs::read_to_string(args.wiki.join("rules/meeting-notes.md")).ok(),
         input_limit: args.limit,
         group: GroupConfig::default(),
         generate,

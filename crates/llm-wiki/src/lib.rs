@@ -48,7 +48,7 @@ pub use generate::{
     generate_group,
 };
 pub use model::{ModelError, NoteModel};
-pub use prompt::{build_system_prompt, render_group, render_index};
+pub use prompt::{build_system_prompt, render_group, render_index, with_meeting_rules};
 pub use run::{
     DEFAULT_INPUT_LIMIT, RunConfig, RunDeps, RunError, RunReport, Stop, run_once, utc_date,
     utc_timestamp,
