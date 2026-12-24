@@ -45,9 +45,10 @@ use crate::model::NoteModel;
 use crate::note::parse_note;
 use crate::prompt::civil_from_days;
 use crate::prompt::with_meeting_rules;
-use crate::runs::{ErrorKind, Outcome, RunSummary, Runs, RunsError};
+use crate::runs::{ErrorKind, Outcome, RunId, RunSummary, Runs, RunsError};
 use crate::state::{StateError, read_last_seq};
 use crate::supersede::{SupersedeError, plan_disk_supersessions, supersede_text};
+use crate::todo_outbox::{self, OutboxError};
 use crate::tools::SkipReason;
 use crate::validate::{Violation, facts_of};
 use crate::write::{Pending, WriteError, check_notes};
@@ -205,6 +206,10 @@ pub enum RunError {
     /// The commit could not be made.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The to-do outbox could not be written after the commit. The next write of a note
+    /// catches the rows up. Some notes are committed already.
+    #[error(transparent)]
+    Outbox(#[from] OutboxError),
 }
 
 /// Runs one generation pass. See the module doc for the order of steps.
@@ -220,7 +225,7 @@ pub async fn run_once<S: ChangeSource, M: NoteModel>(
     let _lock = RunLock::acquire(&cfg.wiki_root)?;
     let last_seq = read_last_seq(&cfg.wiki_root)?;
     let run = deps.runs.start(&(cfg.clock)(), last_seq)?;
-    match execute(deps, cfg, last_seq).await {
+    match execute(deps, cfg, last_seq, run).await {
         Ok(mut report) => {
             // The commit is already made, so a failed run-log write must not fail the run.
             report.run_log_failed = deps
@@ -241,6 +246,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     deps: &RunDeps<S, M>,
     cfg: &RunConfig,
     last_seq: u64,
+    run: RunId,
 ) -> Result<RunReport, RunError> {
     let records = deps.source.fetch(last_seq, cfg.input_limit)?;
     if records.is_empty() {
@@ -266,7 +272,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     // so a failing step leaves the wiki folder as it was.
     let Generated {
         mut notes,
-        note_groups,
+        mut note_groups,
         mut skips,
         skip_groups,
         writers,
@@ -284,6 +290,7 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         };
         let keep_note: Vec<bool> = note_groups.iter().map(|g| *g < kept).collect();
         notes = retain_flags(notes, &keep_note);
+        note_groups = retain_flags(note_groups, &keep_note);
         let keep_skip: Vec<bool> = skip_groups.iter().map(|g| *g < kept).collect();
         skips = retain_flags(skips, &keep_skip);
         to_seq = safe_seq;
@@ -348,6 +355,13 @@ async fn execute<S: ChangeSource, M: NoteModel>(
     let notes_written = written.len() as u64;
     let message = commit_message(notes_written, deletions_applied, from_seq, to_seq);
     commit_wiki(&cfg.wiki_root, &paths, to_seq, &message)?;
+    // Only after the commit: the rows say the notes are committed.
+    let projects = note_projects(&written, &note_groups, &batch);
+    let committed: Vec<(PathBuf, Option<String>)> = paths
+        .iter()
+        .map(|path| (path.clone(), projects.get(path).cloned().flatten()))
+        .collect();
+    todo_outbox::write_after_commit(&deps.runs, run, &cfg.wiki_root, &committed, &(cfg.clock)())?;
 
     Ok(RunReport {
         groups: groups_handled as u64,
@@ -365,6 +379,34 @@ async fn execute<S: ChangeSource, M: NoteModel>(
         run_log_failed: false,
         stopped,
     })
+}
+
+/// Project of each written note: the most frequent non-empty `project` of the records of the
+/// groups that wrote it. A tie goes to the smaller name. `None` when no record has a project.
+fn note_projects(
+    written: &[PathBuf],
+    note_groups: &[usize],
+    batch: &Batch,
+) -> HashMap<PathBuf, Option<String>> {
+    let mut counts: HashMap<PathBuf, std::collections::BTreeMap<String, usize>> = HashMap::new();
+    for (path, group) in written.iter().zip(note_groups) {
+        let entry = counts.entry(path.clone()).or_default();
+        for record in &batch.groups[*group].records {
+            if let Some(project) = record.project.as_deref().filter(|p| !p.is_empty()) {
+                *entry.entry(project.to_owned()).or_default() += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(path, by_name)| {
+            let best = by_name
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(name, _)| name);
+            (path, best)
+        })
+        .collect()
 }
 
 /// Orders the groups by their smallest `seq`. The grouping step orders them by channel and time,
@@ -718,6 +760,7 @@ fn failure_summary(cfg: &RunConfig, err: &RunError) -> RunSummary {
         RunError::Deletion(_) => (Outcome::Failed, ErrorKind::Deletion, None, Vec::new()),
         RunError::Supersede(_) => (Outcome::Failed, ErrorKind::Supersede, None, Vec::new()),
         RunError::Edit(_) => (Outcome::Failed, ErrorKind::Edit, None, Vec::new()),
+        RunError::Outbox(_) => (Outcome::Failed, ErrorKind::Outbox, None, Vec::new()),
         RunError::Git(_) => (Outcome::Failed, ErrorKind::Git, None, Vec::new()),
         RunError::State(_) => (Outcome::Failed, ErrorKind::State, None, Vec::new()),
         RunError::Lock(_)
@@ -793,6 +836,7 @@ mod tests {
             edited_at: if edited { Some(1_700_000_100) } else { None },
             deleted,
             batch_id: None,
+            project: None,
         }
     }
 
@@ -1180,5 +1224,96 @@ mod tests {
             skips: report.skips.clone(),
         };
         assert_eq!(success_summary(&cfg(), &report), expected);
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use crate::group::GroupKey;
+
+    fn rec(seq: u64, project: Option<&str>) -> ChangeRecord {
+        ChangeRecord {
+            seq,
+            source_id: format!("notion:p{seq}"),
+            channel_id: "c1".to_owned(),
+            channel_name: "스프린트".to_owned(),
+            parent_channel_id: None,
+            author_name: "멤버A".to_owned(),
+            ts: 1_700_000_000,
+            text: "내용".to_owned(),
+            url: String::new(),
+            edited_at: None,
+            deleted: false,
+            batch_id: None,
+            project: project.map(str::to_owned),
+        }
+    }
+
+    fn group(records: Vec<ChangeRecord>) -> Group {
+        Group {
+            key: GroupKey {
+                source: "notion".to_owned(),
+                channel_id: "c1".to_owned(),
+            },
+            records,
+        }
+    }
+
+    fn batch(groups: Vec<Group>) -> Batch {
+        Batch {
+            groups,
+            ..Batch::default()
+        }
+    }
+
+    #[test]
+    fn most_frequent_non_empty_project_wins() {
+        let b = batch(vec![group(vec![
+            rec(1, Some("cookie")),
+            rec(2, Some("other")),
+            rec(3, Some("cookie")),
+            rec(4, Some("")),
+            rec(5, None),
+        ])]);
+        let got = note_projects(&[PathBuf::from("n.md")], &[0], &b);
+        assert_eq!(
+            got.get(&PathBuf::from("n.md")),
+            Some(&Some("cookie".to_owned()))
+        );
+    }
+
+    #[test]
+    fn tie_goes_to_smaller_name() {
+        let b = batch(vec![group(vec![
+            rec(1, Some("zeta")),
+            rec(2, Some("alpha")),
+        ])]);
+        let got = note_projects(&[PathBuf::from("n.md")], &[0], &b);
+        assert_eq!(
+            got.get(&PathBuf::from("n.md")),
+            Some(&Some("alpha".to_owned()))
+        );
+    }
+
+    #[test]
+    fn no_project_gives_none() {
+        let b = batch(vec![group(vec![rec(1, None), rec(2, Some(""))])]);
+        let got = note_projects(&[PathBuf::from("n.md")], &[0], &b);
+        assert_eq!(got.get(&PathBuf::from("n.md")), Some(&None));
+    }
+
+    #[test]
+    fn note_written_by_two_groups_counts_both() {
+        let b = batch(vec![
+            group(vec![rec(1, Some("cookie"))]),
+            group(vec![rec(2, Some("other")), rec(3, Some("other"))]),
+        ]);
+        let written = [PathBuf::from("n.md"), PathBuf::from("n.md")];
+        let got = note_projects(&written, &[0, 1], &b);
+        assert_eq!(
+            got.get(&PathBuf::from("n.md")),
+            Some(&Some("other".to_owned()))
+        );
     }
 }

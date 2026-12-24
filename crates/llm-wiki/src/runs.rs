@@ -4,10 +4,12 @@
 //! text and error message text are never stored. The API has no field for them.
 //! A row whose `outcome` is still NULL belongs to a run that did not finish.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{Connection, params};
 
+use crate::todo_outbox::{LastEmitted, OutboxItem, OutboxOp};
 use crate::tools::SkipReason;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS runs (
@@ -33,6 +35,24 @@ CREATE TABLE IF NOT EXISTS run_skips (
     group_key TEXT NOT NULL,
     reason TEXT NOT NULL
 )";
+
+/// The to-do outbox. One row per judgment. `committed` is 1 only after the wiki commit.
+const TODO_OUTBOX_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS todo_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    op TEXT NOT NULL CHECK(op IN ('new','update','cancel')),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    project TEXT,
+    evidence TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    committed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS todo_outbox_item_key ON todo_outbox (item_key);
+";
 
 /// Identifies one row of the `runs` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +91,7 @@ pub enum ErrorKind {
     Edit,
     Git,
     State,
+    Outbox,
     Other,
 }
 
@@ -86,6 +107,7 @@ impl ErrorKind {
             Self::Edit => "edit",
             Self::Git => "git",
             Self::State => "state",
+            Self::Outbox => "outbox",
             Self::Other => "other",
         }
     }
@@ -132,6 +154,9 @@ pub enum RunsError {
     /// No open run has this id, or it was already finished.
     #[error("no unfinished run with this id")]
     UnknownRun,
+    /// A stored to-do outbox row has a value that this code does not read.
+    #[error("todo outbox row is not valid")]
+    BadRow,
     /// SQLite failed.
     #[error("run log error: {0}")]
     Store(#[from] rusqlite::Error),
@@ -151,7 +176,81 @@ impl Runs {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
         add_missing_columns(&conn)?;
+        conn.execute_batch(TODO_OUTBOX_SCHEMA)?;
         Ok(Self { conn })
+    }
+
+    /// The latest committed outbox row of each item key. Keys with no committed row are absent.
+    pub fn todo_last_emitted(&self) -> Result<HashMap<String, LastEmitted>, RunsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.item_key, o.op, o.title, o.description, o.evidence
+             FROM todo_outbox o
+             WHERE o.committed = 1
+               AND o.id = (SELECT MAX(i.id) FROM todo_outbox i
+                           WHERE i.item_key = o.item_key AND i.committed = 1)",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut last = HashMap::new();
+        for row in rows {
+            let (item_key, op, title, description, evidence) = row?;
+            let op = OutboxOp::parse(&op).ok_or(RunsError::BadRow)?;
+            let evidence: Vec<String> =
+                serde_json::from_str(&evidence).map_err(|_| RunsError::BadRow)?;
+            last.insert(
+                item_key,
+                LastEmitted {
+                    op,
+                    title,
+                    description,
+                    evidence,
+                },
+            );
+        }
+        Ok(last)
+    }
+
+    /// Writes outbox rows in one transaction, each with `committed = 1`. Call this only after the
+    /// wiki commit succeeded. Writes nothing for an empty list.
+    pub fn write_todo_outbox(
+        &self,
+        run: RunId,
+        items: &[OutboxItem],
+        created_at: &str,
+    ) -> Result<(), RunsError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for item in items {
+            let evidence = serde_json::to_string(&item.evidence).map_err(|_| RunsError::BadRow)?;
+            tx.execute(
+                "INSERT INTO todo_outbox (run_id, note, item_key, op, title, description,
+                    project, evidence, reason, committed, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
+                params![
+                    run.0,
+                    item.note,
+                    item.item_key,
+                    item.op.as_str(),
+                    item.title,
+                    item.description,
+                    item.project,
+                    evidence,
+                    item.reason,
+                    created_at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records the start of a run. `outcome` stays NULL until [`Runs::finish`].
@@ -673,5 +772,121 @@ mod tests {
         s.groups = u64::MAX;
         let err = runs.finish(id, &s).unwrap_err();
         assert!(matches!(err, RunsError::OutOfRange));
+    }
+}
+
+#[cfg(test)]
+mod todo_outbox_tests {
+    use super::*;
+
+    fn open_temp() -> (tempfile::TempDir, Runs, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("llm.db");
+        let runs = Runs::open(&path).expect("open");
+        (dir, runs, path)
+    }
+
+    fn item(key: &str, op: OutboxOp, title: &str, evidence: &[&str]) -> OutboxItem {
+        OutboxItem {
+            note: "meetings/a.md".to_owned(),
+            item_key: key.to_owned(),
+            op,
+            title: title.to_owned(),
+            description: "원문 언급: 없음\n출처 노트: meetings/a.md".to_owned(),
+            project: Some("cookie".to_owned()),
+            evidence: evidence.iter().map(|s| (*s).to_owned()).collect(),
+            reason: "회의 노트 액션 아이템 추가".to_owned(),
+        }
+    }
+
+    fn run_id(runs: &Runs) -> RunId {
+        runs.start("2026-12-23T00:00:00Z", 1).expect("start")
+    }
+
+    #[test]
+    fn table_is_created_again_on_reopen() {
+        let (dir, runs, path) = open_temp();
+        drop(runs);
+        let reopened = Runs::open(&path).expect("reopen");
+        assert!(reopened.todo_last_emitted().expect("read").is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn written_rows_are_committed_and_read_back_latest_per_key() {
+        let (_dir, runs, _path) = open_temp();
+        let run = run_id(&runs);
+        runs.write_todo_outbox(
+            run,
+            &[item("a.md#1", OutboxOp::New, "첫 할 일", &["s:1"])],
+            "t",
+        )
+        .expect("write new");
+        runs.write_todo_outbox(
+            run,
+            &[item(
+                "a.md#1",
+                OutboxOp::Update,
+                "첫 할 일",
+                &["s:1", "s:2"],
+            )],
+            "t",
+        )
+        .expect("write update");
+        let last = runs.todo_last_emitted().expect("read");
+        let row = last.get("a.md#1").expect("row");
+        assert_eq!(row.op, OutboxOp::Update);
+        assert_eq!(row.evidence, vec!["s:1".to_owned(), "s:2".to_owned()]);
+        assert_eq!(row.title, "첫 할 일");
+    }
+
+    #[test]
+    fn uncommitted_rows_are_not_read() {
+        let (_dir, runs, path) = open_temp();
+        let run = run_id(&runs);
+        runs.write_todo_outbox(
+            run,
+            &[item("a.md#1", OutboxOp::New, "할 일", &["s:1"])],
+            "t",
+        )
+        .expect("write");
+        let raw = Connection::open(&path).expect("raw");
+        raw.execute(
+            "INSERT INTO todo_outbox (run_id, note, item_key, op, title, description, project,
+                evidence, reason, committed, created_at)
+             VALUES (?1, 'a.md', 'a.md#2', 'cancel', 't', 'd', NULL, '[]', 'r', 0, 't')",
+            params![run.0],
+        )
+        .expect("raw insert");
+        let last = runs.todo_last_emitted().expect("read");
+        assert!(last.contains_key("a.md#1"));
+        assert!(!last.contains_key("a.md#2"));
+    }
+
+    #[test]
+    fn op_check_refuses_unknown_op() {
+        let (_dir, runs, path) = open_temp();
+        let run = run_id(&runs);
+        let raw = Connection::open(&path).expect("raw");
+        let bad = raw.execute(
+            "INSERT INTO todo_outbox (run_id, note, item_key, op, title, description, project,
+                evidence, reason, committed, created_at)
+             VALUES (?1, 'a.md', 'a.md#1', 'same', 't', 'd', NULL, '[]', 'r', 1, 't')",
+            params![run.0],
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn empty_write_is_ok() {
+        let (_dir, runs, _path) = open_temp();
+        let run = run_id(&runs);
+        runs.write_todo_outbox(run, &[], "t").expect("empty");
+        assert!(runs.todo_last_emitted().expect("read").is_empty());
+    }
+
+    #[test]
+    fn outbox_error_kind_name_is_outbox() {
+        assert_eq!(ErrorKind::Outbox.as_str(), "outbox");
     }
 }

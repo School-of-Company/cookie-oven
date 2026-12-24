@@ -272,6 +272,7 @@ mod tests {
         ProposedNote {
             path: path.to_owned(),
             content: content.to_owned(),
+            action_changes: None,
         }
     }
 

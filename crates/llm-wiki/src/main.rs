@@ -120,6 +120,7 @@ pub fn exit_code_for(err: &RunError) -> u8 {
         | RunError::Supersede(_)
         | RunError::Edit(_)
         | RunError::Git(_)
+        | RunError::Outbox(_)
         | RunError::MeetingRulesMissing => EXIT_ERROR,
     }
 }
@@ -140,6 +141,7 @@ pub fn error_label(err: &RunError) -> &'static str {
         RunError::Supersede(_) => "supersede",
         RunError::Edit(_) => "edit",
         RunError::Git(_) => "git",
+        RunError::Outbox(_) => "outbox",
         RunError::MeetingRulesMissing => "meeting-rules",
     }
 }
@@ -338,21 +340,21 @@ mod tests {
 
     #[test]
     fn max_tokens_unset_or_empty_uses_default() {
-        assert_eq!(parse_max_tokens(None, 4096), Ok(4096));
-        assert_eq!(parse_max_tokens(Some(""), 4096), Ok(4096));
-        assert_eq!(parse_max_tokens(Some("  "), 4096), Ok(4096));
+        assert_eq!(parse_max_tokens(None, 8192), Ok(8192));
+        assert_eq!(parse_max_tokens(Some(""), 8192), Ok(8192));
+        assert_eq!(parse_max_tokens(Some("  "), 8192), Ok(8192));
     }
 
     #[test]
     fn max_tokens_reads_a_positive_number() {
-        assert_eq!(parse_max_tokens(Some("8192"), 4096), Ok(8192));
-        assert_eq!(parse_max_tokens(Some(" 6000 "), 4096), Ok(6000));
+        assert_eq!(parse_max_tokens(Some("8192"), 8192), Ok(8192));
+        assert_eq!(parse_max_tokens(Some(" 6000 "), 8192), Ok(6000));
     }
 
     #[test]
     fn max_tokens_rejects_zero_and_junk() {
         for bad in ["0", "-1", "4k", "1.5", "abc"] {
-            assert_eq!(parse_max_tokens(Some(bad), 4096), Err(()), "{bad}");
+            assert_eq!(parse_max_tokens(Some(bad), 8192), Err(()), "{bad}");
         }
     }
 

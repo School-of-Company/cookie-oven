@@ -1041,6 +1041,7 @@ name = "llm-wiki"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "common",
  "llm-budget",
  "llm-client",
  "llm-verify",

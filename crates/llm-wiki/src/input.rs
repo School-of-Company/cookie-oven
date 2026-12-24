@@ -40,6 +40,9 @@ pub struct ChangeRecord {
     pub deleted: bool,
     /// Upload batch of a Kakao import, if any.
     pub batch_id: Option<String>,
+    /// Project of the channel, from `cookie-export`. Missing in older exports.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// Error while reading change records.

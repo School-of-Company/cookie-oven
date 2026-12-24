@@ -879,7 +879,6 @@ exit 1
         assert_eq!(commit_count(dir.path()), 2);
     }
 
-    #[cfg(unix)]
     fn commit_count_or_zero(dir: &Path) -> usize {
         let output = Command::new("git")
             .args(["rev-list", "--count", "HEAD"])
